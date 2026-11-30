@@ -92,8 +92,11 @@ def tile_m(ranks, experts, rows, topk):
 DECODE_TILES = (16, 32, 64, 128, 192, 240)
 
 
-def decode_key(sms, ranks, experts, hidden, intermediate, topk, precision):
+def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
     return f"sm103-{sms}-ep{ranks}-e{experts}-h{hidden}-i{intermediate}-k{topk}-{precision}"
+
+
+decode_key = sm103_key
 
 
 def load_decode_plan(key, override=None):
@@ -128,7 +131,7 @@ def max_decode_tile(ranks, experts, capacity, topk, plan):
 
 
 @cache
-def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, decode_capacity, single_cta, static_raster, tiled_weights=False):
+def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, decode_capacity, single_cta, static_raster, tiled_weights=False, forward_wave_blocks=0):
     src, cuda, include, version = _toolchain()
     arch = "".join(map(str, torch.cuda.get_device_capability(device))) + "a"
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
@@ -177,7 +180,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     args.append(int(save))
     if fp4:
         args.append(int(exact))
-    args.extend([decode_capacity, int(single_cta), int(static_raster), int(tiled_weights)])
+    args.extend([decode_capacity, int(single_cta), int(static_raster), int(tiled_weights), forward_wave_blocks])
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -237,6 +240,24 @@ class ExpertWorkspace:
             group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, self.max_decode_m
         )
         cap = self.num_max_tokens_per_rank = layout.capacity
+        self.forward_tuning = {}
+        self.forward_wave_blocks = None
+        if not decode_only:
+            width = os.environ.get("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS")
+            if width is not None:
+                self.forward_wave_blocks = int(width)
+                if self.forward_wave_blocks < 0:
+                    raise ValueError("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS must be nonnegative")
+            elif profile := os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE"):
+                with open(profile) as file:
+                    entries = json.load(file)
+                for save in (False, True):
+                    for tiled in (False, True):
+                        key = self.forward_profile_key(save, tiled)
+                        for rows, wave in entries.get(key, {}).items():
+                            if type(wave) is not int or wave < 0:
+                                raise ValueError(f"Invalid forward wave width for {key}: {wave}")
+                            self.forward_tuning[save, tiled, int(rows)] = wave
         allocator = torch if group.size() == 1 else symm
         self.buffer = allocator.empty(layout.bytes, dtype=torch.int8, device=self.device)
         self.handle = (
@@ -261,6 +282,11 @@ class ExpertWorkspace:
         self.topk_weights = view(3, torch.float32, topk)
         self.peers = self.handle.buffer_ptrs
 
+    def forward_profile_key(self, save, tiled):
+        shape = sm103_key(self.sms, self.group.size(), self.num_experts, self.hidden,
+                          self.intermediate_hidden, self.num_topk, "nvfp4" if self.fp4 else "bf16")
+        return f"{shape}-ring{self.layout.ring}-save{int(save)}-tiled{int(tiled)}"
+
     def destroy(self):
         self.handle = self.buffer = self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
@@ -277,6 +303,9 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
         static_raster = False
     tiled_weights = (first[0] if b.fp4 else first).ndim == 5
+    wave = b.forward_wave_blocks
+    if wave is None:
+        wave = b.forward_tuning.get((bool(saved), tiled_weights, rows), 0)
     kernel, k, store = _kernel(
         b.device,
         b.fp4,
@@ -296,6 +325,7 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         bool(b.decode_capacity and rows * b.num_topk <= 128),
         static_raster,
         tiled_weights,
+        min(wave, b.layout.ring // m) if wave else 0,
     )
     weights = (
         [v.data_ptr() for v in (*first, *second)] if b.fp4 else [first.data_ptr(), 0, second.data_ptr(), 0]

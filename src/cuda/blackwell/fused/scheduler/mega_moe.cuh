@@ -163,7 +163,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
           uint32_t kNumExpertsPerRank,
           uint32_t kNumSMs, uint32_t kNumRanks,
-          uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster,
+          uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster, uint32_t kForwardWaveBlocks,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -229,43 +229,57 @@ struct MegaMoEScheduler {
     }
 
     const uint32_t* decode_counts = nullptr;
-    uint32_t decode_idx = 0;
-    uint32_t decode_block_end = 0;
+    uint32_t raster_idx = 0;
+    uint32_t raster_block_end = 0;
 
-    CUTLASS_DEVICE void init_decode_raster() {
-        fetch_expert_recv_count();
-        decode_idx = blockIdx.x / 2;
+    CUTLASS_DEVICE void init_raster() {
+        raster_idx = blockIdx.x / 2;
         if constexpr (kNumExpertsPerLane == 1)
-            decode_block_end = math::warp_inclusive_sum(
+            raster_block_end = math::warp_inclusive_sum(
                 math::ceil_div(stored_num_tokens_per_expert[0], BLOCK_M), ptx::get_lane_idx());
+    }
+
+    CUTLASS_DEVICE task_info_t next_raster_task() {
+        constexpr uint32_t columns = kNumL1Clusters + kNumL2Clusters;
+        const uint32_t ordinal = raster_idx;
+        if (ordinal >= num_total_m_blocks * columns)
+            return {};
+        raster_idx += kNumSMs / 2;
+
+        // Cluster c owns ordinals c, c + grid_clusters, ... . In each bounded
+        // window all FC1 tiles precede FC2. Thus a reused ring slot's previous
+        // FC2 consumers also precede the next generation's FC1 writers.
+        uint32_t begin = 0, blocks = num_total_m_blocks, offset = ordinal;
+        if constexpr (kForwardWaveBlocks) {
+            constexpr uint32_t wave = cute::min(kForwardWaveBlocks, kNumRingBlocks);
+            begin = ordinal / (wave * columns) * wave;
+            blocks = cute::min(wave, num_total_m_blocks - begin);
+            offset = ordinal % (wave * columns);
+        }
+        const uint32_t fc1 = blocks * kNumL1Clusters;
+        const bool first = offset < fc1;
+        const uint32_t index = first ? offset : offset - fc1;
+        const uint32_t block = begin + (first ? index / kNumL1Clusters : index / kNumL2Clusters);
+        const uint32_t column = first ? index % kNumL1Clusters : index % kNumL2Clusters;
+        const auto phase = first ? BlockPhase::Linear1 : BlockPhase::Linear2;
+        const uint32_t n = first ? L1_SHAPE_N : L2_SHAPE_N;
+        const uint32_t k = first ? L1_SHAPE_K : L2_SHAPE_K;
+        if constexpr (kNumExpertsPerLane == 1) {
+            const uint32_t expert = __ffs(__ballot_sync(0xffffffff, raster_block_end > block)) - 1;
+            const uint32_t rows = stored_num_tokens_per_expert[0];
+            const uint32_t begin = raster_block_end - math::ceil_div(rows, BLOCK_M);
+            const uint32_t local = block - ptx::exchange(begin, expert);
+            const uint32_t valid = cute::min(BLOCK_M, ptx::exchange(rows, expert) - local * BLOCK_M);
+            return task_info_t(phase, expert, local, column, block, valid, n, k);
+        } else {
+            return create_task(phase, block, column, n, k);
+        }
     }
 
     CUTLASS_DEVICE bool get_next_task(task_info_t& task_info) {
         if constexpr (kStaticRaster) {
-            // Every warp in both CTAs independently replays the same raster.
-            // Each FC2 tile depends only on FC1 tiles with lower linear indices.
-            const uint32_t fc1 = num_total_m_blocks * kNumL1Clusters;
-            if (decode_idx >= fc1 + num_total_m_blocks * kNumL2Clusters)
-                return false;
-            const bool first = decode_idx < fc1;
-            const uint32_t index = first ? decode_idx : decode_idx - fc1;
-            const uint32_t cols = first ? kNumL1Clusters : kNumL2Clusters;
-            const uint32_t block = index / cols;
-            const auto phase = first ? BlockPhase::Linear1 : BlockPhase::Linear2;
-            const uint32_t n = first ? L1_SHAPE_N : L2_SHAPE_N;
-            const uint32_t k = first ? L1_SHAPE_K : L2_SHAPE_K;
-            if constexpr (kNumExpertsPerLane == 1) {
-                const uint32_t expert = __ffs(__ballot_sync(0xffffffff, decode_block_end > block)) - 1;
-                const uint32_t rows = stored_num_tokens_per_expert[0];
-                const uint32_t begin = decode_block_end - math::ceil_div(rows, BLOCK_M);
-                const uint32_t local = block - ptx::exchange(begin, expert);
-                const uint32_t valid = cute::min(BLOCK_M, ptx::exchange(rows, expert) - local * BLOCK_M);
-                task_info = task_info_t(phase, expert, local, index % cols, block, valid, n, k);
-            } else {
-                task_info = create_task(phase, block, index % cols, n, k);
-            }
-            decode_idx += kNumSMs / 2;
-            return true;
+            task_info = next_raster_task();
+            return task_info.is_valid();
         }
         task_info_full_barriers[sched_stage_idx].wait(sched_phase);
         task_info = task_infos[sched_stage_idx];
@@ -451,13 +465,18 @@ struct MegaMoEScheduler {
         // Wait dispatch's results
         fetch_expert_recv_count();
 
+        if constexpr (kForwardWaveBlocks) init_raster();
+
         // Generate routed tasks. Keep the original wait -> claim -> publish ordering:
         // `get_next_task()` advances global task counters and must not run before the
         // schedule slot is released by consumers.
         task_info_t task_info;
         do {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-            task_info = get_next_task();
+            if constexpr (kForwardWaveBlocks)
+                task_info = next_raster_task();
+            else
+                task_info = get_next_task();
             if (task_info.is_valid()) publish_task(task_info, lane_idx);
         } while (task_info.is_valid());
 

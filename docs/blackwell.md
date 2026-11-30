@@ -65,6 +65,23 @@ infer.close()
 
 开关的两种设置均按本次调用选择 M。单机根据本地 token 数估算每个专家的负载，多机按提交给节点内核的窗口行数估算。两次前向 GEMM 的 N 均为 128，BF16 的 K 为 64，NVFP4 在 I 可被 256 整除时用 K256，其余支持的形状用 K128。B300 无需预报负载。`tools/autotune.py` 识别 B300 后跳过 Hopper 的离线搜索。
 
+### 单机 training / prefill 的静态调度
+
+BF16 和 NVFP4 默认动态领取 FC1、FC2 tile。静态调度给每对 CTA 分配固定步长的任务序列，每个窗口先排 FC1、再排 FC2。窗口以 M block 计数，上限取本次工作区的 ring 深度。两种调度共用 M/N/K 选择、路由和累加顺序。
+
+单机 B300 上可用以下命令为训练前向与 prefill 分别选窗口。训练计时使用标准布局并写入反向所需的中间结果，prefill 使用分块权重。计时覆盖融合 kernel。
+
+```bash
+torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
+  --model qwen35b --precision bf16 --capacity 20480 --tokens 512 1024 2048 8192 20480 \
+  --waves 16 32 48 64 --output build/forward-profile.json
+export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
+```
+
+在相同路由上交错测量动态和静态候选，用独立路由复测动态与最快的静态候选。静态 p50 至少降低 1.5% 时写入该窗口，否则写入 0。创建 runtime 时读取配置，按模型形状、精度、EP、SM 数、ring 大小、权重布局、是否保存反向状态和每卡 token 数精确匹配。未命中时使用动态调度。也可用 `WEFTMOE_SM103_FORWARD_WAVE_BLOCKS=32` 强制静态窗口，设为 `0` 强制动态。
+
+本仓库的 B300 EP8 实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
+
 ### 单机 decode
 
 在单机推理的 `TensorRuntime` 上设置 `training=False, decode_only=True` 可启用 decode。BF16 使用 `inference`，预打包的 NVFP4 使用 `inference_nvfp4`。按照每卡服务的最大 decode token 数设置 `max_tokens`。同一个 runtime 可以为多种 token 数捕获 CUDA Graph，每个 bucket 在捕获前先预热一次。

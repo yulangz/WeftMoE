@@ -36,7 +36,7 @@ template <
     float kActivationClamp,
     bool kFastMath,
     bool kSave = false,
-    uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, bool kTiledWeights = false,
+    uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, bool kTiledWeights = false, uint32_t kForwardWaveBlocks = 0,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -245,7 +245,7 @@ routed_bf16(void* y,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster>(
+        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -298,8 +298,10 @@ routed_bf16(void* y,
         // Compute warps can already be waiting here while dispatch uses barrier 0.
         __barrier_sync(15);
         scheduler.decode_counts = shared_storage.expert_token_count;
-        if constexpr (kStaticRaster)
-            scheduler.init_decode_raster();
+        if constexpr (kStaticRaster) {
+            scheduler.fetch_expert_recv_count();
+            scheduler.init_raster();
+        }
     }
 
     // Different warp roles

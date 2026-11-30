@@ -1,14 +1,12 @@
 """Offline SM103 decode tile/raster search with bitwise checks against training and prefill."""
 
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
 import random
 import statistics
 import sys
-import tempfile
 
 import torch
 import torch.distributed as dist
@@ -16,7 +14,7 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks.models import add_model_arguments, resolve_model
 from benchmarks.workload import decode_routes
-from tools.autotune_common import choose_confirmed_candidate, confirmation_finalists
+from tools.autotune_common import choose_confirmed_candidate, confirmation_finalists, publish_profile
 from weftmoe.blackwell import prepare_bf16_weights
 from weftmoe.blackwell_cutlass import (
     DECODE_TILES,
@@ -26,22 +24,6 @@ from weftmoe.blackwell_cutlass import (
 )
 from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime
-
-
-def publish(path, key, winners):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        profiles = json.loads(path.read_text()) if path.exists() else {}
-        profiles.setdefault(key, {}).update(
-            {str(n): config for n, config in winners.items()}
-        )
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, delete=False
-        ) as tmp:
-            json.dump(profiles, tmp, indent=2, sort_keys=True)
-            tmp.write("\n")
-        os.replace(tmp.name, path)
 
 
 def check_bits(actual, reference, label):
@@ -236,7 +218,7 @@ def tune(args, group):
                 args, n, configs, incumbent, (decode, prefill, train), weights, packed, group, tiled_weights=tiled_weights
             )
         if rank == 0:
-            publish(args.output, key, winners)
+            publish_profile(args.output, key, winners)
     finally:
         for rt in (train, prefill, decode):
             rt.close()

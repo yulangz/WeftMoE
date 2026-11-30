@@ -13,6 +13,20 @@
 
 EP16 的 DeepEP 使用 NVSHMEM 3.5.19 和[双机 RoCE 补丁](../benchmarks/sm100/deepep-v1.2.1-nvshmem35.patch)。
 
+## 单机 EP8 training / prefill 前向调度
+
+8 卡 B300 上固定 M/N/K 和路由，比较动态领取与静态划分。下表为静态方案相对动态方案的融合 kernel p50 耗时降幅，负值表示动态更快。训练前向写入反向所需的中间结果，prefill 使用分块权重。工作区容量为每卡 20480 token。
+
+| Qwen3.5-35B-A3B 每卡 token | BF16 training | BF16 prefill | NVFP4 training | NVFP4 prefill |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | −1.1% | 0.2% | −1.8% | 1.9% |
+| 1024 | −0.2% | 0.3% | −0.2% | 6.0% |
+| 2048 | 1.4% | 3.1% | 3.3% | 8.0% |
+| 8192 | 7.3% | 7.4% | 9.1% | 14.4% |
+| 20480 | 6.5% | 6.9% | 9.9% | 15.8% |
+
+35B 每档搜索 16、32、48、64 个 M block 的窗口，7 组路由选型，另取 15 组路由复测。每组 CUDA Graph 回放 16 次，先取最慢 rank 再计算跨路由 p50。种子为 3141，专家路由偏置标准差为 0.5。作业使用 PyTorch 2.13.0+cu130，NCCL 启动日志报告 2.31.2。122B 与 DeepSeek V4 Flash 另测每卡 8192 token。122B 的 BF16 训练前向、prefill 分别降低 2.8%、3.2%，NVFP4 两项均由动态胜出。Flash 的 BF16、NVFP4 两项也均由动态胜出。CSV 包含三个模型的逐档耗时、窗口选择和各组复测样本。[实测数据](../benchmarks/sm100/forward-schedule-results.csv) · [调优与启用方式](blackwell.md#单机-training--prefill-的静态调度)
+
 ## 单机 EP8 decode 专用 kernel
 
 ### 跨卡完成信号与权重布局
