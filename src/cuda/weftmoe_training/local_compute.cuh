@@ -230,7 +230,7 @@ __device__ __forceinline__ void compute_fp8_tile(
 
 }
 
-template <bool FP8 = false, class Scheduler = Schedule, bool Network = false>
+template <bool FP8, class Scheduler, bool Network = false>
 __device__ __forceinline__ void
 produce(const ForwardKernelArgs &a, Shared &s, const CUtensorMap &x_map,
         const CUtensorMap &s_map, const CUtensorMap &w1_map,
@@ -252,7 +252,11 @@ produce(const ForwardKernelArgs &a, Shared &s, const CUtensorMap &x_map,
       const auto &ready = t.fc2 ? slot.fc1_done : slot.x_full;
       const auto target =
           std::uint64_t(t.generation) * (t.fc2 ? kFc1Tiles : kM);
-      while (ring::acquire(ready) < target) {
+      if (Network || kFc1Tiles > 64 || !t.fc2) {
+        while (ring::acquire(ready) < target) {}
+      } else if (t.generation > 1) {
+        // Do not confuse a matching parity from two S generations ago.
+        while (ring::acquire(slot.fc2_done) < std::uint64_t(t.generation - 1) * kFc2Readers) {}
       }
       if constexpr (Network && WEFTMOE_TRAINING_RETURN_INDEPENDENT_TX) {
         if (t.fc2) {
@@ -281,7 +285,22 @@ produce(const ForwardKernelArgs &a, Shared &s, const CUtensorMap &x_map,
     __syncwarp();
     const auto reduction =
         t.fc2 ? forward_tuning::kMainIntermediate : forward_tuning::kMainHidden;
+    std::uint64_t pending = ~0ULL;
     for (unsigned k = 0; k < reduction; k += (FP8 ? 128U : kK)) {
+      if constexpr (!Network && kFc1Tiles <= 64) {
+        constexpr unsigned width = kN / 2;
+        constexpr unsigned bits = ((FP8 ? 128U : kK) + width - 1) / width;
+        if (t.fc2) {
+          const auto mask = ((1ULL << bits) - 1) << (k / width);
+          if (pending & mask) {
+            const auto expected = (t.generation & 1) ? ~0ULL : 0ULL;
+            do {
+              pending = ring::acquire(slot.fc1_columns) ^ expected;
+            } while (pending & mask);
+            asm volatile("fence.proxy.async.global;" ::: "memory");
+          }
+        }
+      }
       s.empty[stage].wait(phase ^ 1U);
       if constexpr (FP8) {
         auto *sa = fp8_scales(s, stage), *sb = sa + kM;
@@ -356,7 +375,7 @@ produce(const ForwardKernelArgs &a, Shared &s, const CUtensorMap &x_map,
 #endif
 }
 
-template <bool FP8 = false, class Scheduler = Schedule, bool Network = false, class Matrix = Mma,
+template <bool FP8, class Scheduler, bool Network = false, class Matrix = Mma,
           unsigned WaitGroup = forward_tuning::kWgmmaWaitGroup>
 __device__ __forceinline__ void compute(const ForwardKernelArgs &a, Shared &s,
                                         const CUtensorMap &output_map) {
@@ -508,7 +527,7 @@ __device__ __forceinline__ void compute(const ForwardKernelArgs &a, Shared &s,
       if constexpr (Network) {
         static_v4_store_fc2_register_tile<kN>(a, accum, t.rows, t.column * kN,
                                               t.block);
-      } else
+      } else if (!t.padding)
         static_v4_push_fc2_tile<Mma, kN, kM, kMathThreads, true>(
             a, s.output, accum, t.row, t.rows, t.column * kN, t.block);
       // This is an S read-retirement credit, not contribution publication.
@@ -558,7 +577,7 @@ __device__ __forceinline__ void compute(const ForwardKernelArgs &a, Shared &s,
       // X and S have independent lifetimes. Pull can recycle X as soon as
       // all FC1 tiles retire, but the new S must wait for the previous FC2.
       while (ring::acquire(slot.fc2_done) <
-             std::uint64_t(t.generation - 1U) * kFc2Tiles) {
+             std::uint64_t(t.generation - 1U) * (Network ? kFc2Tiles : kFc2Readers)) {
       }
       if (a.saved_ab)
         static_v4_save_fc1_tile<kN>(a, accum, t.rows, t.column * kN / 2U,
@@ -573,8 +592,12 @@ __device__ __forceinline__ void compute(const ForwardKernelArgs &a, Shared &s,
       // All writers complete their vector stores before S-ready publication.
       __threadfence();
       collective_scope_sync<kMathThreads, 7U>();
-      if (threadIdx.x == 0U)
+      if (threadIdx.x == 0U) {
+        if constexpr (!Network && kFc1Tiles <= 64)
+          asm volatile("red.release.gpu.global.xor.b64 [%0], %1;" ::
+                       "l"(&slot.fc1_columns), "l"(1ULL << t.column) : "memory");
         arrive(slot.fc1_done, 1U);
+      }
       collective_scope_sync<kMathThreads, 7U>();
     }
     if (t.fc2) {

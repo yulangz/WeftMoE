@@ -1,9 +1,5 @@
 #pragma once
 
-#ifndef WEFTMOE_FP8_FWD_WAVE_BLOCKS
-#define WEFTMOE_FP8_FWD_WAVE_BLOCKS 0
-#endif
-
 namespace weftmoe_training::local {
 
 constexpr unsigned kM = 128U, kN = forward_tuning::kFc1TileN, kK = 64U;
@@ -19,6 +15,13 @@ using Resources =
 using Barrier = cutlass::arch::ClusterTransactionBarrier;
 using Mma = hopper::BF16Mma<kN>;
 
+// The peer CTA's TMA producer publishes one descriptor per CTA. Each of the
+// nine consumer warps in both CTAs acknowledges before a slot can be reused.
+struct ClusterTasks {
+  alignas(16) uint4 info[2][2];
+  Barrier full[2], empty[2];
+};
+
 // Input stages never alias the epilogue. The producer can prefetch the next
 // task while math writes the previous task's SwiGLU or remote contribution.
 struct Shared {
@@ -27,6 +30,7 @@ struct Shared {
   alignas(1024) transport::BFloat16 output[kM * kN];
   alignas(1024) unsigned char pull[3][kPullBufferBytes];
   Barrier full[kStages], empty[kStages], pull_full[3];
+  ClusterTasks tasks;
 };
 
 // Block weights need two scales per N128 for interleaved gate/up, rather
@@ -41,111 +45,219 @@ __device__ __forceinline__ float *fp8_scales(Shared &s, unsigned stage) {
 struct Task {
   unsigned expert, block, column, rows, row, generation;
   bool fc2;
+  bool padding = false;
 };
 
-// Every CTA owns one residue of the same immutable task stream. Expert waves
-// larger than the payload ring are split at full M-block boundaries, never
-// at source-token windows. Producer and math replay this stream independently.
-struct Schedule {
-  const ForwardKernelArgs &a;
-  unsigned expert = 0U, begin = 0U, end = 0U, index;
-  unsigned cached_expert = ~0U, expert_begin = 0U, expert_end = 0U, rows = 0U;
+constexpr unsigned kFc1Pairs = kFc1Tiles / 2;
+constexpr unsigned kFc2Pairs = (kFc2Tiles + 1) / 2;
+constexpr unsigned kFc2Readers = 2 * kFc2Pairs;
 
-  __device__ explicit Schedule(const ForwardKernelArgs &args)
-      : a(args), index(blockIdx.x) {}
-
-  __device__ __forceinline__ bool next(Task &t) {
-    const auto owned = a.dispatch.sizes.owned_expert_count;
-    while (expert < owned) {
-      if (cached_expert != expert) {
-        // Geometry is immutable within this invocation. Keep the current
-        // expert in warp-uniform registers across all its FC1/FC2 tiles.
-        expert_begin = __shfl_sync(
-            0xffffffffU, unsigned(a.ring.expert_blocks[expert]), 0);
-        expert_end = __shfl_sync(
-            0xffffffffU, unsigned(a.ring.expert_blocks[expert + 1U]), 0);
-        rows = __shfl_sync(0xffffffffU, unsigned(a.ring.expert_rows[expert]), 0);
-        cached_expert = expert;
+#if defined(CUTE_ARCH_MMA_SM90A_ENABLED)
+struct TaskReader {
+  unsigned sequence = 0, next_rows = 0;
+  const unsigned depth;
+  __device__ explicit TaskReader(const ForwardKernelArgs &a) : depth(a.ring.depth) {}
+  __device__ bool next(Task &t) {
+    if (next_rows) {
+      ++t.block;
+      t.rows = next_rows;
+      t.row += kM;
+      if (t.row == depth * kM) {
+        t.row = 0;
+        ++t.generation;
       }
-      if (end == begin)
-        end = min(expert_end, begin + a.ring.depth);
-      const auto blocks = end - begin;
-      const auto fc1 = blocks * kFc1Tiles;
-      const auto total = fc1 + blocks * kFc2Tiles;
-      if (index < total) {
-        const bool fc2 = index >= fc1;
-        const auto linear = fc2 ? index - fc1 : index;
-        const auto columns = fc2 ? kFc2Tiles : kFc1Tiles;
-        constexpr unsigned Group = 16U;
-        const auto group = linear / (blocks * Group);
-        const auto width = min(Group, columns - group * Group);
-        const auto within = linear - group * blocks * Group;
-        const auto block = begin + within / width;
-        t = {expert,
-             block,
-             group * Group + within % width,
-             min(kM, rows - (block - expert_begin) * kM),
-             block % a.ring.depth * kM,
-             block / a.ring.depth + 1U,
-             fc2};
-        index += gridDim.x;
-        return true;
-      }
-      index -= total;
-      begin = end;
-      if (end == expert_end)
-        ++expert;
-    }
-    return false;
-  }
-};
-
-// Schedule FC1 across an entire bounded ring wave before FC2 so resident
-// CTAs can process different experts while waiting for FC1 dependencies.
-// Producer and math must replay this same stream, including cluster pairs.
-struct FP8Schedule {
-  const ForwardKernelArgs &a;
-  unsigned begin = 0, index = blockIdx.x;
-  __device__ explicit FP8Schedule(const ForwardKernelArgs &args) : a(args) {}
-  __device__ __forceinline__ bool next(Task &t) {
-    const auto total_blocks = unsigned(a.ring.state->blocks);
-    while (begin < total_blocks) {
-      // Small experts benefit from shorter peer-input dependencies. Larger
-      // experts need a wider wave to keep enough independent GEMMs in flight.
-      const auto wave = WEFTMOE_FP8_FWD_WAVE_BLOCKS
-          ? unsigned(WEFTMOE_FP8_FWD_WAVE_BLOCKS)
-          : max(1U, (kFc1Tiles <= 4U ? 128U : 256U) / kFc1Tiles);
-      const auto capacity = min(a.ring.depth, wave);
-      const auto blocks = min(capacity, total_blocks - begin);
-      const auto first = blocks * kFc1Tiles;
-      const auto total = first + blocks * kFc2Tiles;
-      if (index >= total) {
-        index -= total;
-        begin += blocks;
-        continue;
-      }
-      const bool fc2 = index >= first;
-      const auto linear = fc2 ? index - first : index;
-      const auto columns = fc2 ? kFc2Tiles : kFc1Tiles;
-      const auto block = begin + linear / columns;
-      unsigned lo = 0, hi = a.dispatch.sizes.owned_expert_count;
-      while (lo + 1U < hi) {
-        const auto middle = (lo + hi) / 2U;
-        if (a.ring.expert_blocks[middle] <= block)
-          lo = middle;
-        else
-          hi = middle;
-      }
-      const auto rows = unsigned(a.ring.expert_rows[lo]);
-      t = {lo, block, linear % columns,
-           min(kM, rows - (block - unsigned(a.ring.expert_blocks[lo])) * kM),
-           block % a.ring.depth * kM, block / a.ring.depth + 1U, fc2};
-      index += gridDim.x;
+      next_rows = 0;
       return true;
     }
+    extern __shared__ __align__(1024) unsigned char storage[];
+    auto &q = reinterpret_cast<Shared *>(storage)->tasks;
+    const unsigned stage = sequence % 2;
+    q.full[stage].wait((sequence / 2) % 2);
+    // tile carries expert, canonical M block, N tile and valid M. ring
+    // carries physical row, generation, phase and canonical row offset.
+    const uint4 tile = q.info[stage][0], ring = q.info[stage][1];
+    t = {tile.x, tile.y, tile.z, min(kM, tile.w), ring.x, ring.y, ring.z != 0};
+    // An odd final FC2 column still needs two multicast participants.
+    // The peer loads the same column and retires its reads without storing.
+    if constexpr (kFc2Tiles % 2) {
+      t.padding = t.fc2 && t.column == kFc2Tiles;
+      if (t.padding) --t.column;
+    }
+    next_rows = tile.w - t.rows;
+    __syncwarp();
+    if ((threadIdx.x % 32) == 0) q.empty[stage].arrive(1);
+    ++sequence;
+    return tile.w != 0;
+  }
+};
+
+__device__ inline void publish_descriptor(ClusterTasks &q, unsigned stage, unsigned rank,
+                                          uint4 tile, uint4 ring) {
+  const auto barrier = cute::set_block_rank(cute::cast_smem_ptr_to_uint(&q.full[stage]), rank);
+  const auto dst = cute::set_block_rank(cute::cast_smem_ptr_to_uint(q.info[stage]), rank);
+  q.full[stage].arrive_and_expect_tx(2 * sizeof(uint4), rank);
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+               :: "r"(dst), "r"(tile.x), "r"(tile.y), "r"(tile.z), "r"(tile.w), "r"(barrier) : "memory");
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.u32 [%0], {%1,%2,%3,%4}, [%5];"
+               :: "r"(dst + 16), "r"(ring.x), "r"(ring.y), "r"(ring.z), "r"(ring.w), "r"(barrier) : "memory");
+}
+
+// Claim only after the descriptor slot is free. A bounded ring can be
+// smaller than the unconstrained live frontier. In that case, advance the
+// other phase whenever the preferred task still needs an unissued producer
+// or an unissued reader of the previous generation of its physical slot.
+__device__ inline unsigned claim_phase_pair(const ForwardKernelArgs &a, unsigned blocks, unsigned depth,
+                                             bool &fc2) {
+  auto *state = a.ring.state;
+  const bool prefer_fc2 = fc2;
+  unsigned x = atomicAdd(&state->forward_fc1_head, 0u);
+  unsigned y = atomicAdd(&state->forward_fc2_head, 0u);
+  while (true) {
+    const unsigned xb = x / kFc1Pairs, yb = y / kFc2Pairs;
+    if (xb >= blocks && yb >= blocks) return ~0u;
+    const bool x_ok = xb < blocks && (xb < depth || xb - depth < yb);
+    const bool y_ok = yb < blocks && yb < xb;
+    fc2 = y_ok && (prefer_fc2 || !x_ok);
+    if (x_ok || y_ok) {
+      auto &index = fc2 ? y : x;
+      const auto observed = atomicCAS(fc2 ? &state->forward_fc2_head : &state->forward_fc1_head,
+                                      index, index + 1);
+      if (observed == index) return index;
+    }
+    x = atomicAdd(&state->forward_fc1_head, 0u);
+    y = atomicAdd(&state->forward_fc2_head, 0u);
+  }
+}
+
+// Notify publishes the M128 block prefix and, for M256 tickets, a separate
+// group prefix rounded at each expert boundary. Cache the first 32 ranges in
+// warp registers; search the group prefix cooperatively for later experts.
+template <unsigned Fc1Burst, unsigned Fc2Burst, unsigned TaskM>
+struct PeerProducerSchedule : TaskReader {
+  static_assert(Fc1Burst >= 1 && Fc1Burst <= 4);
+  static_assert(Fc2Burst >= 1 && Fc2Burst <= 4);
+  static_assert(TaskM == kM || TaskM == 2 * kM);
+  const ForwardKernelArgs &a;
+  unsigned groups, group_begin, group_end, block_begin, rows;
+  unsigned warm, phase_ticket = 0;
+  bool guarded, first_drained = false;
+  const unsigned slices;
+  const std::uint64_t *group_prefix;
+
+  __device__ explicit PeerProducerSchedule(const ForwardKernelArgs &args)
+      : TaskReader(args), a(args), slices(args.ring.depth >= 2 ? TaskM / kM : 1),
+        group_prefix(slices == 1 ? args.ring.expert_blocks : args.ring.expert_m256) {
+    const unsigned lane = threadIdx.x % 32, owned = a.dispatch.sizes.owned_expert_count;
+    rows = lane < owned ? a.ring.expert_rows[lane] : 0;
+    block_begin = lane < owned ? a.ring.expert_blocks[lane] : 0;
+    group_begin = lane < owned ? group_prefix[lane] : 0;
+    group_end = lane < owned ? group_prefix[lane + 1] : 0;
+    groups = group_prefix[owned];
+    // Seed enough complete FC1 groups for one wave of FC2 pairs.
+    const unsigned clusters = gridDim.x / 2;
+    const unsigned initial = ((clusters + kFc2Pairs - 1) / kFc2Pairs) * kFc1Pairs;
+    warm = max(2u, (initial + clusters - 1) / clusters);
+    // Check both frontiers whenever X/S can wrap or FC2 could outrun FC1.
+    guarded = a.ring.state->blocks > a.ring.depth || Fc2Burst * kFc1Pairs > kFc2Pairs;
+  }
+
+  // Find the last start <= g. Equal starts skip empty experts. Each ballot
+  // reduces the candidate range to at most ceil((end - begin) / 32).
+  __device__ unsigned tail_expert(unsigned g, unsigned lane) const {
+    unsigned begin = 32, end = a.dispatch.sizes.owned_expert_count;
+    while (end - begin > 1) {
+      const unsigned stride = (end - begin + 31) / 32;
+      const unsigned probe = begin + (lane + 1) * stride;
+      const auto mask = __ballot_sync(~0u, probe < end && group_prefix[probe] <= g);
+      begin += __popc(mask) * stride;
+      end = min(end, begin + stride);
+    }
+    return begin;
+  }
+
+  __device__ void issue(ClusterTasks &q, unsigned seq) {
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned stage = seq % 2, phase = (seq / 2) % 2;
+    q.empty[stage].wait(phase ^ 1u);
+    bool fc2 = !warm && phase_ticket < Fc2Burst;
+    unsigned pair = 0;
+    if (!lane) {
+      if (guarded) {
+        pair = claim_phase_pair(a, groups, a.ring.depth / slices, fc2);
+      } else {
+        auto *state = a.ring.state;
+        fc2 |= first_drained;
+        if (!fc2) {
+          pair = atomicAdd(&state->forward_fc1_head, 1u);
+          first_drained = fc2 = pair >= groups * kFc1Pairs;
+        }
+        if (fc2) {
+          pair = atomicAdd(&state->forward_fc2_head, 1u);
+          if (pair >= groups * kFc2Pairs) pair = ~0u;
+          else {
+            const unsigned required = (pair / kFc2Pairs + 1) * kFc1Pairs;
+            unsigned claimed;
+            do {
+              asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];"
+                           : "=r"(claimed) : "l"(&state->forward_fc1_head) : "memory");
+            } while (claimed < required);
+          }
+        }
+      }
+    }
+    pair = __shfl_sync(~0u, pair, 0);
+    fc2 = __shfl_sync(~0u, unsigned(fc2), 0);
+    uint4 tile{}, ring{};
+    if (pair != ~0u) {
+      const auto columns = fc2 ? kFc2Pairs : kFc1Pairs;
+      const auto g = pair / columns;
+      const unsigned owners = __ballot_sync(~0u, group_begin <= g && g < group_end);
+      unsigned expert, start, count, offset;
+      if (owners) {
+        expert = __ffs(owners) - 1;
+        start = __shfl_sync(~0u, block_begin, expert);
+        offset = __shfl_sync(~0u, group_begin, expert);
+        count = __shfl_sync(~0u, rows, expert);
+      } else {
+        expert = tail_expert(g, lane);
+        offset = group_prefix[expert];
+        count = a.ring.expert_rows[expert];
+        start = a.ring.expert_blocks[expert];
+      }
+      const unsigned first_block = (g - offset) * slices;
+      const unsigned block = start + first_block;
+      tile = make_uint4(expert, block, 2 * (pair % columns) + lane,
+                        min(slices * kM, count - first_block * kM));
+      ring = make_uint4(block % a.ring.depth * kM, block / a.ring.depth + 1, fc2, 0);
+      if (warm) {
+        --warm;
+      } else if (fc2) {
+        phase_ticket = min(phase_ticket + 1, Fc2Burst);
+      } else if constexpr (Fc1Burst == 1) {
+        phase_ticket = 0;
+      } else {
+        phase_ticket = max(phase_ticket, Fc2Burst) + 1;
+        if (phase_ticket == Fc2Burst + Fc1Burst) phase_ticket = 0;
+      }
+    }
+    if (lane < 2) publish_descriptor(q, stage, lane, tile, ring);
+    __syncwarp();
+  }
+  // Publish before consuming the ticket locally. Both M128 slices of an M256
+  // task reuse one descriptor and advance the same physical ring cursor.
+  __device__ bool next(Task &t) {
+    if (next_rows) return TaskReader::next(t);
+    extern __shared__ __align__(1024) unsigned char storage[];
+    auto &q = reinterpret_cast<Shared *>(storage)->tasks;
+    const unsigned seq = sequence;
+    issue(q, seq);
+    if (TaskReader::next(t)) return true;
+    // Both CTAs must consume the terminal descriptor before DSM is retired.
+    q.empty[seq % 2].wait((seq / 2) % 2);
     return false;
   }
 };
+#endif
 
 __device__ __forceinline__ void arrive(std::uint64_t &word, unsigned count) {
   reduce_add_release_device(reinterpret_cast<unsigned long long *>(&word),

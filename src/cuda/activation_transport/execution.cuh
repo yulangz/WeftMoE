@@ -522,6 +522,9 @@ DeviceForwardHandle LocalCudaP2pForwardMegaKernel::enqueue(
         at<static_forward::WindowSource>(slot.device, l.window_sources);
     r.expert_rows = at<std::uint64_t>(slot.device, l.expert_rows);
     r.expert_blocks = at<std::uint64_t>(slot.device, l.expert_blocks);
+    if (l.expert_m256 &&
+        (weight.fp8.w1 ? forward_tuning::kLocalFp8TaskM : forward_tuning::kLocalTaskM) == 256)
+      r.expert_m256 = at<std::uint64_t>(slot.device, l.expert_m256);
     r.blocks = at<static_forward::RingBlock>(slot.device, l.blocks);
     r.rows = at<static_forward::RingRow>(slot.device, l.rows);
     if (training_ring)

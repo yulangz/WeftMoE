@@ -45,7 +45,11 @@ INVARIANT_FORWARD = frozenset({
 INVARIANT_BACKWARD = frozenset({
     "dab_stages", "dx_stages", "dw1_stages", "dw2_stages", "dw1_claim_tiles", "dw2_claim_tiles",
 })
-INVARIANT_V4 = frozenset({"window_tokens", "contribution_windows", "decode_stages", "decode_cta_multiplier", "decode_fp8_stages", "decode_fp8_ctas"})
+INVARIANT_V4 = frozenset({
+    "window_tokens", "contribution_windows", "decode_stages", "decode_cta_multiplier",
+    "decode_fp8_stages", "decode_fp8_ctas", "local_task_m", "local_fp8_task_m",
+    "local_fc1_burst", "local_fc2_burst", "local_fp8_fc1_burst", "local_fp8_fc2_burst",
+})
 
 
 def invariant_changes(config, reference):
@@ -166,6 +170,10 @@ def candidates_for(stage, incumbent, spec, args):
                 phase, key = dotted.split(".")
                 update.setdefault(phase, {})[key] = value
             variants.append(update)
+        if stage == "forward" and not args.remotes:
+            prefix = "local_fp8" if args.fp8 else "local"
+            for fc1, fc2 in search.get("local_phase_ratios", []):
+                variants.append({"v4": {f"{prefix}_fc1_burst": fc1, f"{prefix}_fc2_burst": fc2}})
     candidates, rejected, seen = [], [], set()
     for update in [{}] + variants:
         config = copy.deepcopy(incumbent["config"])
