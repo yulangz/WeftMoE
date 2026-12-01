@@ -1,4 +1,8 @@
-"""EP2 local prefill parity for ring reuse, skew, and more than 32 owned experts."""
+"""EP2 local prefill parity for ring reuse, skew, and more than 32 owned experts.
+
+Exercise three FC2 column tiles with the default N256 profile:
+    PYTHONPATH=. TEST_HIDDEN=768 torchrun --standalone --nproc-per-node=2 tests/torchrun_hopper_prefill.py
+"""
 
 import os
 
@@ -36,7 +40,8 @@ def main():
         for fp8 in (False, True):
             rt = TensorRuntime(group=dist.group.WORLD, experts=experts, top_k=2,
                                hidden=hidden, intermediate=intermediate, max_tokens=tokens,
-                               max_rows=tokens * 4 + experts * 128, training=False, fp8_workspace=fp8)
+                               max_rows=tokens * 4 + experts * 128, training=False, fp8_workspace=fp8,
+                               allow_unvalidated_shape=(hidden == 768))
 
             def forward():
                 if fp8:
