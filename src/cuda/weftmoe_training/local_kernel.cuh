@@ -51,6 +51,8 @@ __device__ __forceinline__ void geometry(const ForwardKernelArgs &a) {
       rows += count;
     }
     a.ring.expert_blocks[owned] = blocks;
+    a.ring.state->forward_fc1_head = 0;
+    a.ring.state->forward_fc2_head = 0;
     a.ring.state->blocks = blocks;
     a.ring.state->rows = rows;
     runtime->error = error;
@@ -398,6 +400,10 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(
   // planner and launch gap (and the optional training allocation boundary).
   auto *status = peer_at<TransportDeviceStatus>(a.local_base, a.status_offset);
   if (threadIdx.x == kMathThreads) {
+    for (unsigned stage = 0; stage < 2; ++stage) {
+      s.tasks.full[stage].init(1);
+      s.tasks.empty[stage].init(2 * (kMathThreads / 32 + 1));
+    }
     for (unsigned stage = 0; stage < kStages; ++stage) {
       s.full[stage].init(1U);
       s.empty[stage].init(16U);
@@ -413,10 +419,17 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(
   forward_compute_detail::observe_compute_cluster(a);
   if (threadIdx.x < kMathThreads) {
     cutlass::arch::warpgroup_reg_alloc<FP8 ? fp8::kMathRegisters : Resources::kUnifiedMathRegisters>();
-    compute<FP8, std::conditional_t<FP8, FP8Schedule, Schedule>>(a, s, output_map);
+    compute<FP8, TaskReader>(a, s, output_map);
     before_combine<kMathThreads>(a);
   } else if (threadIdx.x < kMathThreads + 32U) {
-    produce<FP8, std::conditional_t<FP8, FP8Schedule, Schedule>>(a, s, x_map, s_map, w1_map, w2_map);
+    using Issuer = PeerProducerSchedule<
+        FP8 ? forward_tuning::kLocalFp8Fc1Burst : forward_tuning::kLocalFc1Burst,
+        FP8 ? forward_tuning::kLocalFp8Fc2Burst : forward_tuning::kLocalFc2Burst,
+        FP8 ? forward_tuning::kLocalFp8TaskM : forward_tuning::kLocalTaskM>;
+    if (cute::block_rank_in_cluster() == 1)
+      produce<FP8, Issuer>(a, s, x_map, s_map, w1_map, w2_map);
+    else
+      produce<FP8, TaskReader>(a, s, x_map, s_map, w1_map, w2_map);
   } else if (threadIdx.x < kMathThreads + 32U * (1U + kPullWarps)) {
     if constexpr (FP8) {
       if (a.fp8_source_x)

@@ -56,6 +56,9 @@ def default_header(hidden, intermediate):
     replacements = {f'WEFTMOE_{phase}_MAIN_{dim}': value
                     for phase in ('FWD', 'BWD')
                     for dim, value in (('HIDDEN', hidden), ('INTERMEDIATE', intermediate))}
+    if (hidden, intermediate) not in VALIDATED_SHAPES:
+        # Start unmeasured shapes with one ticket per phase and physical M128.
+        replacements.update(WEFTMOE_FWD_LOCAL_TASK_M=128, WEFTMOE_FWD_LOCAL_FP8_FC2_BURST=1)
     for name, value in replacements.items():
         header = re.sub(r'(#define\s+' + name + r')\s+\d+', rf'\g<1> {value}', header)
     for name, extent in [('DAB', intermediate), ('DX', hidden)]:

@@ -12,6 +12,8 @@ DEFAULTS = dict(decode_fp8_stages=3, decode_fp8_slices=1, decode_fp8_ctas=0, dec
                 network_prefill_min_tokens=0,
                 window_tokens=256, contribution_windows=2,
                 local_prefill_streaming=0, local_prefill_fast_math=0,
+                local_task_m=128, local_fp8_task_m=128,
+                local_fc1_burst=1, local_fc2_burst=1, local_fp8_fc1_burst=1, local_fp8_fc2_burst=1,
                 local_pull_warps=2, local_compact_return=0,
                 local_compact_return_max_tokens=0,
                 ordered_dispatch=0, coalesce_get=0,
@@ -41,6 +43,12 @@ MACROS = {
     "backward_return_pending": "WEFTMOE_TRAINING_BWD_RETURN_PENDING",
     "backward_wave_blocks": "WEFTMOE_TRAINING_BWD_WAVE_BLOCKS",
     "backward_dynamic_dw": "WEFTMOE_TRAINING_BWD_DYNAMIC_DW",
+    "local_fc1_burst": "WEFTMOE_FWD_LOCAL_FC1_BURST",
+    "local_fp8_fc1_burst": "WEFTMOE_FWD_LOCAL_FP8_FC1_BURST",
+    "local_fc2_burst": "WEFTMOE_FWD_LOCAL_FC2_BURST",
+    "local_fp8_fc2_burst": "WEFTMOE_FWD_LOCAL_FP8_FC2_BURST",
+    "local_task_m": "WEFTMOE_FWD_LOCAL_TASK_M",
+    "local_fp8_task_m": "WEFTMOE_FWD_LOCAL_FP8_TASK_M",
     "local_pull_warps": "WEFTMOE_TRAINING_LOCAL_PULL_WARPS",
     "local_compact_return": "WEFTMOE_TRAINING_LOCAL_COMPACT_RETURN",
     "local_compact_return_max_tokens": "WEFTMOE_TRAINING_LOCAL_COMPACT_RETURN_MAX_TOKENS",
@@ -64,7 +72,9 @@ def local_streaming_shared_bytes(config):
     """Mirror local::Shared's independently aligned stages and output arena."""
     n, stages = config["fc1_tile_n"], config["static_v4_fc1_stages"]
     payload = stages * (128 + n) * 64 * 2 + 128 * n * 2 + 3 * 4096
-    return (payload + (2 * stages + 3) * 8 + 1023) // 1024 * 1024
+    # Full/empty and pull barriers precede the 16-byte-aligned two-slot mailbox.
+    barriers = ((2 * stages + 3) * 8 + 15) // 16 * 16
+    return (payload + barriers + 96 + 1023) // 1024 * 1024
 
 
 def validate(config):
@@ -74,6 +84,9 @@ def validate(config):
             "V4 parameters must be nonnegative integers")
     choices = dict(decode_fp8_stages=(1, 2, 3), decode_fp8_slices=(0, 1), decode_fp8_ctas=(0, 32, 64, 96, 132), local_prefill_streaming=(0, 1), local_prefill_fast_math=(0, 1),
                    return_rails=(0, 1, 2, 4, 8),
+                   local_task_m=(128, 256), local_fp8_task_m=(128, 256),
+                   local_fc1_burst=(1, 2, 3, 4), local_fp8_fc1_burst=(1, 2, 3, 4),
+                   local_fc2_burst=(1, 2, 3, 4), local_fp8_fc2_burst=(1, 2, 3, 4),
                    local_pull_warps=(1, 2, 3),
                    local_compact_return=(0, 1),
                    backward_dynamic_dw=(0, 1),

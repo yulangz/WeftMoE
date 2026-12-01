@@ -12,6 +12,7 @@
     "ring"
   ],
   "forward": {
+    "local_phase_ratios": [[1, 1], [1, 2], [2, 1]],
     "variants": [
       {
         "forward.static_v4_fc1_stages": 2,

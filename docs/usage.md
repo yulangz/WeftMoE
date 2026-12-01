@@ -240,8 +240,13 @@ AB 采用两个独立的 row 1×128 FP8 平面和 scale；FWD 的 SwiGLU 也消�
 SwiGLU 反向按 M128×I128 分给 CTA，直接
 写出 Z/dAB 列缓存与 dAB 行缓存；最后完成的特征 tile 合并 dGate 后发布 dAB。
 新路径也省去不再被消费的 BF16 dR 写回；GIN 保存 canonical row FP8 dR，
-让 dU 和 dW2 共用同一次源端量化。单机 FWD 调度 wave 按约 256 个 FC1 tile
-限制长度；BWD 超过 128 个 M block 时，按约 128 个 dU tile 限制长度。
+让 dU 和 dW2 共用同一次源端量化。Hopper 单机 prefill 的每个双 CTA cluster 从 FC1、FC2 两个队列在线领票。
+每张票对应相邻的两个 N tile；第二个 CTA 的 TMA producer 同时向两个 CTA 发布任务。
+预热后按 FC1、FC2 的票数比例轮换，输入依赖和 ring 复用约束优先。
+在 `configs/autotune.json` 的 `forward.local_phase_ratios` 中指定候选票数对（每项 1–4，默认搜索 1:1、1:2、2:1）。
+`tools/autotune.py --mode inference --arch sm90` 调 BF16，加 `--fp8` 调 FP8。
+Qwen35B FP8 的预设是 1:2，其他已验证 profile 默认 1:1。
+BWD 超过 128 个 M block 时，按约 128 个 dU tile 限制长度。
 三个 profile 对应 64/32/16 个 M block；小工作量 BWD 保留 128 block。
 反向切换 dU、SwiGLU、dX 阶段时复用当前 wave 的首个专家游标。
 列向 amax 使用 BF16 成对整数归约，输出直接采用 Wgrad 的 K-major swizzle。
@@ -251,7 +256,7 @@ scale，以改善 BF16 读取和 FP8 行写出的连续性。Wgrad 让原有 pro
 继续工作，双缓冲 TMA 同时搬运数据与连续的列 scale；各 stage 独立使用 full/empty
 barrier，math warpgroup 在每个 K128 完成后归还 stage，不再逐 K128 汇合整个 math CTA。
 输出 tile 不与 operand stage 重叠，继续使用独立 CTA 调度和 BF16 TMA 梯度输出。
-`WEFTMOE_FP8_FWD_WAVE_BLOCKS` / `WEFTMOE_FP8_BWD_WAVE_BLOCKS` 默认为 0（按上述
+`WEFTMOE_FP8_BWD_WAVE_BLOCKS` 默认为 0（按上述
 列数选择），可在编译时覆盖；`WEFTMOE_FP8_WGRAD_PIPELINE=0` 可回到旧 Wgrad 流水线。
 Wgrad 默认一次领取 4 个 tile；qwen35b profile 将 `WEFTMOE_FP8_WGRAD_CLAIM_TILES`
 设为 2，以减少较大 token 数时的任务尾部等待。GEMM 复用 descriptor 和部分累加器，TMA 输入不再执行普通

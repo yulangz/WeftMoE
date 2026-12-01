@@ -285,6 +285,24 @@ inline constexpr bool kUnifiedWorkers = WEFTMOE_FWD_UNIFIED_WORKERS != 0;
 #ifndef WEFTMOE_FWD_LOCAL_PREFILL_STREAMING
 #define WEFTMOE_FWD_LOCAL_PREFILL_STREAMING 1
 #endif
+#ifndef WEFTMOE_FWD_LOCAL_FC1_BURST
+#define WEFTMOE_FWD_LOCAL_FC1_BURST 1
+#endif
+#ifndef WEFTMOE_FWD_LOCAL_FP8_FC1_BURST
+#define WEFTMOE_FWD_LOCAL_FP8_FC1_BURST 1
+#endif
+#ifndef WEFTMOE_FWD_LOCAL_FC2_BURST
+#define WEFTMOE_FWD_LOCAL_FC2_BURST 1
+#endif
+#ifndef WEFTMOE_FWD_LOCAL_FP8_FC2_BURST
+#define WEFTMOE_FWD_LOCAL_FP8_FC2_BURST 1
+#endif
+#ifndef WEFTMOE_FWD_LOCAL_TASK_M
+#define WEFTMOE_FWD_LOCAL_TASK_M 128
+#endif
+#ifndef WEFTMOE_FWD_LOCAL_FP8_TASK_M
+#define WEFTMOE_FWD_LOCAL_FP8_TASK_M 128
+#endif
 #ifndef WEFTMOE_FWD_LOCAL_PREFILL_FAST_MATH
 #define WEFTMOE_FWD_LOCAL_PREFILL_FAST_MATH 0
 #endif
@@ -301,6 +319,12 @@ inline constexpr bool local_compact_return_capacity_supported(
 }
 inline constexpr bool kLocalPrefillStreaming =
     WEFTMOE_FWD_LOCAL_PREFILL_STREAMING;
+inline constexpr unsigned kLocalFc1Burst = WEFTMOE_FWD_LOCAL_FC1_BURST;
+inline constexpr unsigned kLocalFp8Fc1Burst = WEFTMOE_FWD_LOCAL_FP8_FC1_BURST;
+inline constexpr unsigned kLocalFc2Burst = WEFTMOE_FWD_LOCAL_FC2_BURST;
+inline constexpr unsigned kLocalFp8Fc2Burst = WEFTMOE_FWD_LOCAL_FP8_FC2_BURST;
+inline constexpr unsigned kLocalTaskM = WEFTMOE_FWD_LOCAL_TASK_M;
+inline constexpr unsigned kLocalFp8TaskM = WEFTMOE_FWD_LOCAL_FP8_TASK_M;
 inline constexpr bool kLocalPrefillFastMath =
     WEFTMOE_FWD_LOCAL_PREFILL_FAST_MATH;
 inline constexpr unsigned kStaticV4CtaCount = WEFTMOE_FWD_STATIC_V4_CTA_COUNT;

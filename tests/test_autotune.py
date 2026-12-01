@@ -27,6 +27,21 @@ def test_presets_generate_valid_searches(model, mode):
         assert all(autotune.generated_header(c["config"]) for c in candidates)
 
 
+@pytest.mark.parametrize("fp8", (False, True))
+def test_local_prefill_burst_tunes_only_the_requested_precision(fp8):
+    args, spec = autotune.parse_args(["--mode", "inference"] + (["--fp8"] if fp8 else []))
+    config = autotune.load_incumbent(spec, args)
+    candidates, _ = autotune.candidates_for("forward", {"config": config}, spec, args)
+    active, other = ("local_fp8", "local") if fp8 else ("local", "local_fp8")
+    settings = [c["config"]["v4"] for c in candidates]
+
+    def ratio(v, prefix):
+        return v[f"{prefix}_fc1_burst"], v[f"{prefix}_fc2_burst"]
+
+    assert {ratio(v, active) for v in settings} == {(1, 1), (1, 2), (2, 1)}
+    assert {ratio(v, other) for v in settings} == {ratio(config["v4"], other)}
+
+
 def test_custom_shape_topology_and_resource_pruning():
     args, spec = autotune.parse_args([
         "--model", "flash", "--hidden", "2560", "--intermediate", "768",

@@ -16,6 +16,7 @@ struct alignas(64) ComputeSlot {
   std::uint64_t fc1_target;
   std::uint64_t fc2_target;
   std::uint64_t return_target;
+  std::uint64_t fc1_columns; // Local FC1 readiness, one parity bit per N tile.
   // Unlike fc2_done (S read retirement), this publishes FC2's remote stores.
   std::uint64_t fc2_published;
   std::uint64_t activation_ready; // BWD SwiGLU halves; independent of Return.
@@ -82,6 +83,7 @@ struct WindowSource {
 };
 
 struct RingState {
+  unsigned forward_fc1_head, forward_fc2_head;
   std::uint64_t block_base;
   std::uint64_t source_base;
   std::uint64_t windows;

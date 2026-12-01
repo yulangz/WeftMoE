@@ -142,6 +142,8 @@ def test_default_shape_is_independent_of_model_name():
         values=tuning.macros(header)
         assert values['WEFTMOE_FWD_MAIN_HIDDEN']==str(h)
         assert values['WEFTMOE_BWD_MAIN_INTERMEDIATE']==str(i)
+    assert tuning.macros(jit.default_header(2048,512))['WEFTMOE_FWD_LOCAL_FP8_FC2_BURST'] == '2'
+    assert tuning.macros(jit.default_header(2560,768))['WEFTMOE_FWD_LOCAL_FP8_FC2_BURST'] == '1'
     with pytest.raises(ValueError):
         jit.default_header(2049,512)
     with pytest.raises(ValueError, match='>= 512'):
