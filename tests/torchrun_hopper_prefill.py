@@ -23,7 +23,7 @@ def main():
     assert dist.get_world_size() == 2
     hidden, intermediate = int(os.environ.get("TEST_HIDDEN", 2048)), 512
     os.environ["WEFTMOE_STATIC_RING_TOKENS"] = "16"
-    for experts, tokens in ((4, 2049), (128, 193)):
+    for experts, tokens in ((4, 2049), (130, 193)):
         torch.manual_seed(773)
         w1 = torch.randn(experts, 2 * intermediate, hidden, device="cuda", dtype=torch.bfloat16) * 0.03
         w2 = torch.randn(experts, hidden, intermediate, device="cuda", dtype=torch.bfloat16) * 0.03
@@ -34,7 +34,10 @@ def main():
         routes = torch.empty(tokens, 2, device="cuda", dtype=torch.int32)
         routes[:, 0], routes[:, 1] = experts - 1, experts - 2
         if experts > 4:
-            routes[::3, 1] = experts // 2
+            # A long empty span between local experts 32 and 63 gives equal
+            # prefixes. Finding expert 63 takes two warp lookup rounds.
+            routes[::3, 1] = experts // 2 + 31
+            routes[1::3, 1] = experts // 2 + 32
         gates = torch.randn(tokens, 2, device="cuda").softmax(1)
         reference = reference_moe(x, routes, gates, w1, w2)
         for fp8 in (False, True):

@@ -1160,6 +1160,10 @@ Layout make_layout(const ActivationTransportPoolConfig &config) {
     ring.expert_blocks =
         append(cursor, ring.max_windows * (config.max_owned_experts + 1U),
                sizeof(std::uint64_t), "window expert blocks");
+    if (local_prefill_streaming(config) && ring.depth >= 2 &&
+        (forward_tuning::kLocalTaskM == 256 || forward_tuning::kLocalFp8TaskM == 256))
+      ring.expert_m256 = append(cursor, std::uint64_t(config.max_owned_experts) + 1,
+                                sizeof(std::uint64_t), "local M256 expert prefixes");
     if (config.max_nodes > 1U) {
       ring.return_capacity = rail_return_slots(config);
       ring.return_slots = append(

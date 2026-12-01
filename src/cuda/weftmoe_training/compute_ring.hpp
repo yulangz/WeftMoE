@@ -180,6 +180,7 @@ struct ComputeRingView {
   WindowSource *window_sources = nullptr; // [windows, bounded source group]
   std::uint64_t *expert_rows = nullptr;   // [windows, owned]
   std::uint64_t *expert_blocks = nullptr; // [windows, owned+1]
+  std::uint64_t *expert_m256 = nullptr;   // Local M256 group prefixes [owned+1].
   RingBlock *blocks = nullptr;
   RingRow *rows = nullptr; // Immutable reverse metadata, not stored in X.
   PullPacket *pull_packets = nullptr;
@@ -204,7 +205,7 @@ struct ComputeRingLayout {
   std::size_t contribution_rows = 0;
   std::size_t source_epochs = 0;
   std::size_t source_reserved = 0;
-  std::size_t window_prefix = 0, expert_rows = 0, expert_blocks = 0;
+  std::size_t window_prefix = 0, expert_rows = 0, expert_blocks = 0, expert_m256 = 0;
   std::size_t window_sources = 0;
   std::size_t blocks = 0, rows = 0;
   std::size_t tape_rows = 0;

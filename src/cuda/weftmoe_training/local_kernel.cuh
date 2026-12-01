@@ -38,7 +38,7 @@ __device__ __forceinline__ void geometry(const ForwardKernelArgs &a) {
       error |=
           peer_at<DeviceDispatchRuntime>(a.peer_bases[source], runtime_offset)
               ->error != 0U;
-    std::uint64_t blocks = 0U, rows = 0U;
+    std::uint64_t blocks = 0U, rows = 0U, groups_m256 = 0U;
     for (unsigned expert = 0; expert < owned; ++expert) {
       unsigned count = 0U;
       if (!error)
@@ -47,10 +47,15 @@ __device__ __forceinline__ void geometry(const ForwardKernelArgs &a) {
                                               expert];
       a.ring.expert_rows[expert] = count;
       a.ring.expert_blocks[expert] = blocks;
-      blocks += (count + kM - 1U) / kM;
+      if (a.ring.expert_m256) {
+        a.ring.expert_m256[expert] = groups_m256;
+        groups_m256 += (std::uint64_t(count) + 2 * kM - 1) / (2 * kM);
+      }
+      blocks += (std::uint64_t(count) + kM - 1) / kM;
       rows += count;
     }
     a.ring.expert_blocks[owned] = blocks;
+    if (a.ring.expert_m256) a.ring.expert_m256[owned] = groups_m256;
     a.ring.state->forward_fc1_head = 0;
     a.ring.state->forward_fc2_head = 0;
     a.ring.state->blocks = blocks;

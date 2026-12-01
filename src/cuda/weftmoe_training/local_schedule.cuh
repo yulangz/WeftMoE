@@ -129,33 +129,30 @@ __device__ inline unsigned claim_phase_pair(const ForwardKernelArgs &a, unsigned
   }
 }
 
-// Each lane holds the expert prefix for one of the first 32 local experts.
-// Larger expert sets reuse the same canonical M128 offsets from Notify.
+// Notify publishes the M128 block prefix and, for M256 tickets, a separate
+// group prefix rounded at each expert boundary. Cache the first 32 ranges in
+// warp registers; search the group prefix cooperatively for later experts.
 template <unsigned Fc1Burst, unsigned Fc2Burst, unsigned TaskM>
 struct PeerProducerSchedule : TaskReader {
   static_assert(Fc1Burst >= 1 && Fc1Burst <= 4);
   static_assert(Fc2Burst >= 1 && Fc2Burst <= 4);
   static_assert(TaskM == kM || TaskM == 2 * kM);
   const ForwardKernelArgs &a;
-  unsigned groups, group_begin, group_end, block_begin, rows, first_warp_groups;
+  unsigned groups, group_begin, group_end, block_begin, rows;
   unsigned warm, phase_ticket = 0;
   bool guarded, first_drained = false;
   const unsigned slices;
+  const std::uint64_t *group_prefix;
 
   __device__ explicit PeerProducerSchedule(const ForwardKernelArgs &args)
-      : TaskReader(args), a(args), slices(args.ring.depth >= 2 ? TaskM / kM : 1) {
+      : TaskReader(args), a(args), slices(args.ring.depth >= 2 ? TaskM / kM : 1),
+        group_prefix(slices == 1 ? args.ring.expert_blocks : args.ring.expert_m256) {
     const unsigned lane = threadIdx.x % 32, owned = a.dispatch.sizes.owned_expert_count;
     rows = lane < owned ? a.ring.expert_rows[lane] : 0;
     block_begin = lane < owned ? a.ring.expert_blocks[lane] : 0;
-    const unsigned count = group_count(rows);
-    group_end = count;
-    for (unsigned delta = 1; delta < 32; delta *= 2) {
-      const auto prev = __shfl_up_sync(~0u, group_end, delta);
-      if (lane >= delta) group_end += prev;
-    }
-    group_begin = group_end - count;
-    groups = first_warp_groups = __shfl_sync(~0u, group_end, 31);
-    for (unsigned e = 32; e < owned; ++e) groups += group_count(a.ring.expert_rows[e]);
+    group_begin = lane < owned ? group_prefix[lane] : 0;
+    group_end = lane < owned ? group_prefix[lane + 1] : 0;
+    groups = group_prefix[owned];
     // Seed enough complete FC1 groups for one wave of FC2 pairs.
     const unsigned clusters = gridDim.x / 2;
     const unsigned initial = ((clusters + kFc2Pairs - 1) / kFc2Pairs) * kFc1Pairs;
@@ -164,9 +161,18 @@ struct PeerProducerSchedule : TaskReader {
     guarded = a.ring.state->blocks > a.ring.depth || Fc2Burst * kFc1Pairs > kFc2Pairs;
   }
 
-  __device__ unsigned group_count(unsigned n) const {
-    const unsigned m = slices * kM;
-    return (n + m - 1) / m;
+  // Find the last start <= g. Equal starts skip empty experts. Each ballot
+  // reduces the candidate range to at most ceil((end - begin) / 32).
+  __device__ unsigned tail_expert(unsigned g, unsigned lane) const {
+    unsigned begin = 32, end = a.dispatch.sizes.owned_expert_count;
+    while (end - begin > 1) {
+      const unsigned stride = (end - begin + 31) / 32;
+      const unsigned probe = begin + (lane + 1) * stride;
+      const auto mask = __ballot_sync(~0u, probe < end && group_prefix[probe] <= g);
+      begin += __popc(mask) * stride;
+      end = min(end, begin + stride);
+    }
+    return begin;
   }
 
   __device__ void issue(ClusterTasks &q, unsigned seq) {
@@ -213,15 +219,9 @@ struct PeerProducerSchedule : TaskReader {
         offset = __shfl_sync(~0u, group_begin, expert);
         count = __shfl_sync(~0u, rows, expert);
       } else {
-        expert = 32;
-        offset = first_warp_groups;
-        while (true) {
-          count = a.ring.expert_rows[expert];
-          const unsigned n = group_count(count);
-          if (g < offset + n) break;
-          offset += n;
-          ++expert;
-        }
+        expert = tail_expert(g, lane);
+        offset = group_prefix[expert];
+        count = a.ring.expert_rows[expert];
         start = a.ring.expert_blocks[expert];
       }
       const unsigned first_block = (g - offset) * slices;
