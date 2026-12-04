@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 
 from .blackwell import BlackwellRuntime, _sorted_route_keys
-from .nvfp4 import NVFP4Runtime, _encode_row, _pack_rows, prepare_nvfp4_weights, save_routed_x
+from .nvfp4 import NVFP4Runtime, _encode_row, _pack_rows, forward_weights, save_routed_x
 from .blackwell_gin import RailWindow
 
 
@@ -284,8 +284,6 @@ class MultiNodeRuntime(BlackwellRuntime):
         self.send_offset = nodes * self.packet_stride
         self.recv_offset = self.send_offset + nodes * region_bytes
         self.rail = RailWindow(group, self.recv_offset + nodes * region_bytes, nodes)
-        if self.nvfp4 and training:
-            self.wgrad_stream = torch.cuda.Stream(device=stream.device)
         self.sizes = torch.empty(nodes, dtype=torch.int64, device=stream.device)
         self.owner_ids = torch.arange(nodes, device=stream.device, dtype=torch.int32).view(nodes, 1)
         self.dummy = torch.empty(self.cap * nodes, hidden, dtype=torch.bfloat16, device=stream.device)
@@ -374,7 +372,9 @@ class MultiNodeRuntime(BlackwellRuntime):
             options = dict(saved=buffers if save else ())
             if self.nvfp4:
                 if prepared is None:
-                    prepared = prepare_nvfp4_weights(w1, w2, weight_scales=(self.scales.w1, self.scales.w2))
+                    prepared, w1, w2 = forward_weights(
+                        w1, w2, (self.scales.w1, self.scales.w2), b.die_affinity, save,
+                    )
                 sx, sm = scales
                 if not self.compact_nvfp4:
                     _pack_rows[(cap * nodes, triton.cdiv(h, 512))](
@@ -393,7 +393,7 @@ class MultiNodeRuntime(BlackwellRuntime):
             if on_launch is not None:
                 on_launch(ready)
             if self.nvfp4 and save:
-                save_routed_x(self, buffers[2], buffers[5])
+                save_routed_x(self, buffers[-4], buffers[-1])
             bcap = b.num_max_tokens_per_rank
             mailbox = b.buffer[-bcap * k * h * 2 :].view(torch.bfloat16)
             tx = data[self.send_offset : self.recv_offset].view(torch.bfloat16)
@@ -413,13 +413,13 @@ class MultiNodeRuntime(BlackwellRuntime):
                 lengths = (
                     data[: self.send_offset].view(nodes, self.packet_stride).view(torch.int32)[:, 0].clone()
                 )
-                tape = Tape(output, (routes.clone(), w1, w2, *buffers[2:], ends, ids.ge(0), lengths))
+                tape = Tape(output, (routes.clone(), w1, w2, *buffers[-4:], ends, ids.ge(0), lengths))
                 self.tapes.add(tape)
         caller.wait_stream(self.stream)
         return tape if save else output
 
     def backward_async(self, tape, dy):
-        from .blackwell_backward import expert_gradients
+        from .blackwell_cutlass import fused_backward
 
         if tape not in self.tapes or tape.state is None:
             raise RuntimeError("Backward requires a live training tape from this runtime")
@@ -427,11 +427,10 @@ class MultiNodeRuntime(BlackwellRuntime):
             raise ValueError("Backward requires BF16 dY matching the forward output")
         routes, w1, w2, x, ab, gates, origins, ends, valid, lengths = tape.state
         self._stage_dy(dy)
-        mailbox, dw1, dw2 = getattr(self, "expert_gradients", expert_gradients)(
-            self, w1, w2, x, ab, gates, origins, ends
-        )
+        _, _, dw1, dw2 = fused_backward(self, w1, w2, x, ab, gates, origins, ends)
+        b = self.buffer
+        mailbox = b.buffer[-b.num_max_tokens_per_rank * b.num_topk * b.hidden * 2:].view(torch.bfloat16)
         dx, dgate = self._return_gradients(routes, valid, lengths, mailbox, dy)
-        torch.cuda.current_stream().wait_stream(self.wgrad_stream)
         tape.state = None
         self.tapes.discard(tape)
         return dx, dgate, dw1, dw2

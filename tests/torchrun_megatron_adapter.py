@@ -96,6 +96,7 @@ def main():
             for _ in range(2)
         ]
     )
+    model.config = config
     for i, layer in enumerate(model):
         layer.set_layer_number(i + 1)
     staged_adamw = os.environ.get("TEST_STAGED_ADAMW") == "1"
@@ -177,7 +178,8 @@ def main():
         adapter.bind_optimizer(optimizer)
     primary = os.environ.get("TEST_FP32_MASTER") == "1"
     if primary:
-        assert adapter.fp8 and (use_muon or staged_adamw) and reference_adapter
+        assert (adapter.fp8 or os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") == "1")
+        assert (use_muon or staged_adamw) and reference_adapter
         adapter.bind_fp32_masters(optimizer)
 
     def clear_gradients():
@@ -187,8 +189,7 @@ def main():
         x.grad = None
 
     for step in range(2):
-        if primary:
-            adapter.release_bf16_weights()
+        adapter.release_bf16_weights()
         clear_gradients()
         # At long sequence lengths, tiny BF16 differences between GEMM
         # implementations can flip the next layer's top-k boundary. Compare
@@ -263,7 +264,20 @@ def main():
             assert update[0] and torch.isfinite(torch.as_tensor(update[1])), update
             adapter.weights_updated()
         assert adapter.weight_version == weight_version + 1
-        if primary:
+        if primary and not adapter.fp8:
+            manager = adapter._local_masters
+            manager._drain()
+            assert not adapter.packed and adapter.master_weights is None
+            for layer in model:
+                for index, p in enumerate(adapter._parameters(layer)):
+                    kind, expert = divmod(index, layer.num_local_experts)
+                    assert p.untyped_storage().nbytes() == 0
+                    master = manager.masters[id(p)].view(p.shape).bfloat16()
+                    groups = 1 if kind else 2
+                    halves = master.reshape(groups, -1, master.size(1)).chunk(2, dim=1)
+                    for want, got in zip(halves, manager.weights[layer][kind].halves):
+                        assert torch.equal(want.reshape_as(got[expert]).cpu(), got[expert].cpu())
+        if primary and adapter.fp8:
             from weftmoe.fp8 import _quantize_fp8_weight_pair
             adapter.master_weights._drain()
             for layer in model:
@@ -280,7 +294,9 @@ def main():
         runtime = adapter.runtime
         session = adapter.session
         adapter.suspend()
-        if primary:
+        if primary and not adapter.fp8:
+            assert not adapter._local_masters.weights
+        if primary and adapter.fp8:
             assert all(t.untyped_storage().nbytes() == 0
                        for weights in adapter.master_weights.weights.values()
                        for w in weights for t in (w.data, w.scales))
@@ -327,7 +343,7 @@ def main():
             if reference_adapter else "megatron",
             flush=True,
         )
-    if primary and os.environ.get("TEST_FP32_MASTER_CHECKPOINT") == "1":
+    if primary and adapter.fp8 and os.environ.get("TEST_FP32_MASTER_CHECKPOINT") == "1":
         import copy
         adapter.release_bf16_weights()
         manager = adapter.master_weights
@@ -352,9 +368,9 @@ def main():
         assert all(p.untyped_storage().nbytes() == 0 for layer in model for p in adapter._parameters(layer))
         print(dist.get_rank(), "FP32_MASTER_CHECKPOINT_ROUNDTRIP_PASS", flush=True)
     if primary:
-        close_expected = {id(p): adapter.master_weights.masters[id(p)].view(p.shape).bfloat16().cpu()
+        close_expected = {id(p): adapter._masters.masters[id(p)].view(p.shape).bfloat16().cpu()
                           for layer in model for p in adapter._parameters(layer)}
-    manager = adapter.master_weights
+    manager = adapter._masters
     adapter.close()
     if primary:
         for layer in model:

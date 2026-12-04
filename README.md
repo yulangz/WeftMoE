@@ -36,7 +36,7 @@ B300 默认用动态 M、按模型和精度固定 N/K。开启 `batch_invariant`
 
 ### Blackwell / SM103
 
-单机 decode 专用 kernel 支持 BF16 和 NVFP4。SGLang 接入默认以分块布局保存单机 B300 的私有 BF16 专家权重，prefill 和 decode 共用一份。设置 `WEFTMOE_SGLANG_TILED_BF16=0` 可使用常规布局。[启动与热更新](docs/integration.md) · [1、16、256、512 tokens/rank 的 decode / training 延迟](docs/benchmarks-sm100.md#单机-ep8-decode-专用-kernel)
+单机 decode 支持 BF16 和 NVFP4。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [性能](docs/benchmarks-sm100.md)
 
 每节点 8 张 B300，机内 NVLink，跨机每卡双 400 Gb/s RoCE。实测环境为 CUDA 13.0、PyTorch 2.13.0+cu130、NCCL 2.29.7。
 
@@ -65,6 +65,8 @@ B300 默认用动态 M、按模型和精度固定 N/K。开启 `batch_invariant`
 | DeepSeek V4 Flash | 512 | 586.56 | 361.76 | 431.05 | 149.93 |
 
 完整训练步来自 DeepGEMM 后端实测。三个模型的完整对照及 CUTLASS 复测范围见[EP8 / EP16 逐项基准](docs/benchmarks-sm100.md#各模型实测)
+
+**GLM-5.3-Flash**（288 个路由专家，top-8）。单机 EP8、CUDA 13.4，每卡 64K tokens 时，开启双 die 亲和后，BF16 单层训练 FWD 从 24.48 降至 23.30 ms，BWD 从 47.60 降至 46.00 ms。[16K / 64K / 256K 的 BF16 与 NVFP4 对照](docs/benchmarks-sm100.md#glm-53-flash)
 
 ### Hopper / SM90
 

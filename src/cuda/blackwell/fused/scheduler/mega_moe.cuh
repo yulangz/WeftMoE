@@ -8,7 +8,7 @@
 #include "fused/common/exception.cuh"
 #include "fused/layout/mega_moe.cuh"
 #include "fused/ptx/ld_st.cuh"
-#include "fused/ptx/utils.cuh"
+#include "fused/scheduler/domain_queue.cuh"
 
 // TODO: add MegaMoE namespace
 namespace weftmoe::sm100::sched {
@@ -84,7 +84,9 @@ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
 enum class BlockPhase : uint32_t {
     None = 0,
     Linear1 = 1,
-    Linear2 = 2
+    Linear2 = 2,
+    Weight2,
+    Weight1
 };
 
 struct alignas(16) TaskInfo {
@@ -115,6 +117,11 @@ struct alignas(16) TaskInfo {
         n_cluster_idx(pair_n_block_idx),
         pool_block_idx(pool_block_idx),
         valid_m(valid_m), shape_n(shape_n), shape_k(shape_k) {}
+
+    CUTLASS_DEVICE
+    bool is_wgrad() const {
+        return block_phase == BlockPhase::Weight2 || block_phase == BlockPhase::Weight1;
+    }
 
     CUTLASS_DEVICE
     uint32_t is_valid() const {
@@ -203,9 +210,6 @@ struct MegaMoEScheduler {
     static constexpr uint32_t kNumSchedL1WavesDone = 0xffffffffu;
     uint32_t num_sched_l1_waves = 0;
 
-    // Locality domain affinity. When a queue is drained, we try work stealing to ensure load balancing.
-    // But when there are few tasks, we disable work stealing to avoid cross-die latency.
-    static constexpr uint32_t kNumMinStealWaves = 2;
     WEFT_STATIC_ASSERT(kNumLocalityDomains == 1 or kNumLocalityDomains == kNumDeviceLocalityDomains, "Invalid locality domain count");
     WEFT_STATIC_ASSERT(kNumL1Clusters % kNumLocalityDomains == 0 and kNumL2Clusters % kNumLocalityDomains == 0, "Each domain must take whole clusters");
     uint32_t sm_locality_domain_idx = 0;
@@ -339,6 +343,10 @@ struct MegaMoEScheduler {
         __syncwarp();
 
         num_total_m_blocks = get_num_total_pool_blocks();
+        init_warmup();
+    }
+
+    CUTLASS_DEVICE void init_warmup() {
         const uint32_t num_total_l1_tasks = num_total_m_blocks * kNumL1Clusters;
         const uint32_t num_total_l1_waves = math::ceil_div(num_total_l1_tasks, kNumSMs / 2);
         const uint32_t min_l1_warmup_waves = get_num_l1_warmup_waves(
@@ -381,35 +389,21 @@ struct MegaMoEScheduler {
         return result;
     }
 
-    static CUTLASS_DEVICE uint32_t get_next_local_task_idx(const uint32_t* task_count_ptr, const uint32_t& locality_domain_idx) {
-        uint32_t result = 0;
-        if (cute::elect_one_sync())
-            result = ptx::atomic_add(task_count_ptr + locality_domain_idx, 1u);
-        return ptx::exchange(result, 0);
-    }
-
     template <uint32_t kNumClusters>
-    static CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* task_count_ptr, const uint32_t& locality_domain_idx, const uint32_t& num_m_blocks,
-                                                 uint32_t& m_block_idx, uint32_t& n_cluster_idx) {
-        constexpr uint32_t kNumLocalClusters = kNumClusters / kNumLocalityDomains;
-        const uint32_t task_idx = get_next_local_task_idx(task_count_ptr, locality_domain_idx);
-        if (task_idx >= num_m_blocks * kNumLocalClusters)
+    CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* counters, uint32_t blocks,
+                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx) const {
+        constexpr uint32_t width = kNumClusters / kNumLocalityDomains;
+        const uint32_t count = blocks * width;
+        DomainTicket tile;
+        if (!claim_domain_tile<kNumLocalityDomains>(counters, sm_locality_domain_idx, count,
+                kNumLocalityDomains == 2 ? count : 0, kNumSMs / 2, tile))
             return false;
-        m_block_idx = task_idx / kNumLocalClusters;
-        n_cluster_idx = locality_domain_idx * kNumLocalClusters + task_idx % kNumLocalClusters;
+        m_block_idx = tile.index / width;
+        n_cluster_idx = tile.domain * width + tile.index % width;
         return true;
     }
 
-    template <uint32_t kNumClusters>
-    CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* task_count_ptr, const uint32_t& num_m_blocks,
-                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx) const {
-        if (get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx, num_m_blocks, m_block_idx, n_cluster_idx))
-            return true;
-        return kNumLocalityDomains > 1 and num_m_blocks * kNumClusters >= kNumMinStealWaves * (kNumSMs / 2) and
-               get_next_task_idx<kNumClusters>(task_count_ptr, sm_locality_domain_idx ^ 1, num_m_blocks, m_block_idx, n_cluster_idx);
-    }
-
-    CUTLASS_DEVICE task_info_t get_next_task() {
+    CUTLASS_DEVICE task_info_t get_next_task(const uint32_t* first, const uint32_t* second) {
         uint32_t m_block_idx, n_cluster_idx;
         while (true) {
             if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {
@@ -417,7 +411,7 @@ struct MegaMoEScheduler {
                 -- num_sched_l1_waves;
 
                 // No more L1 tasks
-                if (not get_next_task_idx<kNumL1Clusters>(workspace.get_l1_task_count_ptr(), num_total_m_blocks, m_block_idx, n_cluster_idx)) {
+                if (not get_next_task_idx<kNumL1Clusters>(first, num_total_m_blocks, m_block_idx, n_cluster_idx)) {
                     num_sched_l1_waves = kNumSchedL1WavesDone;
                     continue;
                 }
@@ -425,7 +419,7 @@ struct MegaMoEScheduler {
                 // Create task
                 return create_task(BlockPhase::Linear1, m_block_idx, n_cluster_idx, L1_SHAPE_N, L1_SHAPE_K);
             } else {
-                if (not get_next_task_idx<kNumL2Clusters>(workspace.get_l2_task_count_ptr(), num_total_m_blocks, m_block_idx, n_cluster_idx))
+                if (not get_next_task_idx<kNumL2Clusters>(second, num_total_m_blocks, m_block_idx, n_cluster_idx))
                     break;
 
                 // The next task should be L1
@@ -439,31 +433,39 @@ struct MegaMoEScheduler {
                 const auto num_required_l1_tasks = (task_info.pool_block_idx + 1) * (kNumL1Clusters / kNumLocalityDomains);
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumLocalityDomains; ++ i)
-                    while (ptx::ld_volatile(workspace.get_l1_task_count_ptr() + i) < num_required_l1_tasks) {}
+                    while (ptx::ld_volatile(first + i) < num_required_l1_tasks) {}
                 return task_info;
             }
         }
         return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
     }
 
-    CUTLASS_DEVICE void publish_task(const task_info_t& task_info, const uint32_t& lane_idx) {
-        if (lane_idx < 2) {
-            task_info_full_barriers[sched_stage_idx].arrive_and_expect_tx(sizeof(task_info_t), lane_idx);
-            ptx::st_async_cluster(
-                task_infos + sched_stage_idx, task_info,
-                lane_idx, task_info_full_barriers[sched_stage_idx]
-            );
-        }
-        __syncwarp();
+    CUTLASS_DEVICE void publish_task(const task_info_t& task_info) {
+        publish_cluster_tile(task_infos + sched_stage_idx, task_info, task_info_full_barriers[sched_stage_idx]);
         advance_sched_pipeline();
     }
 
-    CUTLASS_DEVICE void mainloop(const uint8_t* sm_locality_domains) {
-        const auto lane_idx = ptx::get_lane_idx();
-        sm_locality_domain_idx = kNumLocalityDomains == 1 ? 0u : sm_locality_domains[ptx::get_sm_idx()];
+    template <uint32_t FirstN = L1_SHAPE_N, uint32_t SecondN = L2_SHAPE_N, class Tail = decltype(nullptr)>
+    CUTLASS_DEVICE void mainloop(const uint8_t* sm_locality_domains, const int* row_ends = nullptr,
+                                 const uint32_t* counters = nullptr, Tail tail = nullptr) {
+        if constexpr (kNumLocalityDomains == 2) {
+            const auto sm = ptx::get_sm_idx();
+            sm_locality_domain_idx = sm_locality_domains ? sm_locality_domains[sm] : (sm / 2) % 2;
+        }
 
-        // Wait dispatch's results
-        fetch_expert_recv_count();
+        constexpr bool backward = !std::is_same_v<Tail, decltype(nullptr)>;
+        if constexpr (backward) {
+            #pragma unroll
+            for (uint32_t i = 0; i < kNumExpertsPerLane; ++i) {
+                const auto e = i * 32 + ptx::get_lane_idx();
+                if (e < kNumExpertsPerRank)
+                    stored_num_tokens_per_expert[i] = row_ends[e] - (e ? row_ends[e - 1] : 0);
+            }
+            num_total_m_blocks = get_num_total_pool_blocks();
+            init_warmup();
+        } else {
+            fetch_expert_recv_count();
+        }
 
         if constexpr (kForwardWaveBlocks) init_raster();
 
@@ -475,14 +477,35 @@ struct MegaMoEScheduler {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
             if constexpr (kForwardWaveBlocks)
                 task_info = next_raster_task();
-            else
-                task_info = get_next_task();
-            if (task_info.is_valid()) publish_task(task_info, lane_idx);
+            else if constexpr (backward) {
+                // Equal queue strides keep the FC2->FC1 reservation dependency
+                // unchanged. Discard a padding ticket before publishing to either CTA.
+                do {
+                    task_info = get_next_task(counters, counters + 2);
+                    if constexpr (math::constexpr_ceil_div(FirstN, 2 * BLOCK_N) == kNumL1Clusters &&
+                                  math::constexpr_ceil_div(SecondN, 2 * BLOCK_N) == kNumL2Clusters)
+                        break;
+                } while (task_info.is_valid() && task_info.n_cluster_idx * (2 * BLOCK_N) >=
+                         (task_info.block_phase == BlockPhase::Linear1 ? FirstN : SecondN));
+            } else
+                task_info = get_next_task(workspace.get_l1_task_count_ptr(), workspace.get_l2_task_count_ptr());
+            if (task_info.is_valid()) publish_task(task_info);
         } while (task_info.is_valid());
 
-        // Sentinel.
-        task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
-        publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0), lane_idx);
+        if constexpr (backward) {
+            // A small two-domain grid can exhaust its home queue before the other
+            // domain. Wait for reservations only; its epilogues can remain in flight.
+            for (int d = 0; d < kNumLocalityDomains; ++d) {
+                while (ptx::ld_volatile(counters + d) < num_total_m_blocks * (kNumL1Clusters / kNumLocalityDomains) ||
+                       ptx::ld_volatile(counters + 2 + d) < num_total_m_blocks * (kNumL2Clusters / kNumLocalityDomains)) {}
+            }
+            while ((task_info = tail()).is_valid()) {
+                publish_task(task_info);
+                task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+            }
+        }
+        // The final unsuccessful claim already owns an empty slot.
+        publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0));
     }
 };
 

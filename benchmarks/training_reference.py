@@ -12,7 +12,7 @@ def gather_rows(value, lengths):
     return torch.cat([peer[:count] for peer, count in zip(peers, lengths)])
 
 
-def verify_step(runtime, x, routes, gates, w1, w2, dy, *, fp8=False):
+def verify_step(runtime, x, routes, gates, w1, w2, dy, *, fp8=False, prepared=None):
     """Check all five results without replicating the global expert weights.
 
     Each rank evaluates its owned experts against all source tokens. FP32
@@ -22,7 +22,7 @@ def verify_step(runtime, x, routes, gates, w1, w2, dy, *, fp8=False):
     rank, world = dist.get_rank(), dist.get_world_size()
     lengths = [None] * world
     dist.all_gather_object(lengths, x.shape[0])
-    tape = runtime.forward(x, routes, gates, w1, w2)
+    tape = runtime.forward(x, routes, gates, *(prepared or (w1, w2)))
     gradients = runtime.backward(tape, dy)
     if isinstance(gradients[2], (list, tuple)):
         gradients = (*gradients[:2], torch.stack(gradients[2]), torch.stack(gradients[3]))

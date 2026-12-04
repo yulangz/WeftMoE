@@ -70,7 +70,7 @@ def main(*, blackwell=False):
     training_parser.add_argument("--weight-grad-dtype", choices=("bf16", "float32"),
                            help="FP8 dW output type; default float32. Use bf16 to match BF16 baseline output.")
     training_parser.add_argument("--prepared-weights", action="store_true",
-                           help="Reuse immutable training weights; default includes per-call packing as in training")
+                        help="Time forward with resident expert weights prepared before measurement")
     training_parser.add_argument("--stream-ordered", action="store_true",
                            help="Use training async training entrypoints, matching the Megatron adapter")
     parser.add_argument("--accumulate-main-grad", action="store_true",
@@ -113,8 +113,8 @@ def main(*, blackwell=False):
         parser.error("--fp8 requires training without --prepared-weights")
     if args.backward_identity and (args.backend != "training" or not args.verify):
         parser.error("--backward-identity requires training --verify and an identity diagnostic build")
-    if args.prepared_weights and (args.backend != "training" or not args.forward_only):
-        parser.error("--prepared-weights requires --backend training --forward-only")
+    if args.prepared_weights and (args.backend == "megatron" or not args.forward_only or args.precision != "bf16"):
+        parser.error("--prepared-weights requires WeftMoE BF16 --forward-only")
     if args.trace_kernels and not args.verify:
         parser.error("--trace-kernels requires --verify")
     if args.accumulate_main_grad and args.verify:
@@ -268,6 +268,9 @@ def main(*, blackwell=False):
                     return dx, dg, main_dw1, main_dw2
 
                 runtime.backward = accumulate
+        resident = getattr(runtime, "die_affinity", False)
+        forward_weights = (runtime.prepare_training_weights(w1, w2) if resident
+                           else (w1, w2))
         if args.verify:
             from benchmarks.training_reference import verify_step
             for step, (cpu_routes, cpu_gates) in enumerate(batches):
@@ -278,7 +281,7 @@ def main(*, blackwell=False):
                         torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA])
                     probe.start()
                 if args.backward_identity:
-                    tape = runtime.forward(x, cpu_routes.cuda(), cpu_gates.cuda(), w1, w2)
+                    tape = runtime.forward(x, cpu_routes.cuda(), cpu_gates.cuda(), *forward_weights)
                     dx, dg, dw1, dw2 = runtime.backward(tape, dy)
                     expected = (dy.float() * args.top_k).bfloat16()
                     torch.testing.assert_close(dx, expected, rtol=0, atol=0)
@@ -286,7 +289,7 @@ def main(*, blackwell=False):
                     errors = {"identity_dx_exact": True, "identity_dgate_zero": True}
                     del tape, dx, dg, dw1, dw2
                 else:
-                    errors = verify_step(runtime, x, cpu_routes.cuda(), cpu_gates.cuda(), w1, w2, dy,
+                    errors = verify_step(runtime, x, cpu_routes.cuda(), cpu_gates.cuda(), w1, w2, dy, prepared=forward_weights,
                                          fp8=args.fp8)
                 if probe is not None:
                     probe.stop()
@@ -344,7 +347,7 @@ def main(*, blackwell=False):
             dist.barrier()
             torch.cuda.synchronize()
             if args.backward_only:
-                tape = runtime.forward(x, routes, gates, w1, w2)
+                tape = runtime.forward(x, routes, gates, *forward_weights)
                 torch.cuda.synchronize()
                 # Every rank has a complete, current tape before BWD starts.
                 dist.barrier()
@@ -363,7 +366,7 @@ def main(*, blackwell=False):
                     runtime._check(x, routes, gates, w1, w2)
                     tape = runtime.native.forward(x, routes, gates, w1, w2, layer=0)
                 else:
-                    tape = runtime.forward(x, routes, gates, w1, w2)
+                    tape = runtime.forward(x, routes, gates, *forward_weights)
                 forward_end = time.perf_counter_ns()
             # Backward consumes the native Forward handle. Inspect checkpoint
             # storage while the tape is still live, including BWD-only runs.
@@ -523,8 +526,8 @@ def main(*, blackwell=False):
                 compute_dtype=("fp8_e4m3fn" if args.fp8 else
                                "nvfp4" if args.precision == "fp4" else "bf16"),
                 weight_grad_dtype=(args.weight_grad_dtype or "float32") if args.fp8 else "bf16",
-                weights_prepared_once=args.prepared_weights or args.fp8,
-                weight_preparation_in_timing=(False if args.fp8 or args.prepared_weights else
+                weights_prepared_once=resident or args.prepared_weights or args.fp8,
+                weight_preparation_in_timing=(False if resident or args.fp8 or args.prepared_weights else
                                               True if args.precision == "fp4" and not args.backward_only
                                               else None),
                 fp8_weight_preparation=("fused_quantize_transpose" if args.fp8 else None),

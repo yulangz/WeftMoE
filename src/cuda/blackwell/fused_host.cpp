@@ -85,13 +85,49 @@ static CUtensorMap tensor_map(Ptr ptr, CUtensorMapDataType type, std::vector<cuu
     return map;
 }
 
+// CUDA driver launches and tensor maps are context-bound. Autograd can enter
+// from a worker thread with no current context, including on device zero.
+struct ModuleContext {
+    CUdevice device;
+    CUcontext value;
+    bool retained = false;
+    explicit ModuleContext(int ordinal) {
+        check(cuCtxGetCurrent(&value));
+        if (value) {
+            check(cuCtxGetDevice(&device));
+            if (device == ordinal) return;
+        }
+        check(cuDeviceGet(&device, ordinal));
+        check(cuDevicePrimaryCtxRetain(&value, device));
+        retained = true;
+    }
+    ~ModuleContext() { if (retained) cuDevicePrimaryCtxRelease(device); }
+};
+
+struct ScopedContext {
+    bool pushed;
+    explicit ScopedContext(CUcontext target) {
+        CUcontext current;
+        check(cuCtxGetCurrent(&current));
+        pushed = current != target;
+        if (pushed) check(cuCtxPushCurrent(target));
+    }
+    ~ScopedContext() {
+        if (pushed) {
+            CUcontext popped;
+            cuCtxPopCurrent(&popped);
+        }
+    }
+};
+
 struct Kernel {
+    ModuleContext context;
     CUmodule module;
     CUfunction fn;
     int smem, sms;
-    bool tiled_weights;
-    Kernel(const std::string &path, int smem, int sms, bool tiled_weights)
-        : smem(smem), sms(sms), tiled_weights(tiled_weights) {
+    Kernel(const std::string &path, int smem, int sms, int device)
+        : context(device), smem(smem), sms(sms) {
+        ScopedContext guard(context.value);
         check(cuModuleLoad(&module, path.c_str()));
         try {
             unsigned count;
@@ -105,11 +141,19 @@ struct Kernel {
             throw;
         }
     }
-    ~Kernel() { cuModuleUnload(module); }
+    ~Kernel() {
+        // The driver may already be deinitialized during interpreter shutdown.
+        if (cuCtxPushCurrent(context.value) == CUDA_SUCCESS) {
+            cuModuleUnload(module);
+            CUcontext popped;
+            cuCtxPopCurrent(&popped);
+        }
+    }
 
     void run(const Workspace &b, const std::vector<int64_t> &peers, int rank, int rows, int m, int k, int store_m,
-             Ptr output, std::array<Ptr, 4> weights, std::array<Ptr, 2> sf_strides, std::array<Ptr, 6> saved,
+             Ptr output, std::array<Ptr, 4> weights, std::array<Ptr, 2> high, std::array<Ptr, 2> sf_strides, std::array<Ptr, 7> saved,
              Ptr domains, std::array<float, 3> scales, Ptr stream) const {
+        ScopedContext guard(context.value);
         using U = cuuint64_t;
         using B = cuuint32_t;
         const U h = b.h, i = b.i, e = b.experts / b.ranks;
@@ -123,25 +167,24 @@ struct Kernel {
             return tensor_map(base + b.offsets[idx], type, {cols / pack, U(b.ring)}, {cols / pack * size},
                               {inner, outer}, sw);
         };
-        auto weight = [&](Ptr ptr, U n, U cols) {
+        auto weight = [&](Ptr ptr, U n, U cols, bool gate) {
             const U width = cols / pack, stride = width * size;
-            return tensor_map(ptr, type, {width, n / 2, 2, e}, {stride, n / 2 * stride, n * stride},
-                              {tile, 128, 1, 1}, swizzle);
+            if (gate)
+                return tensor_map(ptr, type, {width, 8, 2, n / 16, e},
+                                  {stride, n / 2 * stride, 8 * stride, n * stride},
+                                  {tile, 8, 2, 8, 1}, swizzle);
+            return tensor_map(ptr, type, {width, n, e}, {stride, n * stride}, {tile, 128, 1}, swizzle);
         };
         auto sf = [&](Ptr ptr, U n, U cols, U groups, B block, U stride) {
             return tensor_map(ptr, CU_TENSOR_MAP_DATA_TYPE_INT32, {n, cols / 64 * groups}, {stride * 4},
                               {block, B(k / 64)}, 0);
         };
-        auto packed_weight = [&](Ptr ptr, U n, U cols) {
-            return tensor_map(ptr, type, {tile, e * n * (cols / k)}, {tile * size}, {tile, 128}, swizzle);
-        };
+        const U n1 = high[0] ? i : 2 * i, n2 = high[1] ? h / 2 : h;
         auto a1 = acts(4, h, tile, load, swizzle);
-        auto w1 = tiled_weights ? packed_weight(weights[0], 2 * i, h) : fp4 ? weight(weights[0], 2 * i, h)
-                      : tensor_map(weights[0], type, {h, 8, 2, i / 8, e},
-                                   {h * 2, h * i * 2, 8 * h * 2, 2 * i * h * 2}, {64, 8, 2, 8, 1}, 128);
+        auto w1 = weight(weights[0], n1, h, true);
         auto mid = acts(6, i, B(64 / pack), sm, int(64 / pack * size));
         auto a2 = acts(6, i, tile, load, swizzle);
-        auto w2 = tiled_weights ? packed_weight(weights[2], h, i) : weight(weights[2], h, i);
+        auto w2 = weight(weights[2], n2, i, false);
         CUtensorMap sa1{}, sw1{}, sa2{}, sw2{};
         std::vector<void *> maps;
         if (fp4) {
@@ -155,15 +198,131 @@ struct Kernel {
             maps = {&a1, &w1, &mid, &a2, &w2};
         }
         layout::SymBuffer<> sym(peers, rank);
-        layout::BF16Checkpoint checkpoint{(int *)saved[0],      (int *)saved[1],   (uint16_t *)saved[2],
-                                          (uint16_t *)saved[3], (float *)saved[4], (int *)saved[5]};
+        layout::BF16Checkpoint checkpoint{(int *)saved[0], (int *)saved[1], (int *)saved[2],
+                                          (uint16_t *)saved[3], (uint16_t *)saved[4], (float *)saved[5], (int *)saved[6]};
         std::vector<void *> args{&output, &rows, &sym};
         args.insert(args.end(), maps.begin(), maps.end());
-        args.push_back(&domains);
+        CUtensorMap high1 = high[0] ? weight(high[0], n1, h, true) : w1;
+        CUtensorMap high2 = high[1] ? weight(high[1], n2, i, false) : w2;
+        args.insert(args.end(), {&high1, &high2, &domains});
         float inverse = 1.f / scales[1];
         if (fp4)
             args.insert(args.end(), {&scales[0], &scales[1], &inverse, &scales[2]});
         args.push_back(&checkpoint);
+        launch(args, stream);
+    }
+
+    struct Maps {
+        CUtensorMap a, b, sa, sb, dx;
+    };
+    struct Activation {
+        Ptr ab, gate, u, dab, partial, packed, sf;
+        float scale;
+    };
+    struct BackwardIO {
+        Ptr peers, dy_peers, dy, x, recv, dx, dg, origins, routes64, routes32;
+        int64_t x_offset, dx_offset, dg_offset;
+        int rank, rows, tokens, capacity, topk;
+        int64_t dy_stride, dy_inner;
+    };
+    struct Quant {
+        std::array<Ptr, 10> inputs{};
+        std::array<float, 6> scales{};
+    };
+    static Maps wgrad_maps(bool fp4, int rows, int e, int outer, int n, int m, int k, const std::array<Ptr, 5> &ptr) {
+        using U = cuuint64_t;
+        auto operand = [&](Ptr p, int width, int tile) {
+            if (fp4)
+                return tensor_map(p, CU_TENSOR_MAP_DATA_TYPE_UINT8, {64, U(width), U(rows / 128)}, {64, U(width) * 64},
+                                  {64, unsigned(tile), 1}, 64);
+            return tensor_map(p, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {U(width), U(rows)}, {U(width) * 2},
+                              {64, unsigned(k)}, 128);
+        };
+        auto sf = [&](Ptr p, int width) {
+            return tensor_map(p, CU_TENSOR_MAP_DATA_TYPE_INT32, {128, 2, U(rows / 128) * width / 128}, {512, 1024},
+                              {128, 2, 1}, 0);
+        };
+        Maps map{
+            operand(ptr[0], outer, m / 2),
+            operand(ptr[1], n, 128),
+            {},
+            {},
+            tensor_map(ptr[4], CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, {U(n), U(e) * outer}, {U(n) * 2}, {64, 128}, 128)};
+        if (fp4) {
+            map.sa = sf(ptr[2], outer);
+            map.sb = sf(ptr[3], n);
+        }
+        return map;
+    }
+    struct UpperWeights {
+        CUtensorMap w2, sf2, w1, sf1;
+    };
+    static Maps dgrad_maps(bool fp4, bool affinity, int rows, int experts, int outer, int n, int m, int k,
+                           const std::array<Ptr, 4> &ptr, Ptr high, Ptr high_sf, CUtensorMap &upper,
+                           CUtensorMap &upper_sf, int left) {
+        using U = cuuint64_t;
+        using B = cuuint32_t;
+        const U width = fp4 ? outer / 2 : outer, size = fp4 ? 1 : 2;
+        const B tile = fp4 ? k / 2 : k;
+        const auto type = fp4 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+        Maps map{};
+        map.a = tensor_map(ptr[0], type, {width, U(rows)}, {width * size}, {tile, B(m / 2)}, tile * size);
+        if (fp4) {
+            auto weight = [&](Ptr p, U cols) {
+                return tensor_map(p, type, {width, cols, U(experts)}, {width, width * cols}, {tile, 128, 1}, tile);
+            };
+            auto sf = [&](Ptr p, U count) {
+                return tensor_map(p, CU_TENSOR_MAP_DATA_TYPE_INT32, {128, U(outer / 64), count},
+                                  {512, U(outer / 64) * 512}, {128, B(k / 64), 1}, 0);
+            };
+            map.b = weight(ptr[1], left);
+            map.sa = sf(ptr[2], rows / 128);
+            map.sb = sf(ptr[3], U(experts) * (left / 128));
+            if (high) {
+                upper = weight(high, n - left);
+                upper_sf = sf(high_sf, U(experts) * ((n - left) / 128));
+            }
+        } else {
+            U extent = affinity ? outer / 2 : outer;
+            auto weight = [&](Ptr p) {
+                return tensor_map(p, type, {U(n), extent, U(experts)}, {U(n) * 2, U(n) * extent * 2}, {64, B(k), 1},
+                                  128);
+            };
+            map.b = weight(ptr[1]);
+            if (high)
+                upper = weight(high);
+        }
+        return map;
+    }
+
+    void backward(bool fp4, int rows, int experts, int h, int i, int m, int k, const std::array<Ptr, 4> &fc2,
+                  const std::array<Ptr, 4> &fc1, const std::array<Ptr, 7> &state, Ptr ends, Ptr counters, Ptr stream,
+                  int source_tokens, const std::array<Ptr, 18> &io_args, const std::array<Ptr, 5> &grad2,
+                  const std::array<Ptr, 5> &grad1, const std::array<Ptr, 10> &operands,
+                  const std::array<float, 6> &scales, const std::array<Ptr, 4> &high, const std::array<int, 2> &left,
+                  Ptr domains) const {
+        ScopedContext guard(context.value);
+        Quant q{operands, scales};
+        UpperWeights upper{};
+        auto first = dgrad_maps(fp4, domains != 0, rows, experts, h, i, m, k, fc2, high[0], high[1], upper.w2,
+                                upper.sf2, left[0]);
+        auto second = dgrad_maps(fp4, domains != 0, rows, experts, 2 * i, h, m, k, fc1, high[2], high[3], upper.w1,
+                                 upper.sf1, left[1]);
+        Activation g{state[0], state[1], state[2], state[3], state[4], state[5], state[6], scales[5]};
+        BackwardIO io{io_args[0],           io_args[1],           io_args[2],
+                      io_args[3],           io_args[4],           io_args[5],
+                      io_args[6],           io_args[7],           io_args[8],
+                      io_args[9],           int64_t(io_args[10]), int64_t(io_args[11]),
+                      int64_t(io_args[12]), int(io_args[13]),     rows,
+                      source_tokens,        int(io_args[14]),     int(io_args[15]),
+                      int64_t(io_args[16]), int64_t(io_args[17])};
+        auto dw2 = wgrad_maps(fp4, rows, experts, h, i, m, k, grad2);
+        auto dw1 = wgrad_maps(fp4, rows, experts, 2 * i, h, m, k, grad1);
+        std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains};
+        launch(args, stream);
+    }
+
+    void launch(std::vector<void *> &args, Ptr stream) const {
         CUlaunchAttribute attr{};
         attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
         attr.value.clusterDim = {2, 1, 1};
@@ -192,7 +351,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
         .def_readonly("offsets", &Workspace::offsets);
     mod.attr("task_bytes") = sizeof(sched::TaskInfo);
     py::class_<Kernel>(mod, "Kernel")
-        .def(py::init<const std::string &, int, int, bool>(), py::arg("path"), py::arg("smem"),
-             py::arg("sms"), py::arg("tiled_weights") = false)
-        .def("run", &Kernel::run);
+        .def(py::init<const std::string &, int, int, int>(), py::arg("path"), py::arg("smem"),
+             py::arg("sms"), py::arg("device"))
+        .def("run", &Kernel::run)
+        .def("backward", &Kernel::backward);
 }

@@ -1,4 +1,4 @@
-"""FP8 compute weights backed by the optimizer's authoritative FP32 masters."""
+"""Expert compute weights backed by the optimizer's authoritative FP32 masters."""
 
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ class MasterWeights:
     slot. No CPU BF16 shadow or second quantization is used for publication.
     """
 
-    def __init__(self, adapter, optimizer):
+    die_local = False
+
+    def __init__(self, adapter, optimizer, *, die_local=False):
+        self.die_local = die_local
         self.adapter = adapter
         self.optimizer = optimizer
         self.bindings = {}
@@ -39,16 +42,16 @@ class MasterWeights:
             leaf = wrapper.optimizer
             if getattr(leaf, "optimizer_kind", None) == "muon":
                 if torch.distributed.get_world_size(optimizer.pg_collection.expt_dp) != 1:
-                    raise ValueError("FP8 master weights require expert DP=1")
+                    raise ValueError("Master weights require expert DP=1")
                 owners.update((id(unit.param), (leaf, unit.param)) for unit in getattr(leaf, "units", ()))
             elif (callable(getattr(leaf, "set_master_writers", None))
                   and getattr(leaf, "optimizer_kind", None) != "scalar_adamw"):
                 # Muon's scalar-only leaf does not own routed expert matrices.
                 config = getattr(wrapper, "config", None)
                 if not getattr(config, "use_distributed_optimizer", False):
-                    raise ValueError("FP8 staged AdamW requires use_distributed_optimizer=True")
+                    raise ValueError("Master-backed staged AdamW requires use_distributed_optimizer=True")
                 if not getattr(config, "use_precision_aware_optimizer", False):
-                    raise ValueError("FP8 staged AdamW requires use_precision_aware_optimizer=True")
+                    raise ValueError("Master-backed staged AdamW requires use_precision_aware_optimizer=True")
                 for parameter, (group, index) in getattr(wrapper, "model_param_group_index_map", {}).items():
                     region = wrapper._get_model_param_range_map(parameter)["param"]
                     if region.start == 0 and region.end == parameter.numel():
@@ -67,12 +70,12 @@ class MasterWeights:
                 if buf.param_data is None:
                     continue
                 if not all(id(p) in selected for p in buf.params):
-                    raise ValueError("FP8 master buffer must contain only selected experts")
+                    raise ValueError("Master buffer must contain only selected experts")
                 if buf.data_parallel_world_size != 1:
-                    raise ValueError("FP8 master weights require expert DP=1")
+                    raise ValueError("Master weights require expert DP=1")
                 if buf.param_data.untyped_storage().nbytes() != (
                         buf.param_data.numel() * buf.param_data.element_size()):
-                    raise ValueError("FP8 master DDP parameter buffer must be fully resident before binding")
+                    raise ValueError("Master DDP parameter buffer must be fully resident before binding")
                 self.buffers.append(buf)
                 flat_storages.add(buf.param_data.untyped_storage()._cdata)
             for group in getattr(model, "expert_parallel_bucket_groups", ()):
@@ -80,38 +83,38 @@ class MasterWeights:
                     continue
                 if any(id(p) in selected for p in group.params):
                     if not all(id(p) in selected for p in group.params):
-                        raise ValueError("FP8 master bucket must contain only selected experts")
+                        raise ValueError("Master bucket must contain only selected experts")
                     if group.intra_distributed_optimizer_instance_size != 1:
-                        raise ValueError("FP8 master buckets require expert DP=1")
+                        raise ValueError("Master buckets require expert DP=1")
                     if group.param_gather_handle is not None:
-                        raise ValueError("Finish parameter gathers before binding FP8 masters")
+                        raise ValueError("Finish parameter gathers before binding FP32 masters")
                     self.bucket_groups.append((group, group.__dict__.get("start_param_sync")))
         self.storages = {}
         for layer in adapter.layers:
             for p in adapter._parameters(layer):
                 if id(p) not in owners:
-                    raise ValueError("Every FP8 expert must have a complete staged AdamW or Muon master")
+                    raise ValueError("Every selected expert must have a complete staged AdamW or Muon master")
                 leaf, shard = owners[id(p)]
                 master = leaf.state.get(shard, {}).get("master_param")
                 if not isinstance(master, torch.Tensor):
-                    raise ValueError("FP8 experts require initialized staged optimizer master_param state")
+                    raise ValueError("Master-backed experts require initialized staged optimizer master_param state")
                 if master.dtype != torch.float32 or master.numel() != p.numel():
                     raise ValueError("Expected a complete FP32 master matrix")
                 self.masters[id(p)] = master
                 self.master_sources[id(p)] = (leaf, shard)
                 if callable(getattr(leaf, "set_master_writers", None)):
                     if p.numel() > leaf.staged_config.bucket_numel:
-                        raise ValueError("FP8 expert matrix exceeds the AdamW staging slot size")
+                        raise ValueError("Expert matrix exceeds the AdamW staging slot size")
                     self.adamw_writers.setdefault(leaf, {})[shard] = partial(self.write, p)
                 storage = p.untyped_storage()
                 if not storage.resizable() or not p.is_contiguous():
-                    raise ValueError("FP8 masters require contiguous, resizable expert storage")
+                    raise ValueError("FP32 masters require contiguous, resizable expert storage")
                 if (p.storage_offset() + p.numel()) * p.element_size() > storage.nbytes():
-                    raise ValueError("FP8 expert parameter extends beyond its allocated storage")
+                    raise ValueError("Expert parameter extends beyond its allocated storage")
                 if storage._cdata not in flat_storages and (
                         p.storage_offset() or storage.nbytes() != p.numel() * p.element_size()
                         or storage._cdata in self.storages):
-                    raise ValueError("FP8 masters require whole expert allocations or expert-only DDP buffers")
+                    raise ValueError("FP32 masters require whole expert allocations or expert-only DDP buffers")
                 self.storages[storage._cdata] = (storage, storage.nbytes())
         selected_storages = set(self.storages)
         for model in adapter._models:
@@ -121,22 +124,18 @@ class MasterWeights:
                         ("experts.linear_fc1", "experts.linear_fc2"))):
                     protected.extend(module.parameters(recurse=False))
             if any(t.untyped_storage()._cdata in selected_storages for t in protected):
-                raise ValueError("FP8 expert storage aliases a registered buffer or dense parameter")
+                raise ValueError("Expert storage aliases a registered buffer or dense parameter")
             for p in model.parameters():
                 if id(p) not in selected and p.untyped_storage()._cdata in selected_storages:
-                    raise ValueError("FP8 expert storage aliases another parameter")
+                    raise ValueError("Expert storage aliases another parameter")
                 grad = getattr(p, "main_grad", None)
                 if grad is not None and grad.untyped_storage()._cdata in selected_storages:
-                    raise ValueError("FP8 expert storage aliases a gradient")
+                    raise ValueError("Expert storage aliases a gradient")
         with torch.no_grad():
             for layer in adapter.layers:
                 params = adapter._parameters(layer)
                 count = layer.num_local_experts
-                shapes = [(count, *params[0].shape), (count, *params[count].shape)]
-                row = [_storage(shape, 128, self.device) for shape in shapes]
-                col = [_storage((shape[0], shape[2], shape[1]), 128, self.device)
-                       for shape in shapes]
-                self.weights[layer] = (*row, *col)
+                self.weights[layer] = self._allocate(layer)
                 for index, p in enumerate(params):
                     master = self.masters[id(p)]
                     self.bindings[id(p)] = (layer, index // count, index % count, p)
@@ -156,6 +155,17 @@ class MasterWeights:
         for storage, _ in self.storages.values():
             storage.resize_(0)
         self.publish()
+
+    def _allocate(self, layer):
+        params = self.adapter._parameters(layer)
+        count = layer.num_local_experts
+        shapes = [(count, *params[i].shape) for i in (0, count)]
+        if self.die_local:
+            from .blackwell_locality import LocalRows
+            return tuple(LocalRows.allocate(shape, torch.bfloat16, self.device.index) for shape in shapes)
+        row = [_storage(shape, 128, self.device) for shape in shapes]
+        col = [_storage((e, k, n), 128, self.device) for e, n, k in shapes]
+        return (*row, *col)
 
     def _drain(self):
         drain = getattr(self.optimizer, "drain", None)
@@ -177,7 +187,7 @@ class MasterWeights:
 
     @staticmethod
     def _skip_param_sync(group, force_sync=False):
-        # These buckets have expert DP=1. FP8 publication waits on the writer
+        # These buckets have expert DP=1. Publication waits on the writer
         # streams; gathering their absent BF16 buffers would be invalid.
         assert group.param_gather_handle is None
         group.param_gather_dispatched = True
@@ -204,19 +214,20 @@ class MasterWeights:
     @torch.no_grad()
     def write(self, parameter, master):
         if self.offloaded:
-            raise RuntimeError("Restore FP8 compute weights before optimizer.step")
+            raise RuntimeError("Restore compute weights before optimizer.step")
         layer, kind, expert, _ = self.bindings[id(parameter)]
-        row = self.weights[layer][kind].matrix(expert)
-        col = self.weights[layer][kind + 2].matrix(expert)
         if not self.dirty:
             self.adapter.weight_version += 1
             self.dirty = True
-        # Native writes bypass PyTorch's version counter. Invalidate retained
-        # PreparedFP8Weights too, even when a caller bypasses the adapter.
-        torch.autograd.graph.increment_version((row.data, row.scales, col.data, col.scales))
         stream = torch.cuda.current_stream(self.device)
-        _extension().fp8_quantize_weight(master.view(parameter.shape), row.data, row.scales,
-                                         col.data, col.scales, stream.cuda_stream)
+        if not self.die_local:
+            row = self.weights[layer][kind].matrix(expert)
+            col = self.weights[layer][kind + 2].matrix(expert)
+            torch.autograd.graph.increment_version((row.data, row.scales, col.data, col.scales))
+            _extension().fp8_quantize_weight(master.view(parameter.shape), row.data, row.scales,
+                                             col.data, col.scales, stream.cuda_stream)
+        else:
+            self.weights[layer][kind].write(master, gate=kind == 0, expert=expert)
         master.record_stream(stream)
         self.writer_streams[stream.cuda_stream] = stream
 
@@ -227,11 +238,12 @@ class MasterWeights:
         for writer in self.writer_streams.values():
             consumer.wait_stream(writer)
         self.writer_streams.clear()
-        self.adapter.fp8_weights = {
-            layer: (tuple(p._version for p in self.adapter._parameters(layer)),
-                    _seal_weights(weights, self.adapter.weight_version, cache_key=id(layer)))
-            for layer, weights in self.weights.items()
-        }
+        if not self.die_local:
+            self.adapter.fp8_weights = {
+                layer: (tuple(p._version for p in self.adapter._parameters(layer)),
+                        _seal_weights(weights, self.adapter.weight_version, cache_key=id(layer)))
+                for layer, weights in self.weights.items()
+            }
         self.dirty = False
 
     @torch.no_grad()
@@ -239,6 +251,8 @@ class MasterWeights:
         if self.offloaded:
             return
         torch.cuda.synchronize(self.device)
+        if self.die_local:
+            self.weights.clear()
         for weights in self.weights.values():
             for weight in weights:
                 for tensor in (weight.data, weight.scales):
@@ -260,6 +274,8 @@ class MasterWeights:
             for weight in weights:
                 for tensor in (weight.data, weight.scales):
                     tensor.data = torch.empty_like(tensor, device=self.device)
+        if self.die_local:
+            self.weights = {layer: self._allocate(layer) for layer in self.adapter.layers}
         self.offloaded = False
         self._rebuild()
         self.publish()

@@ -12,6 +12,8 @@ from weftmoe.runtime import TensorRuntime
 
 def round_nvfp4_blocks(x, tensor_scale):
     block = x.float().unflatten(-1, (-1, 16))
+    # Match the FP32 layer-scale multiply and device division at E4M3 midpoints.
+    tensor_scale = torch.as_tensor(tensor_scale, dtype=torch.float32, device=x.device)
     sf = (block.abs().amax(-1, keepdim=True) / (6 * tensor_scale)).clamp(max=448)
     sf = sf.to(torch.float8_e4m3fn).float()
     absolute = torch.where(sf > 0, block.abs() / (sf * tensor_scale), 0.0)

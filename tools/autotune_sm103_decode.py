@@ -62,21 +62,22 @@ def benchmark_candidates(configs, traces, input_buffers, graphs, replays, seed):
     }
 
 
-def tune_bucket(args, n, configs, incumbent, runtimes, weights, packed, group, *, tiled_weights=None):
+def tune_bucket(args, n, configs, incumbent, runtimes, weights, packed, group):
     decode, prefill, train = runtimes
     rank, world = group.rank(), group.size()
     h, e = args.hidden, args.experts
     rng = torch.Generator(device="cuda").manual_seed(args.seed + n * world + rank)
     routes = decode_routes(args, torch.empty(n * world, e, device="cuda"))
 
+    inference_weights = prepare_bf16_weights(*weights) if packed is None else None
+
     def inference(rt, inputs):
-        params = packed if packed is not None else weights
-        if rt is decode and tiled_weights is not None:
-            params = tiled_weights
+        params = packed if packed is not None else inference_weights
         if packed is not None:
             return rt.inference_nvfp4(0, *inputs, params)
         return rt.inference(0, *inputs, *params)
 
+    training_weights = train.prepare_training_weights(*weights)
     traces = []
     for idx in range(1 + args.samples + args.confirm_samples):
         x = torch.randn(n, h, device="cuda", dtype=torch.bfloat16, generator=rng) * 0.03
@@ -87,7 +88,7 @@ def tune_bucket(args, n, configs, incumbent, runtimes, weights, packed, group, *
             ids[::2, 0] = -1
             gates[::3, -1] = 0
         inputs = (x, ids, gates)
-        ref = train.forward(*inputs, *weights).output
+        ref = train.forward(*inputs, *training_weights).output
         finite = ref.isfinite().all().int()
         dist.all_reduce(finite, op=dist.ReduceOp.MIN)
         if not finite.item():
@@ -139,7 +140,6 @@ def tune_bucket(args, n, configs, incumbent, runtimes, weights, packed, group, *
                 dict(
                     tokens=n,
                     precision=args.precision,
-                    weight_layout="tiled" if tiled_weights is not None else "standard",
                     model=args.model,
                     search=candidates,
                     confirmed=finalists,
@@ -158,6 +158,8 @@ def tune(args, group):
         os.environ["LOCAL_WORLD_SIZE"]
     ):
         raise ValueError("SM103 decode tuning requires a single-node SM103 group")
+    from weftmoe.blackwell_locality import enabled
+    affinity = enabled()
     e, h, i, k = args.experts, args.hidden, args.intermediate, args.top_k
     key = decode_key(
         torch.cuda.get_device_properties(
@@ -169,6 +171,7 @@ def tune(args, group):
         i,
         k,
         args.precision,
+        die_affinity=affinity,
     )
     plan = load_decode_plan(key)
     cap = args.capacity
@@ -184,6 +187,8 @@ def tune(args, group):
         batch_invariant=True,
     )
     incumbents = {n: plan.get(n, decode_config(ranks, e, n, k)) for n in args.tokens}
+    if affinity:
+        incumbents = {n: (m, False) for n, (m, _) in incumbents.items()}
     # Size one symmetric window for all candidates before capturing any graphs.
     max_m = max(*args.tiles, *(m for m, _ in incumbents.values()))
     decode = TensorRuntime(
@@ -201,21 +206,17 @@ def tune(args, group):
             torch.randn(s, device="cuda", dtype=torch.bfloat16) * 0.03
             for s in ((e // ranks, 2 * i, h), (e // ranks, h, i))
         )
-        packed = prepare_nvfp4_weights(*weights) if args.precision == "nvfp4" else None
-        tiled_weights = None
-        if args.tiled_weights:
-            tiled_weights = (prepare_nvfp4_weights(*weights, tiled=True)
-                             if packed is not None else prepare_bf16_weights(*weights))
+        packed = prepare_nvfp4_weights(*weights, die_local=affinity) if args.precision == "nvfp4" else None
         winners = {}
         for n, incumbent in incumbents.items():
             configs = list(
                 dict.fromkeys(
                     [incumbent]
-                    + [(m, raster) for m in args.tiles for raster in (False, True)]
+                    + [(m, raster) for m in args.tiles for raster in ((False,) if affinity else (False, True))]
                 )
             )
             winners[n] = tune_bucket(
-                args, n, configs, incumbent, (decode, prefill, train), weights, packed, group, tiled_weights=tiled_weights
+                args, n, configs, incumbent, (decode, prefill, train), weights, packed, group
             )
         if rank == 0:
             publish_profile(args.output, key, winners)
@@ -230,7 +231,6 @@ def main():
     parser.add_argument("--precision", choices=["bf16", "nvfp4"], required=True)
     parser.add_argument("--tokens", type=int, nargs="+", default=[1, 16, 256, 512])
     parser.add_argument("--capacity", type=int, default=512)
-    parser.add_argument("--tiled-weights", action="store_true", help="Tune decode with prepared tiled weights")
     parser.add_argument(
         "--tiles", type=int, nargs="+", choices=DECODE_TILES, default=DECODE_TILES
     )

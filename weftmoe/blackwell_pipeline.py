@@ -9,7 +9,7 @@ import triton.language as tl
 from .blackwell import BlackwellRuntime
 from .blackwell_backward import Tape
 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
-from .nvfp4 import prepare_nvfp4_weights
+from .nvfp4 import forward_weights
 
 
 @triton.jit
@@ -100,8 +100,6 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
             self.peers = torch.cat([child.peers for child in self.windows])
             if nvfp4:
                 self.dy_peers = torch.cat([child.dy_peers for child in self.windows])
-                self.expert_gradients = self.windows[0].expert_gradients
-            self.wgrad_stream = torch.cuda.Stream(device=stream.device)
 
     def _serialize_compute(self, launch):
         compute = self.compute
@@ -133,7 +131,9 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
         if save and len(self.tapes) >= self.max_saved:
             raise RuntimeError("Blackwell training tape capacity exhausted")
         if self.nvfp4 and prepared is None:
-            prepared = prepare_nvfp4_weights(w1, w2, weight_scales=(self.scales.w1, self.scales.w2))
+            prepared, w1, w2 = forward_weights(
+                w1, w2, (self.scales.w1, self.scales.w2), self.windows[0].buffer.die_affinity, save,
+            )
         first, second = self.windows
         sections = (slice(None, self.split), slice(self.split, None))
         owners, outputs, saved = [], [], []
@@ -182,7 +182,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
     def backward_async(self, tape, dy):
         if tape not in self.tapes or tape.state is None:
             raise RuntimeError("Backward requires a live training tape from this runtime")
-        from .blackwell_backward import expert_gradients
+        from .blackwell_cutlass import fused_backward
 
         if dy.shape != tape.output.shape or dy.dtype != torch.bfloat16 or dy.device != self.stream.device:
             raise ValueError("Backward requires BF16 dY matching the forward output")
@@ -221,7 +221,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
                 )
         for child in self.windows:
             caller.wait_stream(child.stream)
-        _, dw1, dw2 = getattr(self, "expert_gradients", expert_gradients)(
+        _, _, dw1, dw2 = fused_backward(
             self, *states[0][1:3], *merged, ends[0] + ends[1]
         )
         outputs = []
@@ -233,7 +233,6 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
                     torch.bfloat16
                 )
                 outputs.append(child._return_gradients(state[0], state[8], state[9], mailbox, piece))
-        caller.wait_stream(self.wgrad_stream)
         for child, saved, result in zip(self.windows, tape.state, outputs):
             caller.wait_stream(child.stream)
             for tensor in result:

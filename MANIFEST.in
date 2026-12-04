@@ -12,6 +12,10 @@ include benchmarks/sm100/tile-m-results.csv
 include benchmarks/sm100/decode-baseline-results.csv
 include benchmarks/sm100/decode-autotune-results.csv
 include benchmarks/sm100/decode-pipeline-results.csv
+include benchmarks/sm100/die-affinity-results.csv
+include benchmarks/sm100/die-affinity-rows-bf16.csv
+include benchmarks/sm100/flash-bf16-forward-save.csv
+include benchmarks/sm100/flash-bf16-slot-assignment.csv
 include benchmarks/sm100/strict-forward-results.csv
 include benchmarks/sm100/nccl-2.29.7-gdaki-roce-entropy.patch
 prune benchmarks/results

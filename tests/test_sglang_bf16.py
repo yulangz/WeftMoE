@@ -16,7 +16,10 @@ def test_decode_workspace_covers_non_monotonic_tiles():
 
 
 @pytest.fixture
-def canonical_layer():
+def canonical_layer(monkeypatch):
+    monkeypatch.setenv("WEFTMOE_SM103_DIE_AFFINITY", "1")
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("die-local weights require SM103")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA BF16 storage")
     layer = torch.nn.Module()
@@ -29,7 +32,7 @@ def canonical_layer():
 
 @pytest.fixture
 def layer(canonical_layer):
-    resident.serving_weights(canonical_layer)
+    resident.prepare_layer(canonical_layer)
     return canonical_layer
 
 
@@ -41,14 +44,14 @@ def test_shard_batch_snapshot_failure_and_graph_replay(layer, monkeypatch):
             resident.prepare_for_replay()
     canonical = holder.canonical_copy()
     assert all(torch.equal(v, t) for v, t in zip(snapshot.values(), canonical))
-    restores = []
-    restore = holder.restore
+    invalidations = []
+    invalidate = holder.invalidate
 
-    def count_restore():
-        restores.append(1)
-        restore()
+    def count_invalidation():
+        invalidations.append(1)
+        invalidate()
 
-    monkeypatch.setattr(holder, "restore", count_restore)
+    monkeypatch.setattr(holder, "invalidate", count_invalidation)
 
     @resident.checkpoint_loader
     def write_shard(layer, expert_id, weight_name="w13_weight", shard_id="w1"):
@@ -56,7 +59,7 @@ def test_shard_batch_snapshot_failure_and_graph_replay(layer, monkeypatch):
 
     with ThreadPoolExecutor(3) as readers:
         list(readers.map(lambda expert: write_shard(layer, expert), range(3)))
-    assert not holder.active and len(restores) == 1
+    assert holder.active and len(invalidations) == 3
     updated = layer.state_dict()
     resident.prepare_for_replay()
     assert holder.active
@@ -78,18 +81,9 @@ def test_shard_batch_snapshot_failure_and_graph_replay(layer, monkeypatch):
     assert torch.equal(holder.canonical_copy()[0], canonical[0])
 
 
-def test_scratch_bound_and_replaced_parameter_storage(layer):
+def test_refresh_reuses_storage_after_parameter_replacement(layer):
     holder = resident._layers[layer]
-    addresses = [weight.data_ptr() for weight in holder.storage]
-    limit = layer.w13_weight[0].nbytes
-    for operation in (holder.restore, lambda: holder.pack(layer)):
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        before = torch.cuda.memory_allocated()
-        operation()
-        torch.cuda.synchronize()
-        assert torch.cuda.max_memory_allocated() - before <= limit
-
+    addresses = [[v.data_ptr() for v in w.halves] for w in holder.local_weights]
     with resident.canonical_weights(layer):
         layer.w13_weight.data = torch.randn_like(layer.w13_weight)
         layer.w2_weight.data = torch.randn_like(layer.w2_weight)
@@ -98,26 +92,29 @@ def test_scratch_bound_and_replaced_parameter_storage(layer):
         torch.cuda.reset_peak_memory_stats()
         before = torch.cuda.memory_allocated()
     assert torch.cuda.max_memory_allocated() == before
-    assert [v.data_ptr() for v in holder.tiles] == addresses
-    assert all(torch.equal(v, t) for v, t in zip(holder.tiles, expected))
+    assert [[v.data_ptr() for v in w.halves] for w in holder.local_weights] == addresses
+    for v, t in zip(holder.local_weights, expected):
+        assert all(torch.equal(a, b) for a, b in zip(v.halves, t.halves))
 
 
-def test_first_pack_allocation_failure_can_retry(canonical_layer, monkeypatch):
+def test_first_resident_allocation_can_retry(canonical_layer, monkeypatch):
     layer = canonical_layer
     expected = [weight.detach().clone() for weight in layer.parameters()]
     with monkeypatch.context() as patch:
-        def oom(_):
-            raise torch.OutOfMemoryError("first pack scratch")
+        def oom(*_):
+            raise torch.OutOfMemoryError("resident allocation")
 
-        patch.setattr(resident._ExpertWeights, "scratch", oom)
+        patch.setattr(resident.locality.LocalRows, "allocate", oom)
         with pytest.raises(torch.OutOfMemoryError) as error:
-            resident.serving_weights(layer)
-    assert "first pack scratch" in str(error.value)
+            resident.prepare_layer(layer)
+    assert "resident allocation" in str(error.value)
     assert layer not in resident._layers
     resident.prepare_for_replay()
     assert all(torch.equal(w, v) for w, v in zip(layer.parameters(), expected))
+    resident.prepare_layer(layer)
     actual = resident.serving_weights(layer)
-    assert all(torch.equal(w, v) for w, v in zip(actual, prepare_bf16_weights(*expected)))
+    for w, v in zip(actual, prepare_bf16_weights(*expected)):
+        assert all(torch.equal(a, b) for a, b in zip(w.halves, v.halves))
     assert all(torch.equal(w, v) for w, v in zip(layer.state_dict().values(), expected))
 
 
@@ -164,9 +161,9 @@ def test_failed_weight_update_blocks_all_layers_until_batch_retry(layer, return_
     other = torch.nn.Module()
     for name, value in layer.state_dict().items():
         setattr(other, name, torch.nn.Parameter(value, requires_grad=False))
-    resident.serving_weights(other)
+    resident.prepare_layer(other)
     layers = (layer, other)
-    addresses = [owner.w13_weight.data_ptr() for owner in layers]
+    addresses = [tuple(t.data_ptr() for t in resident.serving_weights(owner)[0].halves) for owner in layers]
 
     @resident.checkpoint_loader
     def load(owner, weight_name, shard_id, expert_id, value):
@@ -203,7 +200,7 @@ def test_failed_weight_update_blocks_all_layers_until_batch_retry(layer, return_
     assert update([("1", 8), ("0", 7)])[0]
     resident.prepare_for_replay()
     for owner, address, value in zip(layers, addresses, (7, 8)):
-        assert resident.serving_weights(owner)[0].data_ptr() == address
+        assert tuple(t.data_ptr() for t in resident.serving_weights(owner)[0].halves) == address
         assert torch.all(owner.state_dict()["w13_weight"][0] == value)
 
 
@@ -277,7 +274,7 @@ def test_root_load_outcome_guards_every_expert(layer, failure):
     other = torch.nn.Module()
     for key, value in layer.state_dict().items():
         setattr(other, key, torch.nn.Parameter(value, requires_grad=False))
-    resident.serving_weights(other)
+    resident.prepare_layer(other)
     root = torch.nn.ModuleList([layer, other])
     inputs = root.state_dict()
     inputs["0.w13_weight"].fill_(5)
@@ -346,7 +343,7 @@ def test_sync_export_borrows_only_until_save_returns(layer, method_name):
 def test_consecutive_weight_buckets_convert_once(layer, monkeypatch, replay):
     weights = resident._layers[layer]
     calls = []
-    for method in ["restore", "pack"]:
+    for method in ["invalidate", "publish"]:
         original = getattr(weights, method)
         def count(*args, method=method, original=original):
             calls.append(method)
@@ -359,27 +356,30 @@ def test_consecutive_weight_buckets_convert_once(layer, monkeypatch, replay):
         return True, "OK"
 
     update = resident.weight_api(update_weights_from_tensor, writes=True)
-    for bucket in range(5):
-        assert update([(str(bucket), bucket)])[0]
-    assert calls == ["restore"]
+    with resident.canonical_weights(layer):
+        for bucket in range(5):
+            assert update([(str(bucket), bucket)])[0]
+        assert calls == ["invalidate"]
+    assert calls == ["invalidate", "publish"]
     if replay:
         resident.prepare_for_replay()
     resident.serving_weights(layer)
-    assert calls == ["restore", "pack"]
+    assert calls == ["invalidate", "publish"]
     for bucket in range(5):
         assert torch.all(layer.state_dict()["w2_weight"][bucket] == bucket)
 
 
-def test_state_load_repack_allocation_can_retry(layer, monkeypatch):
+def test_state_load_publication_can_retry(layer, monkeypatch):
     weights = resident._layers[layer]
     inputs = layer.state_dict()
     inputs["w2_weight"].fill_(3)
     with monkeypatch.context() as patch:
         def oom(_):
-            raise torch.OutOfMemoryError("repack scratch")
-        patch.setattr(weights, "pack", oom)
-        with pytest.raises(torch.OutOfMemoryError, match="repack scratch"):
+            raise torch.OutOfMemoryError("resident weight refresh")
+        patch.setattr(weights, "publish", oom)
+        with pytest.raises(torch.OutOfMemoryError, match="resident weight refresh"):
             layer.load_state_dict(inputs)
+    resident.prepare_all()
     resident.prepare_for_replay()
     assert torch.equal(layer.state_dict()["w2_weight"], inputs["w2_weight"])
 
@@ -415,12 +415,12 @@ def test_failed_root_retry_must_cover_nonexpert_weights(layer, strict_failure):
     assert torch.equal(linear.weight, inputs["linear.weight"])
 
 
-def test_unregistered_runner_replays_captured_tiled_weights(layer):
-    tiles = resident.serving_weights(layer)
-    output = torch.empty_like(tiles[0])
+def test_unregistered_runner_replays_captured_local_weights(layer):
+    local = resident.serving_weights(layer)[0].halves[0]
+    output = torch.empty_like(local)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        output.copy_(tiles[0])
+        output.copy_(local)
 
     def update_weights_from_tensor(named_tensors):
         for name, value in named_tensors:
@@ -430,11 +430,11 @@ def test_unregistered_runner_replays_captured_tiled_weights(layer):
     new_weight = torch.randn_like(layer.w13_weight)
     update = resident.weight_api(update_weights_from_tensor, writes=True)
     assert update([("w13_weight", new_weight)])[0]
-    assert not resident._layers[layer].active
+    assert resident._layers[layer].active
     # This caller bypasses both SGLang runner.execute hooks.
     graph.replay()
     expected, _ = prepare_bf16_weights(new_weight, layer.state_dict()["w2_weight"])
-    assert torch.equal(output, expected)
+    assert torch.equal(output, expected.halves[0])
     with resident.canonical_weights(layer):
         with pytest.raises(RuntimeError, match="weight update"):
             graph.replay()

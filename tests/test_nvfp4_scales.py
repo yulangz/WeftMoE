@@ -1,10 +1,12 @@
 """Scale range diagnostics for representative NVFP4 training blocks."""
 
+import pickle
+
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
-from weftmoe.nvfp4 import nvfp4_block_stats, prepare_nvfp4_weights  # noqa: E402
+from weftmoe.nvfp4 import NVFP4Weights, nvfp4_block_stats, prepare_nvfp4_weights  # noqa: E402
 
 
 def test_default_dy_scale_boundaries():
@@ -18,9 +20,21 @@ def test_default_dy_scale_boundaries():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Weight preparation requires CUDA")
-def test_tiled_pack_rejects_partial_k_tile():
-    # I=256 selects a 128-byte K tile. FC1 only has 192 packed bytes per row.
+def test_row_pack_accepts_partial_k_tile():
+    # FC1 has 192 packed bytes per row, shorter than a packing program.
     w1 = torch.empty((1, 512, 384), dtype=torch.bfloat16, device="cuda")
     w2 = torch.empty((1, 384, 256), dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="whole 128x128 weight tiles"):
-        prepare_nvfp4_weights(w1, w2, tiled=True)
+    assert prepare_nvfp4_weights(w1, w2).fc1[0].shape == (1, 512, 192)
+
+
+def test_old_nvfp4_rows_are_migrated_once():
+    canonical = torch.arange(32, dtype=torch.int8).reshape(1, 32, 1)
+    wire = canonical.view(1, 2, 2, 8, 1).transpose(1, 2).reshape_as(canonical)
+    scales = torch.arange(32)
+    weights = NVFP4Weights((wire, scales), (wire, scales), (1., 1.))
+    assert torch.equal(weights.fc1[0], canonical)
+    assert weights.fc1[1] is scales and weights.fc2[0] is wire
+    assert torch.equal(pickle.loads(pickle.dumps(weights)).fc1[0], canonical)
+    archived = object.__new__(NVFP4Weights)
+    archived.__setstate__(dict(fc1=(wire, scales), fc2=(wire, scales), tensor_scales=(1., 1.)))
+    assert torch.equal(archived.fc1[0], canonical)

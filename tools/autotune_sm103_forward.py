@@ -52,7 +52,7 @@ def time_route(workspace, x, weights, scales, saved, candidates, replays, rng):
     dist.all_reduce(finite, op=dist.ReduceOp.MIN)
     if not finite.item():
         raise RuntimeError("Non-finite dynamic forward reference")
-    reference = [tensor.clone() for tensor in (out, *saved[2:])]
+    reference = [tensor.clone() for tensor in (out, *saved[-4:])]
     for wave in candidates:
         workspace.forward_wave_blocks = wave
         launch(out, *weights, workspace, **args)
@@ -60,10 +60,10 @@ def time_route(workspace, x, weights, scales, saved, candidates, replays, rng):
         with torch.cuda.graph(graph):
             launch(out, *weights, workspace, **args)
         out.fill_(float("nan"))
-        for tensor in saved[2:]:
+        for tensor in saved[-4:]:
             tensor.fill_(-1 if tensor.dtype == torch.int32 else 0)
         graph.replay()
-        check_results((out, *saved[2:]), reference)
+        check_results((out, *saved[-4:]), reference)
         graphs[wave] = graph
 
     order = list(candidates)
@@ -88,7 +88,7 @@ def time_route(workspace, x, weights, scales, saved, candidates, replays, rng):
     return dict(zip(candidates, maxima.tolist(), strict=True))
 
 
-def measure(args, workspace, n, train_weights, prefill_weights, scales, alignment):
+def measure(args, workspace, n, weights, scales, alignment):
     rank, world = dist.get_rank(), dist.get_world_size()
     rng = random.Random(args.seed + n)
     routes = make_workload(args, n, rank, torch.device("cuda"))
@@ -131,7 +131,7 @@ def measure(args, workspace, n, train_weights, prefill_weights, scales, alignmen
             times = time_route(
                 workspace,
                 x,
-                train_weights if training else prefill_weights,
+                weights,
                 scales,
                 saved if training else (),
                 list(data),
@@ -149,9 +149,7 @@ def measure(args, workspace, n, train_weights, prefill_weights, scales, alignmen
             gain = 100 * (base_us - static_us) / base_us
             selected = static if gain >= args.min_gain else 0
             if args.output:
-                key = workspace.forward_profile_key(
-                    mode == "training", mode == "prefill"
-                )
+                key = workspace.forward_profile_key(mode == "training")
                 publish_profile(args.output, key, {n: selected})
             print(
                 "SM103_FORWARD "
@@ -176,6 +174,9 @@ def measure(args, workspace, n, train_weights, prefill_weights, scales, alignmen
 
 @torch.no_grad()
 def run(args):
+    from weftmoe.blackwell_locality import enabled
+    if enabled():
+        raise ValueError("Static forward tuning requires WEFTMOE_SM103_DIE_AFFINITY=0")
     rank, world = dist.get_rank(), dist.get_world_size()
     if torch.cuda.get_device_capability() != (10, 3) or world != int(
         os.environ["LOCAL_WORLD_SIZE"]
@@ -192,22 +193,16 @@ def run(args):
     if fp4:
         sx, s1, sm, s2 = NVFP4Scales()[:4]
         scales = (sx * s1, sm, sm * s2)
-        standard, tiled = (
-            prepare_nvfp4_weights(*weights, weight_scales=(s1, s2), tiled=t)
-            for t in (False, True)
-        )
-        train_weights, prefill_weights = (
-            (standard.fc1, standard.fc2),
-            (tiled.fc1, tiled.fc2),
-        )
+        packed = prepare_nvfp4_weights(*weights, weight_scales=(s1, s2))
+        weights = packed.fc1, packed.fc2
     else:
-        train_weights, prefill_weights = weights, prepare_bf16_weights(*weights)
+        weights = prepare_bf16_weights(*weights)
     ws = ExpertWorkspace(
         dist.group.WORLD, args.experts, args.capacity, args.top_k, h, i, fp4=fp4
     )
     try:
         for n in args.tokens:
-            measure(args, ws, n, train_weights, prefill_weights, scales, 128)
+            measure(args, ws, n, weights, scales, 128)
     finally:
         ws.destroy()
 

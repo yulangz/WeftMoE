@@ -60,7 +60,6 @@ def worker_api():
             capturing=get_is_capture_mode, capture_mode=model_capture_mode, weight_apis=(ModelRunner,),
             dp=lambda: get_global_server_args().enable_dp_attention,
             workspace_tokens=lambda *, decode: _legacy_workspace_tokens(get_global_server_args(), decode=decode),
-            private_weights=lambda: True,
         )
 
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -77,5 +76,4 @@ def worker_api():
         capturing=get_is_capture_mode, capture_mode=model_capture_mode, weight_apis=(WeightUpdater, WeightExporter),
         dp=lambda: runtime_context.get_parallel().enable_dp_attention,
         workspace_tokens=lambda *, decode: _split_workspace_tokens(runtime_context, decode=decode),
-        private_weights=lambda: runtime_context.get_model().weight_cache_mode == "off",
     )

@@ -54,7 +54,11 @@ infer.close()
 
 可用 `from weftmoe.nvfp4 import nvfp4_block_stats` 离线检查有限值样本。按对应 GEMM 的 K 维放在最后一维，调用 `stats = nvfp4_block_stats(dy, scales.dy)`。`nonzero_to_zero`、`subnormal_scale` 和 `above_range` 为块数，除以 `blocks` 得到各自比例。该检查按需运行。
 
-训练 tape 按本 rank 的实际接收行数和专家对齐填充后分配。Blackwell 的 `forward_async` 在确定 tape 大小时会读取一次 GPU 计数，CPU 可能等待之前排队的工作。NVFP4 训练每次前向重新打包权重，反向按转置方向重新量化，前向打包计入训练前向，转置量化计入反向。推理部署可用上面的显式预打包接口控制权重生命周期。
+训练 tape 按本 rank 的实际接收行数和专家对齐填充后分配。Blackwell 的 `forward_async` 在确定 tape 大小时会读取一次 GPU 计数，CPU 可能等待之前排队的工作。NVFP4 训练用一次量化同时生成 W 和 Wᵀ，各自沿 GEMM 的 K 轴计算块尺度。每次参数更新后调用一次 `packed = runtime.prepare_training_weights(w1, w2)`，同一版本的 microbatch 和重算都可复用 `*packed`。关闭 die 亲和时也可直接传 BF16 参数，此时保存反向状态的前向会打包两份权重，反向直接读 tape 中的 Wᵀ。推理只需前向权重。
+
+单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1；每个 dW tile 按 128 个 token 检查输入就绪。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
+
+融合反向与前向共用 SwiGLU 计算。NVFP4 从 FP32 重建值直接沿 token 维量化 U 供 dW2 使用，dGateUp 先舍入到 BF16，再沿两个方向量化。
 
 ### Batch invariance 与 autotune
 
@@ -69,7 +73,7 @@ infer.close()
 
 BF16 和 NVFP4 默认动态领取 FC1、FC2 tile。静态调度给每对 CTA 分配固定步长的任务序列，每个窗口先排 FC1、再排 FC2。窗口以 M block 计数，上限取本次工作区的 ring 深度。两种调度共用 M/N/K 选择、路由和累加顺序。
 
-单机 B300 上可用以下命令为训练前向与 prefill 分别选窗口。训练计时使用标准布局并写入反向所需的中间结果，prefill 使用分块权重。计时覆盖融合 kernel。
+单机 B300 上可用以下命令分别为训练前向与 prefill 选窗口。两者使用同一权重布局，训练计时包括写出反向所需的中间结果。
 
 ```bash
 torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
@@ -78,9 +82,9 @@ torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
 export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
 ```
 
-在相同路由上交错测量动态和静态候选，用独立路由复测动态与最快的静态候选。静态 p50 至少降低 1.5% 时写入该窗口，否则写入 0。创建 runtime 时读取配置，按模型形状、精度、EP、SM 数、ring 大小、权重布局、是否保存反向状态和每卡 token 数精确匹配。未命中时使用动态调度。也可用 `WEFTMOE_SM103_FORWARD_WAVE_BLOCKS=32` 强制静态窗口，设为 `0` 强制动态。
+在相同路由上交错测量动态和静态候选，用独立路由复测动态与最快的静态候选。静态 p50 至少降低 1.5% 时写入该窗口，否则写入 0。创建 runtime 时读取配置，按模型形状、精度、EP、SM 数、ring 大小、是否保存反向状态和每卡 token 数精确匹配。未命中时使用动态调度。也可用 `WEFTMOE_SM103_FORWARD_WAVE_BLOCKS=32` 强制静态窗口，设为 `0` 强制动态。
 
-本仓库的 B300 EP8 实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
+本仓库的 B300 EP8 训练前向实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
 
 ### 单机 decode
 
@@ -103,26 +107,42 @@ export WEFTMOE_SM103_DECODE_PROFILE="$PWD/build/decode-profile.json"
 
 training 和 decode 各自用工作区中的调用序号标记跨卡 FC2 完成信号。decode 的源 rank 收到所有 owner 对本次调用的确认后，可在下一次调用中覆写输入和路由目录。这样也覆盖了空 rank、某个 owner 没有收到该源的 token，以及反复回放同一个 CUDA Graph 的情况。
 
-单机 SM103 的 BF16 和 NVFP4 推理可在每层加载时准备一次分块权重。分别建立 prefill runtime（`training=False`）和 decode runtime（另加 `decode_only=True`），然后把同一份权重传给二者。
+单机 SM103 的 BF16 和 NVFP4 推理可在模型加载或更新时准备权重，prefill 和 decode 共用同一份。
 
 ```python
 from weftmoe.blackwell import prepare_bf16_weights
 
-w1_tiles, w2_tiles = prepare_bf16_weights(w1, w2)
-y_prefill = bf16_training.inference(0, x_prefill, ids_prefill, gates_prefill, w1_tiles, w2_tiles)
-y_decode = bf16_decode.inference(0, x_decode, ids_decode, gates_decode, w1_tiles, w2_tiles)
+w1_ready, w2_ready = prepare_bf16_weights(w1, w2)
+y_prefill = bf16_training.inference(0, x_prefill, ids_prefill, gates_prefill, w1_ready, w2_ready)
+y_decode = bf16_decode.inference(0, x_decode, ids_decode, gates_decode, w1_ready, w2_ready)
 ```
 
 ```python
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 
-weights = prepare_nvfp4_weights(w1, w2, tiled=True)
+weights = prepare_nvfp4_weights(w1, w2)
 y_prefill = nvfp4_training.inference_nvfp4(0, x_prefill, ids_prefill, gates_prefill, weights)
 y_decode = nvfp4_decode.inference_nvfp4(0, x_decode, ids_decode, gates_decode, weights)
 ```
 
-BF16 分块副本的字节数和原参数相同。如果同时保留训练参数，两份都占显存。NVFP4 可以在量化时直接写出分块格式，两种打包方式的权重与尺度占用相同。更新专家参数后需要重新准备快照。传入原始 BF16 权重可直接使用当前参数。基准的 `--compare-weight-layouts` 配合 `--mode prefill` 或 `--mode decode` 可在相同路由上比较两种布局。部署分块权重时，可在上述 autotune 命令中加 `--tiled-weights` 搜索对应的 M 和调度，并用单独的 `--output` 保存该服务的配置。[权重准备耗时和各档延迟](benchmarks-sm100.md#单机-ep8-decode-专用-kernel)
+启用亲和放置时，BF16 的准备函数把每个专家的行分到两个域。NVFP4 默认跟随同一开关，在准备阶段将量化结果直接写入两个域。更新原参数后需要刷新推理快照。旧的三参数 `NVFP4Weights` 消息会在导入时将 FC1 恢复为普通行序；直接封装新行序的量化张量时传 `canonical_rows=True`。
 
 ## 性能
 
-[EP8 上 decode 与 training 的延迟对照](benchmarks-sm100.md#单机-ep8-decode-专用-kernel) · [各模型 EP8 / EP16 延迟](benchmarks-sm100.md#各模型实测) · [测试环境与复现命令](benchmarks-sm100.md)
+[EP8 反向调度对比](benchmarks-sm100.md#单机-ep8-反向调度) · [EP8 上 decode 与 training 的延迟对照](benchmarks-sm100.md#单机-ep8-decode-专用-kernel) · [各模型 EP8 / EP16 延迟](benchmarks-sm100.md#各模型实测) · [测试环境与复现命令](benchmarks-sm100.md)
+
+## B300 双 die 亲和
+
+在创建 runtime 和准备权重前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`。默认关闭。启用需要 CUDA Toolkit 13.4、支持 locality-domain 内存池的用户态驱动，以及带 `torch.cuda.MemPool` 的 PyTorch。此路径使用 WeftMoE 自身的 CUTLASS kernel。
+
+启用后，训练在加载或更新参数后调用 `ready = runtime.prepare_training_weights(w1, w2)`。每个 micro-batch 复用 `runtime.forward(x, ids, gates, *ready)`；使用 autograd 时传 `moe(runtime, x, ids, gates, w1, w2, prepared_weights=ready)`。prefill 和 decode 共用上文准备的推理权重。三个入口都要求权重事先就位。
+
+首次使用每张卡时，在两个已知归属的显存池上分别测量每个 SM 的依赖读取延迟，取中位数，并检查同一 TPC 的两个 SM 判定一致。进程内按 GPU UUID 和设备号缓存。可选设置 `WEFTMOE_SM103_TOPOLOGY_CACHE=/path/to/cache` 以跨进程复用；文件按主机名、Linux boot ID、GPU UUID、SM 数和探测版本区分，原子写入。重启后自动重测。本机 8 卡复探均与落盘结果一致，扩展和 CUDA context 就绪后，每卡首次探测 144–152 ms，磁盘命中 0.45–0.72 ms。
+
+- **前向和 decode**。FC1 将 gate 和 up 分别沿中间通道对半切分，每个 die 内保留 gate 在前、up 在后的行序。FC2 分配连续的输出行。TMA 从对应地址加载，FC1 的配对发生在加载到共享内存时。
+- **反向调度**。BF16 和 NVFP4 的 FC2/FC1 dGrad 均按输出列划分任务。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。两种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。
+- **BF16 权重**。dGrad 复用前向权重。FC2 沿原 K 顺序读取两个行段，FC1 依次读取 gate 和 up 各自的两个半段。双 SM tile 为 256×256×64。
+- **NVFP4 权重**。参数更新时同时生成 W 和 Wᵀ。Wᵀ 按 dGrad 的输出列分到两个 die，分界对齐 256 列，块 scale 与对应权重同域。JIT 按 Wᵀ 的常驻布局将 FC2、FC1 的分界列编入反向 kernel，同一布局跨 batch 复用。dGrad 用 128×256×128 双 SM tile 从对应域读取 Wᵀ。
+- **权重更新**。Megatron BF16 在绑定受支持的 staged optimizer 后，从 FP32 master 直接写双域权重。训练共用这份计算权重，对外导出时还原标准参数。SGLang 保留加载器使用的标准参数，在原有双域地址刷新推理副本。
+
+[EP8 单 kernel 反向亲和对照](benchmarks-sm100.md#双-die-亲和与完整-bwd-延迟) · [其他亲和实验](benchmarks-sm100.md#单机-ep8-双-die-亲和)

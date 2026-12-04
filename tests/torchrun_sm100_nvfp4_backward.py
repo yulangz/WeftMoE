@@ -6,7 +6,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from torchrun_sm100_nvfp4 import reference, reference_gemm
+from torchrun_sm100_nvfp4 import reference, reference_gemm, round_nvfp4_blocks
 from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime, moe
 
@@ -28,6 +28,10 @@ def gather(t):
 
 def check_scale_midpoint():
     from weftmoe.nvfp4_backward import quantize
+
+    # FP32 6 * 0.015 puts this maximum just above the E4M3 midpoint 3.125.
+    peak = torch.full((1, 16), 0.28125, device="cuda", dtype=torch.bfloat16)
+    assert (round_nvfp4_blocks(peak, 0.015) == 6 * 3.25).all()
 
     # The E4M3 value 0.78125 lies halfway between 0.75 and 0.8125.
     # Both orientations have this block maximum divided by (6 * 0.025).
@@ -121,7 +125,8 @@ def main():
     )
     rt = TensorRuntime(training=True, **runtime_options)
     gs = []
-    tape1, tape2 = [rt.forward(x, r, g, w1, w2) for _ in range(2)]
+    prepared = rt.prepare_training_weights(w1, w2)
+    tape1, tape2 = [rt.forward(x, r, g, *prepared) for _ in range(2)]
     expert_parts = checkpoint_view(rt.native, tape1, n, k)
     counters = None
     if args.port_counters and index == 0:
@@ -184,7 +189,7 @@ def main():
         du = reference_gemm(yy, w2[j].T.contiguous(), sdy, s2).bfloat16().float()
         sig = torch.sigmoid(a)
         silu = a * sig
-        u = (silu * b * gate[:, None]).bfloat16()
+        u = silu * b * gate[:, None]
         dab = torch.cat(
             (
                 du * gate[:, None] * b * (sig * (1 + a * (1 - sig))),
@@ -208,7 +213,7 @@ def main():
     if n <= 64:
         with torch.enable_grad():
             xx, gg, ww1, ww2 = [t.detach().requires_grad_() for t in (x, g, w1, w2)]
-            output = moe(rt, xx, r, gg, ww1, ww2)
+            output = moe(rt, xx, r, gg, ww1, ww2, prepared_weights=prepared)
             grads = torch.autograd.grad(output, (xx, gg, ww1, ww2), dy)
         assert torch.equal(output, tape1.output)
         assert all(

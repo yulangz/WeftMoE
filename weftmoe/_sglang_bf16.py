@@ -1,4 +1,4 @@
-"""Single-copy BF16 residency for SGLang's serialized serving and weight-update phases."""
+"""Resident expert weights for SGLang serving and weight updates."""
 
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -11,7 +11,8 @@ from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
 
-from .blackwell import _bf16_weight_views, _validate_expert_weights, _weight_tile_shape
+from . import blackwell_locality as locality
+from .blackwell import _validate_expert_weights
 
 _layers = WeakKeyDictionary()
 _inactive = WeakSet()
@@ -29,20 +30,15 @@ class _StateLoad:
     keys: frozenset[str] | None
 
 
-def _copy_experts(destination, source, scratch):
-    # Reuse one expert-sized buffer on the current stream. Allocate it before
-    # mutating either matrix so an allocation failure leaves the layer intact.
-    temp = scratch[:source[0].numel()].view(source.shape[1:])
-    for dst, src in zip(destination.unbind(), source.unbind(), strict=True):
-        temp.copy_(src)
-        dst.copy_(temp)
-
-
 class _ExpertWeights:
-    def __init__(self, layer):
+    def __init__(self, layer, scales=None):
         self.storage = (layer.w13_weight.detach(), layer.w2_weight.detach())
         _validate_expert_weights(*self.storage)
-        self.tiles = tuple(p.view(_weight_tile_shape(*p.shape, 64)) for p in self.storage)
+        self.scales = scales
+        self.nvfp4 = None
+        self.wire_current = False
+        self.wire_buffers = None
+        self.local_weights = [None, None]
         self.active = False
         self.pending_shards = False
         self.failed_shards = set()
@@ -54,17 +50,20 @@ class _ExpertWeights:
     def shards_ready(self):
         return self.pending_shards and not (self.failed_shards or self.failed_updates or self.canonical_depth)
 
-    def scratch(self):
-        return self.storage[0].new_empty(self.storage[0][0].numel())
-
     def canonical_copy(self):
-        result = tuple(torch.empty_like(p) for p in self.storage)
-        for view, tile in zip(_bf16_weight_views(*result), self.tiles, strict=True):
-            view.copy_(tile.view(view.shape))
-        return result
+        return tuple(p.clone() for p in self.storage)
 
     @torch.inference_mode()
-    def pack(self, layer):
+    def move_nvfp4(self, device):
+        # Only ordinary allocations migrate when the worker discards its graphs.
+        weights = self.nvfp4
+        if weights is not None and isinstance(weights.fc1[0], torch.Tensor):
+            for tensor in (*weights.fc1, *weights.fc2):
+                if tensor.device != device:
+                    tensor.data = tensor.to(device)
+
+    @torch.inference_mode()
+    def publish(self, layer):
         if self.active:
             return
         if self.canonical_depth or self.failed_updates or self.failed_shards:
@@ -82,50 +81,46 @@ class _ExpertWeights:
                 for buf in self.storage
             ):
                 raise ValueError("Reloaded BF16 experts partially overlap serving storage")
-        scratch = self.scratch() if any(inplace) else None
-        for p, buf, tile, src, same in zip(params, self.storage, self.tiles, _bf16_weight_views(*params), inplace):
-            dst = tile.view(src.shape)
-            if same:
-                _copy_experts(dst, src, scratch)
-            else:
-                dst.copy_(src)
+        self.move_nvfp4(params[0].device)
+        if self.scales is None:
+            locality.place_rows(params, self.local_weights)
+        elif not self.wire_current:
+            from .nvfp4 import prepare_nvfp4_weights
+            self.nvfp4 = prepare_nvfp4_weights(*params, weight_scales=self.scales, out=self.nvfp4)
+        for p, buf, same in zip(params, self.storage, inplace):
+            if not same:
+                buf.copy_(p)
                 p.data = buf
         self.active = True
         self.pending_shards = False
         _inactive.discard(self)
 
     @torch.inference_mode()
-    def restore(self):
+    def invalidate(self):
         if self.active:
-            scratch = self.scratch()
-            for dst, tile in zip(_bf16_weight_views(*self.storage), self.tiles):
-                _copy_experts(dst, tile.view(dst.shape), scratch)
             self.active = False
             _inactive.add(self)
         self.pending_shards = False
 
 
 @torch.no_grad()
+def prepare_layer(layer, scales=None):
+    if layer not in _layers:
+        weights = _ExpertWeights(layer, scales)
+        weights.publish(layer)
+        _layers[layer] = weights
+        if not getattr(layer, "_weftmoe_state_hooks", False):
+            layer.register_state_dict_post_hook(_save_state)
+            layer._weftmoe_state_hooks = True
+        _install_state_loader()
+        _install_graph_replay()
+
+
 def serving_weights(layer):
     weights = _layers.get(layer)
     if weights is None or not weights.active:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Prepare SGLang BF16 experts before CUDA Graph capture")
-        if weights is None:
-            weights = _ExpertWeights(layer)
-            weights.pack(layer)
-            _layers[layer] = weights
-            if not getattr(layer, "_weftmoe_state_hooks", False):
-                layer.register_state_dict_post_hook(_save_state)
-                layer._weftmoe_state_hooks = True
-            _install_state_loader()
-            _install_graph_replay()
-        elif weights.pending_shards:
-            torch.cuda.synchronize()
-            weights.pack(layer)
-        else:
-            raise RuntimeError("BF16 experts are unavailable during a weight update or suspension")
-    return weights.tiles
+        raise RuntimeError("Prepare expert weights before compute and finish any weight update or suspension")
+    return weights.nvfp4 if weights.scales is not None else tuple(weights.local_weights)
 
 
 def _save_state(layer, state, prefix, metadata):
@@ -161,9 +156,9 @@ def checkpoint_loader(method):
             if weights.active:
                 device = weights.storage[0].device
                 torch.cuda.synchronize(device)
-                weights.restore()
-                torch.cuda.synchronize(device)
+                weights.invalidate()
             weights.pending_shards = False
+            weights.wire_current = False
             try:
                 result = method(layer, *args, **kwargs)
             except BaseException:
@@ -175,15 +170,17 @@ def checkpoint_loader(method):
                 return result
             finally:
                 weights.pending_shards = standalone
+                if weights.shards_ready:
+                    torch.cuda.synchronize(weights.storage[0].device)
+                    weights.publish(layer)
+                    torch.cuda.synchronize(weights.storage[0].device)
 
     return load
 
 
 def prepare_for_replay():
     if _inactive:
-        if not all(w.shards_ready for w in _inactive):
-            raise RuntimeError("BF16 experts are unavailable during a weight update or suspension")
-        prepare_all()
+        raise RuntimeError("Expert weights are unavailable during a weight update or suspension")
 
 
 def _install_graph_replay():
@@ -234,6 +231,11 @@ def _install_state_loader():
             for weights, failure in repairs:
                 if not result.missing_keys or (failure.keys is not None and failure.keys <= loaded):
                     weights.failed_updates.discard(failure)
+        for layer, weights in owners:
+            if weights.shards_ready:
+                weights.publish(layer)
+        if owners:
+            torch.cuda.synchronize()
         return result
 
     _load_wrapper = torch.nn.Module.load_state_dict = load
@@ -244,8 +246,7 @@ def restore_all():
     if _layers:
         torch.cuda.synchronize()
         for weights in list(_layers.values()):
-            weights.restore()
-        torch.cuda.synchronize()
+            weights.invalidate()
 
 
 @torch.no_grad()
@@ -253,7 +254,7 @@ def prepare_all():
     if _layers:
         torch.cuda.synchronize()
     for layer, weights in list(_layers.items()):
-        weights.pack(layer)
+        weights.publish(layer)
     if _layers:
         torch.cuda.synchronize()
 
@@ -283,7 +284,7 @@ def weight_api(method, *, writes):
         if not _layers:
             return method(*args, **kwargs)
         key = _update_key(method.__name__, method_signature.bind(*args, **kwargs).arguments) if writes else None
-        with _canonical_access(list(_layers.items()), key, defer_pack=writes) as reject:
+        with _canonical_access(list(_layers.items()), key) as reject:
             if synchronous_save:
                 token = _export_views.set(True)
                 try:
@@ -299,11 +300,10 @@ def weight_api(method, *, writes):
 
 
 @contextmanager
-def _canonical_access(owners, key, recover=False, defer_pack=False):
+def _canonical_access(owners, key, recover=False):
     serving = [(owner, w) for owner, w in owners if w.active or w.pending_shards]
-    packed_on_entry = [(owner, w) for owner, w in serving if w.active]
     # Track suspended layers too. A failed write during offload must still
-    # prevent resume from packing a mixture of old and new parameters.
+    # prevent resume from publishing a mixture of old and new parameters.
     previous = {}
     rejected = False
 
@@ -315,13 +315,11 @@ def _canonical_access(owners, key, recover=False, defer_pack=False):
         if owners:
             torch.cuda.synchronize()
             for _, w in serving:
-                w.pending_shards = False
-            if packed_on_entry:
-                for _, w in packed_on_entry:
-                    w.restore()
-                torch.cuda.synchronize()
+                w.invalidate()
         for _, w in owners:
             w.canonical_depth += 1
+            if key is not None:
+                w.wire_current = False
             if recover:
                 previous[w] = w.failed_updates, w.failed_shards
                 w.failed_updates, w.failed_shards = set(), set()
@@ -348,17 +346,16 @@ def _canonical_access(owners, key, recover=False, defer_pack=False):
                         w.failed_updates.update(old_updates)
                         w.failed_shards.update(old_shards)
     finally:
-        # Preserve suspended layers and the outer scope's layout. Consecutive
-        # SGLang update buckets share one canonical interval until serving resumes.
+        # A suspended worker publishes on resume. Nested updates publish at outer commit.
         for _, w in serving:
             if not w.active:
                 w.pending_shards = True
-        if packed_on_entry and not defer_pack and (not rejected or key is None):
+        if serving and (not rejected or key is None):
             if key is None:
                 torch.cuda.synchronize()
-            for owner, w in packed_on_entry:
+            for owner, w in serving:
                 if w.shards_ready:
-                    w.pack(owner)
+                    w.publish(owner)
             torch.cuda.synchronize()
 
 
