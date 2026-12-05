@@ -37,11 +37,14 @@ blockwise FP8 FWD/BWD，dW 返回 BF16；模型参数和优化器精度不变。
 `adapter.bind_optimizer(optimizer)` 只接受具有 step post hook 的 `torch.optim.AdamW`，
 由 hook 自动失效缓存，从而在 micro-batch 和重算之间复用；checkpoint load 等 step 之外的
 直接写入仍需调用 `adapter.weights_updated()`。
-SM103 亲和模式下，若未绑定 master 或优化器，每次前向都从当前专家参数重新放置 BF16 权重或量化 NVFP4 权重。Megatron 分布式优化器写入或聚合参数桶后，下一次前向即可读到新值。尚待反向的 micro-batch 保留各自前向使用的权重。
 Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑定，会明确抛出
 `TypeError`；不会递归绑定其内部 optimizer，以免在完整 step 结束前发布部分权重。
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
 router/shared experts 保持原实现。
+
+**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 NVFP4 权重。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
+
+对 BF16，若本 rank 某层的 routed expert 参数共 `W` 字节，该层有 `m` 个前向已完成、反向尚未完成的 micro-batch，则双域副本额外占 `m × W` 字节，加上原参数共 `(m + 1) × W` 字节。PP 1F1B 按本 stage 各层实际在途数累加；整层重算的首次 `no_grad` 前向不保留副本。生产训练建议用 `bind_fp32_masters`（支持的 AReaL GPU-staged AdamW/Muon）或 `bind_optimizer`（原生 PyTorch AdamW），让同一次参数更新内的 micro-batch 共用每层一份双域权重。
 
 AReaL 的 GPU-staged AdamW/Muon 接入需要配套的
 [AReaL 接入改动](https://github.com/areal-project/AReaL/pull/1890)，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
