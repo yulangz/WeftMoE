@@ -118,6 +118,8 @@ def prepare_layer(layer, scales=None):
 
 def serving_weights(layer):
     weights = _layers.get(layer)
+    if weights is not None and weights.shards_ready:
+        prepare_for_replay()
     if weights is None or not weights.active:
         raise RuntimeError("Prepare expert weights before compute and finish any weight update or suspension")
     return weights.nvfp4 if weights.scales is not None else tuple(weights.local_weights)
@@ -180,7 +182,9 @@ def checkpoint_loader(method):
 
 def prepare_for_replay():
     if _inactive:
-        raise RuntimeError("Expert weights are unavailable during a weight update or suspension")
+        if not all(w.shards_ready for w in _inactive):
+            raise RuntimeError("Expert weights are unavailable during a weight update or suspension")
+        prepare_all()
 
 
 def _install_graph_replay():
@@ -284,7 +288,7 @@ def weight_api(method, *, writes):
         if not _layers:
             return method(*args, **kwargs)
         key = _update_key(method.__name__, method_signature.bind(*args, **kwargs).arguments) if writes else None
-        with _canonical_access(list(_layers.items()), key) as reject:
+        with _canonical_access(list(_layers.items()), key, defer_publish=writes) as reject:
             if synchronous_save:
                 token = _export_views.set(True)
                 try:
@@ -300,7 +304,7 @@ def weight_api(method, *, writes):
 
 
 @contextmanager
-def _canonical_access(owners, key, recover=False):
+def _canonical_access(owners, key, recover=False, *, defer_publish=False):
     serving = [(owner, w) for owner, w in owners if w.active or w.pending_shards]
     # Track suspended layers too. A failed write during offload must still
     # prevent resume from publishing a mixture of old and new parameters.
@@ -315,7 +319,10 @@ def _canonical_access(owners, key, recover=False):
         if owners:
             torch.cuda.synchronize()
             for _, w in serving:
-                w.invalidate()
+                if w.active:
+                    w.invalidate()
+                else:
+                    w.pending_shards = False
         for _, w in owners:
             w.canonical_depth += 1
             if key is not None:
@@ -350,7 +357,7 @@ def _canonical_access(owners, key, recover=False):
         for _, w in serving:
             if not w.active:
                 w.pending_shards = True
-        if serving and (not rejected or key is None):
+        if serving and not defer_publish and (not rejected or key is None):
             if key is None:
                 torch.cuda.synchronize()
             for owner, w in serving:

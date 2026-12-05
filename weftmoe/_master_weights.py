@@ -252,7 +252,9 @@ class MasterWeights:
             return
         torch.cuda.synchronize(self.device)
         if self.die_local:
+            from .blackwell_locality import release_pools
             self.weights.clear()
+            release_pools(self.device)
         for weights in self.weights.values():
             for weight in weights:
                 for tensor in (weight.data, weight.scales):

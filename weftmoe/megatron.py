@@ -21,6 +21,8 @@ class _Routed(torch.autograd.Function):
         ctx.save_for_backward(*parameters)
         ctx.runtime = runtime
         ctx.tape = manager.forward_experts(layer, x, routes, gates, parameters)
+        entry = manager.resident_weights.get(layer)
+        ctx.resident = (layer, entry[0]) if entry is not None else None
         return ctx.tape.output
 
     @staticmethod
@@ -28,13 +30,20 @@ class _Routed(torch.autograd.Function):
         # Only the shared canonical workspace needs this layer repacked.
         versioned = ctx.runtime.precision in ("fp8", "nvfp4") or ctx.manager._masters is not None or ctx.runtime.die_affinity
         if versioned and ctx.weight_version != ctx.manager.weight_version:
+            ctx.tape = None
             path = "FP8 " if ctx.manager.fp8 else ""
             raise RuntimeError(f"Expert weights changed before {path}backward")
+        if ctx.resident is not None:
+            layer, key = ctx.resident
+            if key != ctx.manager._resident_key(ctx.manager._parameters(layer)):
+                ctx.tape = None
+                raise RuntimeError("Expert weights changed before backward")
         parameters = ctx.saved_tensors
         if ctx.runtime.precision == "bf16" and not ctx.runtime.die_affinity:
             ctx.manager.pack(parameters)
         dx, dg, dw1, dw2 = ctx.runtime.backward_async(ctx.tape, dy)
         ctx.tape = None
+        ctx.resident = None
         ctx.runtime = None
         ctx.manager = None
         # Returning each parameter gradient invokes Megatron DDP's normal hooks.
@@ -99,25 +108,34 @@ class MegatronAdapter:
         if runtime.die_affinity and self._masters is None:
             self._publish_resident()
 
-    @torch.no_grad()
-    def _publish_resident(self):
-        from .blackwell_locality import LocalRows
+    @staticmethod
+    def _resident_key(parameters):
+        return tuple((id(p), p.data_ptr(), p._version) for p in parameters)
 
+    def _publish_resident(self):
         for layer in self.layers:
             parameters = self._parameters(layer)
-            count = layer.num_local_experts
-            if self.runtime.precision == "nvfp4":
-                self.resident_weights[layer] = self.runtime.prepare_training_weights(*self.pack(parameters))
-                continue
-            matrices = self.resident_weights.get(layer)
-            if matrices is None:
-                matrices = tuple(LocalRows.allocate((count, *p.shape), p.dtype, p.device.index)
-                                 for p in (parameters[0], parameters[count]))
-                self.resident_weights[layer] = matrices
+            self._publish_layer(layer, parameters, self._resident_key(parameters))
+        self.packed.clear()
+
+    @torch.no_grad()
+    def _publish_layer(self, layer, parameters, key):
+        from .blackwell_locality import LocalRows
+
+        count = layer.num_local_experts
+        if self.runtime.precision == "nvfp4":
+            weights = self.runtime.prepare_training_weights(*self.pack(parameters))
+        else:
+            entry = self.resident_weights.get(layer)
+            weights = entry[1] if entry is not None else tuple(
+                LocalRows.allocate((count, *p.shape), p.dtype, p.device.index)
+                for p in (parameters[0], parameters[count])
+            )
             for index, parameter in enumerate(parameters):
                 kind, expert = divmod(index, count)
-                matrices[kind].write(parameter, gate=kind == 0, expert=expert)
-        self.packed.clear()
+                weights[kind].write(parameter, gate=kind == 0, expert=expert)
+        self.resident_weights[layer] = (key, weights)
+        return weights
 
     @property
     def _masters(self):
@@ -214,7 +232,11 @@ class MegatronAdapter:
             elif runtime.die_affinity:
                 if layer not in self.resident_weights:
                     raise RuntimeError("Prepare Megatron expert weights before compute")
-                weights = self.resident_weights[layer]
+                key, weights = self.resident_weights[layer]
+                current = self._resident_key(parameters)
+                if current != key:
+                    weights = self._publish_layer(layer, parameters, current)
+                    self.packed.clear()
             elif runtime.precision == "nvfp4" and self._optimizer_hook is not None:
                 versions = tuple(p._version for p in parameters)
                 entry = self.nvfp4_weights.get(layer)
@@ -320,7 +342,11 @@ class MegatronAdapter:
             self._masters.offload()
         else:
             self.weights_updated()
-        self.resident_weights.clear()
+        if self.resident_weights:
+            from .blackwell_locality import release_pools
+            device = self._parameters(self.layers[0])[0].device
+            self.resident_weights.clear()
+            release_pools(device)
         self.packed.clear()
 
     def close(self):

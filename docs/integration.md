@@ -37,6 +37,7 @@ blockwise FP8 FWD/BWD，dW 返回 BF16；模型参数和优化器精度不变。
 `adapter.bind_optimizer(optimizer)` 只接受具有 step post hook 的 `torch.optim.AdamW`，
 由 hook 自动失效缓存，从而在 micro-batch 和重算之间复用；checkpoint load 等 step 之外的
 直接写入仍需调用 `adapter.weights_updated()`。
+SM103 亲和模式会在下一次前向检查各层参数的版本、对象和存储地址，按需刷新常驻权重。通过 `.data.copy_()` 或外部 CUDA 指针原地写入会绕过 PyTorch 版本计数，写入方仍需调用 `weights_updated()`。
 Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑定，会明确抛出
 `TypeError`；不会递归绑定其内部 optimizer，以免在完整 step 结束前发布部分权重。
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
@@ -103,7 +104,7 @@ python tools/launch_sglang.py \
 
 B300 在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`，actor 和 rollout 使用同一值，默认 `0`。开启时，Megatron 在参数加载、更新和恢复时准备计算权重。SGLang 在 KV/Mamba 预算前分配 BF16 或 NVFP4 计算权重，prefill 和 decode 共用地址。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。
 
-SGLang 在权重更新返回前刷新常驻权重，挂起期间的标准参数更新在恢复时发布。多次分片更新可放在同一个 `canonical_weights()` 内统一发布。加载分片失败时，可修复对应分片后继续。
+SGLang 将连续写入的 bucket 合并，在下次 eager 推理或 CUDA Graph 回放前刷新常驻权重。显式使用 `canonical_weights()` 时在外层上下文退出时发布，挂起期间的更新在恢复时发布。加载分片失败时，可修复对应分片后继续。
 
 Worker 在 PyTorch 的 `torch.cuda.CUDAGraph.replay()` 入口检查权重是否已刷新。挂起或尚未完成的更新会阻止回放。
 

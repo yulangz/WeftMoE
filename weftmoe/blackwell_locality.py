@@ -47,19 +47,31 @@ def _native():
 
 
 @cache
-def _pool(device, domain):
-    allocator = torch.cuda.CUDAPluggableAllocator(
+def _allocator(domain):
+    return torch.cuda.CUDAPluggableAllocator(
         _native().__file__, f"weft_alloc{domain}", "weft_free"
     )
-    return torch.cuda.MemPool(allocator.allocator()), allocator
+
+
+@cache
+def _pools(device):
+    return {}
+
+
+def release_pools(device):
+    # Dropping the MemPool owners lets PyTorch release inactive segments.
+    # Keep the pluggable allocators alive for any outstanding tensor or graph.
+    with torch.cuda.device(device):
+        _pools(torch.cuda.current_device()).clear()
 
 
 def empty(shape, dtype, device, domain):
-    with (
-        torch.cuda.device(device),
-        torch.cuda.use_mem_pool(_pool(device, domain)[0], device),
-    ):
-        return torch.empty(shape, dtype=dtype, device=device)
+    with torch.cuda.device(device):
+        pools = _pools(torch.cuda.current_device())
+        if domain not in pools:
+            pools[domain] = torch.cuda.MemPool(_allocator(domain).allocator())
+        with torch.cuda.use_mem_pool(pools[domain], device):
+            return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _probe(device, count):
@@ -176,7 +188,8 @@ class LocalRows:
         dst = self.halves if expert is None else tuple(w[expert] for w in self.halves)
         count = self.shape[0] if expert is None else 1
         block = min(2048, triton.next_power_of_2(k))
-        _write_rows[(n, count, triton.cdiv(k, block))](src, *dst, n, k, gate, block)
+        with torch.cuda.device(self.device):
+            _write_rows[(n, count, triton.cdiv(k, block))](src, *dst, n, k, gate, block)
 
     @property
     def device(self):

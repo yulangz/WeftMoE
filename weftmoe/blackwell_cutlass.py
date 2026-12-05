@@ -367,6 +367,13 @@ class ExpertWorkspace:
         self.device = torch.cuda.current_device()
         device_sms = torch.cuda.get_device_properties(self.device).multi_processor_count
         self.sms = device_sms if compute_sms is None else compute_sms
+        from . import blackwell_locality as locality
+        self.die_affinity = locality.enabled()
+        # With one CTA per SM and a TPC-balanced map, a larger resident grid
+        # must span both queues even if CUDA places the first CTAs on one die.
+        largest_domain_sms = 2 * ((device_sms // 2 + 1) // 2)
+        if self.die_affinity and self.sms <= largest_domain_sms:
+            raise ValueError(f"Die affinity requires compute_sms > {largest_domain_sms} to cover both domains")
         self.decode_capacity = capacity if decode_only else 0
         self.decode_tuning = decode_plan or {}
         self.max_decode_m = 0
@@ -404,8 +411,6 @@ class ExpertWorkspace:
         )
         self.buffer.zero_()
         # Non-localized weights use a balanced two-domain assignment per pair of SMs.
-        from . import blackwell_locality as locality
-        self.die_affinity = locality.enabled()
         self.domains = (locality.mapping(self.device) if self.die_affinity else
                         ((torch.arange(device_sms, device=self.device) // 2) % 2).to(torch.uint8))
         group.barrier().wait()

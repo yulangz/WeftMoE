@@ -134,6 +134,41 @@ def main():
     originals = [layer.forward for layer in model]
     adapter = MegatronAdapter([ddp if ddp is not None else model], max_tokens=max(32, capacity))
     adapter.prepare()
+    if os.environ.get("TEST_UNBOUND") == "1":
+        # Keep the runtime resident across both an unhooked step and a checkpoint load.
+        import copy
+        layer = model[0]
+        linear = layer.experts.linear_fc2
+        checkpoint_weights = copy.deepcopy(linear.state_dict())
+        params = list(linear.parameters())
+        optimizer = torch.optim.SGD(params, lr=1.0)
+        @torch.no_grad()
+        def infer():
+            return layer(x)[0]
+
+        baseline = infer()
+        live = layer(x)[0]
+        for param in params:
+            param.grad = torch.ones_like(param)
+        optimizer.step()
+        try:
+            live.sum().backward()
+        except RuntimeError as exc:
+            assert "changed before backward" in str(exc)
+        else:
+            raise AssertionError("A stale training tape was accepted")
+        del live
+        updated = infer()
+        assert not torch.equal(updated, baseline)
+        adapter.weights_updated()
+        assert torch.equal(updated, infer())
+        linear.load_state_dict(checkpoint_weights)
+        assert torch.equal(baseline, infer())
+        adapter.close()
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+        print("UNBOUND_UPDATE_CHECKPOINT_PASS", flush=True)
+        return
     adapted = [layer.forward for layer in model]
     use_muon = os.environ.get("TEST_MUON") == "1"
     if staged_adamw:
@@ -186,6 +221,9 @@ def main():
         optimizer.zero_grad() if (use_muon or staged_adamw) else optimizer.zero_grad(set_to_none=True)
         if ddp is not None:
             ddp.zero_grad_buffer()
+        elif use_muon:
+            # The staged optimizer owns only local shards; the parity pass reads all model grads.
+            model.zero_grad(set_to_none=True)
         x.grad = None
 
     for step in range(2):
@@ -343,11 +381,15 @@ def main():
             if reference_adapter else "megatron",
             flush=True,
         )
-    if primary and adapter.fp8 and os.environ.get("TEST_FP32_MASTER_CHECKPOINT") == "1":
+    if primary and os.environ.get("TEST_FP32_MASTER_CHECKPOINT") == "1":
         import copy
         adapter.release_bf16_weights()
-        manager = adapter.master_weights
-        saved_weights = {layer: tuple(t.cpu().clone() for w in weights for t in (w.data, w.scales))
+        manager = adapter._masters
+
+        def compute_tensors(weights):
+            return [t for w in weights for t in (w.halves if manager.die_local else (w.data, w.scales))]
+
+        saved_weights = {layer: [t.cpu().clone() for t in compute_tensors(weights)]
                          for layer, weights in manager.weights.items()}
         adapter.restore_bf16_weights()
         for key, (_, _, _, parameter) in manager.bindings.items():
@@ -361,9 +403,12 @@ def main():
         adapter.restore_bf16_weights()
         for owner, state in zip(checkpoint_owners, checkpoint_state):
             owner.load_state_dict(state)
-        manager.refresh()
+        if manager.die_local:
+            adapter.weights_updated()
+        else:
+            manager.refresh()
         for layer, expected_tensors in saved_weights.items():
-            for actual_tensor, expected_tensor in zip(adapter.fp8_weights[layer][1]._tensors(), expected_tensors):
+            for actual_tensor, expected_tensor in zip(compute_tensors(manager.weights[layer]), expected_tensors, strict=True):
                 assert torch.equal(actual_tensor.view(torch.uint8).cpu(), expected_tensor.view(torch.uint8))
         assert all(p.untyped_storage().nbytes() == 0 for layer in model for p in adapter._parameters(layer))
         print(dist.get_rank(), "FP32_MASTER_CHECKPOINT_ROUNDTRIP_PASS", flush=True)

@@ -9,7 +9,7 @@ from torchrun_sm100_training_invariance import batch, different_bits, forward
 from weftmoe.blackwell import prepare_bf16_weights
 from weftmoe.blackwell_locality import _native, mapping
 from weftmoe.nvfp4 import prepare_nvfp4_weights
-from weftmoe.runtime import TensorRuntime
+from weftmoe.runtime import TensorRuntime, moe
 
 
 def check_refresh(weights):
@@ -60,14 +60,41 @@ def check_captured_update(rt, data, weights):
     assert out.count_nonzero() == 0
 
 
+@torch.enable_grad()
+def check_strided_dy(rt, data, weights, ready):
+    x, routes, gates, dy = data
+    x, gates, w1, w2 = (t.detach().requires_grad_() for t in (x, gates, *weights))
+    # Transposed storage exercises a non-unit inner stride; sum supplies (0, 0).
+    for upstream in (dy.T.contiguous().T, None):
+        expected_dy = torch.ones_like(x) if upstream is None else upstream.contiguous()
+        expected = rt.backward(rt.forward(x, routes, gates, *ready), expected_dy)
+        y = moe(rt, x, routes, gates, w1, w2, prepared_weights=ready)
+        if upstream is None:
+            y.sum().backward()
+        else:
+            assert upstream.stride(1) != 1
+            y.backward(upstream)
+        for t, want in zip((x, gates, w1, w2), expected):
+            assert different_bits(t.grad, want).item() == 0
+            t.grad = None
+
+
 @torch.no_grad()
 def main():
     device = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=torch.device("cuda", device))
     world = dist.group.WORLD
-    e, h, i, k, n = world.size() * 5, 512, 256, 4, 24
+    e, h, i, k, n = world.size() * 5, 768, 384, 4, 24
     torch.manual_seed(2306 + world.rank())
+    from weftmoe.blackwell_cutlass import ExpertWorkspace
+    os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "1"
+    try:
+        ExpertWorkspace(world, e, n, k, h, i, compute_sms=2)
+    except ValueError as exc:
+        assert "cover both domains" in str(exc)
+    else:
+        raise AssertionError("An undersized physical-domain grid was accepted")
     data = batch(n, h, e, k, device)
     # Leave the last expert empty and one token completely unrouted.
     data[1].clamp_max_(e - 2)
@@ -146,6 +173,8 @@ def main():
                         )
                     else:
                         expected[mode, j] = actual.clone()
+                if affinity and rt.training:
+                    check_strided_dy(rt, data, weights, ready)
                 if affinity and mode == "decode":
                     check_captured_update(rt, data, weights)
                 rt.close()

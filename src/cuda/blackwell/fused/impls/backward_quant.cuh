@@ -88,6 +88,8 @@ CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed
             *reinterpret_cast<uint32_t *>(dest) = *reinterpret_cast<uint32_t *>(s.sf[c]);
         }
         if constexpr (remote) {
+            // Order generic shared accesses before the next TMA overwrites this tile.
+            cutlass::arch::fence_view_async_shared();
             ptx::fence_async_global();
             sync();
             if (!tid)

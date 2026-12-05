@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -340,7 +341,8 @@ def test_sync_export_borrows_only_until_save_returns(layer, method_name):
 
 
 @pytest.mark.parametrize("replay", [False, True])
-def test_consecutive_weight_buckets_convert_once(layer, monkeypatch, replay):
+@pytest.mark.parametrize("explicit_scope", [False, True])
+def test_consecutive_weight_buckets_convert_once(layer, monkeypatch, replay, explicit_scope):
     weights = resident._layers[layer]
     calls = []
     for method in ["invalidate", "publish"]:
@@ -356,11 +358,11 @@ def test_consecutive_weight_buckets_convert_once(layer, monkeypatch, replay):
         return True, "OK"
 
     update = resident.weight_api(update_weights_from_tensor, writes=True)
-    with resident.canonical_weights(layer):
+    with resident.canonical_weights(layer) if explicit_scope else nullcontext():
         for bucket in range(5):
             assert update([(str(bucket), bucket)])[0]
         assert calls == ["invalidate"]
-    assert calls == ["invalidate", "publish"]
+    assert calls == (["invalidate", "publish"] if explicit_scope else ["invalidate"])
     if replay:
         resident.prepare_for_replay()
     resident.serving_weights(layer)
@@ -430,7 +432,7 @@ def test_unregistered_runner_replays_captured_local_weights(layer):
     new_weight = torch.randn_like(layer.w13_weight)
     update = resident.weight_api(update_weights_from_tensor, writes=True)
     assert update([("w13_weight", new_weight)])[0]
-    assert resident._layers[layer].active
+    assert not resident._layers[layer].active
     # This caller bypasses both SGLang runner.execute hooks.
     graph.replay()
     expected, _ = prepare_bf16_weights(new_weight, layer.state_dict()["w2_weight"])
@@ -458,3 +460,15 @@ def test_shared_expert_keeps_each_failed_root_until_repaired(layer):
     with resident.canonical_weights(roots[1], recover=True):
         roots[1].load_state_dict(states[1])
     resident.prepare_for_replay()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
+def test_local_rows_write_from_another_device(canonical_layer):
+    from weftmoe.blackwell_locality import LocalRows
+
+    src = canonical_layer.w2_weight.detach().to("cuda:1")
+    with torch.cuda.device(0):
+        local = LocalRows.allocate(src.shape, src.dtype, 1)
+        local.write(src, gate=False)
+        assert torch.cuda.current_device() == 0
+    assert torch.equal(torch.cat(local.halves, dim=1), src)

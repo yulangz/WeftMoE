@@ -351,9 +351,10 @@ def main():
             with pytest.raises(RuntimeError, match="weight update"):
                 adapter._sglang_bf16.serving_weights(layer)
             assert update(updater, [("w1", gate), ("w3", up)])[0]
-            assert adapter._sglang_bf16._layers[layer].active
+            assert adapter._sglang_bf16._layers[layer].shards_ready
             # A runner can replay this decode graph without calling the SGLang hooks.
             graph.replay()
+            assert adapter._sglang_bf16._layers[layer].active
             torch.cuda.synchronize()
             after_replay = captured.clone()
             eager = layer(x, topk)
