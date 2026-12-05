@@ -1,4 +1,4 @@
-"""SM90 FP8: BF16 global-diff acceptance and exact quantization layouts.
+"""FP8 BF16-reference accuracy and exact quantization layouts.
 
 Run with WEFTMOE_TENSOR_EXTENSION pointing at a freshly built tensor adapter.
 """
@@ -15,6 +15,25 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or not (torch.cuda.get_device_capability() == (10, 3)
     or (torch.cuda.get_device_capability() == (9, 0) and os.environ.get("WEFTMOE_TENSOR_EXTENSION"))),
     reason="requires SM103 or an SM90 tensor adapter")
+
+
+def test_sm103_route_offsets_across_expert_tiles():
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("B300 route planner")
+    from weftmoe.blackwell_fp8 import _plan_routes
+
+    world, owned = 3, 137
+    counts = torch.arange(world * world * owned, device="cuda", dtype=torch.int32).reshape(world, world, owned) % 97
+    counts[:, :, ::5] = 0
+    extent = counts.sum(0, dtype=torch.int32).add(127).div(128, rounding_mode="floor") * 128
+    expected = extent.cumsum(1, dtype=torch.int32)
+    starts, prefix = torch.empty((2, world, owned), device="cuda", dtype=torch.int32).unbind()
+    ends = torch.empty_like(starts[0])
+    for rank in range(world):
+        _plan_routes[(world,)](counts, starts, prefix, ends, rank, owned, world, 4, 128)
+        assert torch.equal(starts, expected - extent)
+        assert torch.equal(prefix, counts[:rank].sum(0, dtype=torch.int32))
+        assert torch.equal(ends, expected[rank])
 
 
 def quant_reference(x, block_rows, transpose):

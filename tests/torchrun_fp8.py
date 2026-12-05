@@ -242,6 +242,10 @@ def main():
         if isinstance(q, LocalFP8Weight):
             q = q.canonical()
         data, scales = q.data, q.scales * factor
+        # In FC1 the same activation tile sees a power-of-two gate scale
+        # and an arbitrary up scale, as well as changes along the K loop.
+        upper = scales.size(-2) // 2
+        scales[..., :upper, ::2] = q.scales[..., :upper, ::2]
         if local:
             data, scales = data.chunk(world)[rank], scales.chunk(world)[rank]
         return FP8Tensor(data, scales, tuple(data.shape), 128)

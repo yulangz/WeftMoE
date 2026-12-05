@@ -81,8 +81,8 @@ def main(*, blackwell=False):
                            help="Collect cached-FWD stage counters from the diagnostic tensor adapter")
     training_parser.add_argument("--trace-stage-kernels", action="store_true",
                            help="Separate CUPTI diagnostic run for notify/repack/main GPU durations")
-    training_parser.add_argument("--cuda-trace-dir", type=Path,
-                           help="Export CUPTI CPU/CUDA traces with FWD/BWD ranges after warmup; diagnostic only")
+    parser.add_argument("--cuda-trace-dir", type=Path,
+                        help="Export CUPTI CPU/CUDA traces with FWD/BWD ranges after warmup; diagnostic only")
     parser.add_argument("--ncu-range", action="store_true",
                         help="Bracket one measured iteration with cudaProfilerStart/Stop for NCU app-range replay")
     training_parser.add_argument("--report-window-padding", action="store_true",
@@ -126,8 +126,8 @@ def main(*, blackwell=False):
         parser.error("--profile-stages requires --backend training --forward-only")
     if args.trace_stage_kernels and (args.backend != "training" or not args.forward_only):
         parser.error("--trace-stage-kernels requires --backend training --forward-only")
-    if args.cuda_trace_dir and (args.backend != "training" or args.verify or args.trace_stage_kernels):
-        parser.error("--cuda-trace-dir requires training timing without --verify/--trace-stage-kernels")
+    if args.cuda_trace_dir and (args.backend == "megatron" or args.verify or args.trace_stage_kernels):
+        parser.error("--cuda-trace-dir requires a WeftMoE timing run without --verify/--trace-stage-kernels")
     if args.cuda_trace_dir and args.prepared_weights:
         parser.error("--cuda-trace-dir does not support the direct --prepared-weights inference entrypoint")
     if args.ncu_range and (args.samples != 1 or args.verify or args.cuda_trace_dir or args.trace_stage_kernels):

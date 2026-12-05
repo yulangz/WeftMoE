@@ -33,7 +33,7 @@ y = infer.inference(0, x, routes, gates, w1, w2)
 infer.close()
 ```
 
-FP8 使用 E4M3FN。激活沿当前 GEMM 的 K 维每 128 个值共享一个 scale，专家权重的每个 128×128 方块共享一个 scale。dGrad 从前向的同一份权重及尺度按转置方向读取。dW 所需的列向激活在反向生成。训练和 prefill 共用 M128/N128 的 Triton Tensor Core 内核。K 可被 256 整除时，每轮计算两个独立缩放的 K128 块。权重每次更新后准备一次。
+FP8 使用 E4M3FN。激活沿当前 GEMM 的 K 维每 128 个值共享一个 scale，专家权重的每个 128×128 方块共享一个 scale。dGrad 从前向的同一份权重及尺度按转置方向读取。dW 所需的列向激活在反向生成。训练前向、prefill 和 dGrad 共用 M128/N128/K128 的 Tensor Core 循环。TMA 预取激活与权重，FC1 的 gate 和 up 复用同一块激活。dW 每次处理两个独立缩放的 K128 块，输出宽度可被 256 整除时使用 N256。权重每次更新后准备一次。
 
 ```python
 train = TensorRuntime(**config, training=True, precision="fp8")

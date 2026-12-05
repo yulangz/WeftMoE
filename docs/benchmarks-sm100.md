@@ -404,23 +404,36 @@ Flash 8K 完整 BWD 相对整卡的配对变化 95% bootstrap 区间为 [−2.45
 
 | 模型 | tokens/rank | 双 die 亲和 | BF16 FWD | FP8 FWD | BF16 BWD | FP8 BWD |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B | 256 | 关 | 0.59 | 0.99 | 0.29 | 0.78 |
-| Qwen3.5-35B-A3B | 8,192 | 关 | 1.77 | 2.83 | 1.89 | 5.05 |
-| GLM-5.3-Flash | 8,192 | 关 | 3.66 | 9.37 | 6.65 | 21.17 |
-| GLM-5.3-Flash | 8,192 | 开 | 3.83 | 9.72 | 6.62 | 20.55 |
-| GLM-5.3-Flash | 16,384 | 关 | 6.52 | 16.39 | 12.88 | 39.47 |
-| GLM-5.3-Flash | 16,384 | 开 | 5.98 | 16.73 | 12.82 | 37.89 |
+| Qwen3.5-35B-A3B | 256 | 关 | 0.59 | 1.28 | 0.29 | 0.67 |
+| Qwen3.5-35B-A3B | 8,192 | 关 | 1.76 | 2.29 | 1.97 | 4.06 |
+| GLM-5.3-Flash | 8,192 | 关 | 3.65 | 6.87 | 6.62 | 15.94 |
+| GLM-5.3-Flash | 8,192 | 开 | 3.83 | 6.62 | 6.62 | 15.26 |
+| GLM-5.3-Flash | 16,384 | 关 | 6.25 | 11.87 | 12.74 | 29.54 |
+| GLM-5.3-Flash | 16,384 | 开 | 5.98 | 11.80 | 12.82 | 28.18 |
 
-这两组模型上，WeftMoE BF16 的前反向都快于当前 FP8。GLM 的双 die 亲和使 FP8 反向耗时降低约 3–4%，前向耗时增加约 2–4%。
+相同路由对照提交 `ebbd58f`，GLM 8K 和 16K 的 FP8 前向耗时降低 24–30%，反向降低 25–26%，包含亲和开关两种设置。GLM 8K 关闭亲和时，优化后 FP8 耗时仍是本项目 BF16 的 1.88 倍（前向）和 2.41 倍（反向）。
+
+Qwen 每卡 256 tokens 的 eager FWD 对运行批次较敏感。表中记录首次正式测量，同一路由另起进程再测，原版两轮均为 0.99 ms，优化版两轮分别为 1.28 和 0.81 ms。独立 trace 中专家主核从 0.302 降到 0.249 ms，短输入端到端收益仍有波动。
 
 Qwen3.5-35B-A3B 使用 H2048、I512、E256、top-8。GLM-5.3-Flash 使用 H4096、I2048、E288、top-8。下表给出相同 Qwen 路由上的 Megatron BF16 训练与 WeftMoE eager prefill。
 
 | tokens/rank | Megatron FWD（all-to-all） | Megatron BWD（all-to-all） | BF16 prefill | FP8 prefill |
 | ---: | ---: | ---: | ---: | ---: |
-| 256 | 3.58 | 4.73 | 0.20 | 0.91 |
-| 8,192 | 3.88 | 5.04 | 1.29 | 2.74 |
+| 256 | 3.58 | 4.73 | 0.21 | 0.84 |
+| 8,192 | 3.88 | 5.04 | 1.29 | 2.37 |
 
 FP8 数值验证使用 H512、I256，从 128 到 8192 个全局 token 共六档。亲和开关两种设置下，固定 token 的 EP1 训练与 EP8 推理、EP1 推理与 EP8 训练输出逐位一致。EP8 重放的 dX、dGate、dW1、dW2 均逐位一致。
+
+**FP8 主核分解**　GLM-5.3-Flash，8,192 tokens/rank，关闭双 die 亲和。每次用 GPU 时钟对各 CTA 分段计时，先在每个 rank 内对 148 个 CTA 取平均，再对 8 个 rank、3 次采样取中位数。两种实现重放相同的三批路由。不同 CTA 可同时处于不同阶段，表内数字用于比较实现，端到端耗时见上表。[逐 rank 计时](../benchmarks/sm100/block-fp8-kernel-phases.csv)
+
+| 阶段（ms） | `ebbd58f` | 当前 FP8 |
+| --- | ---: | ---: |
+| FWD 的 FC1、FC2 GEMM | 4.18 | 2.71 |
+| BWD 的 FC2、FC1 dGrad GEMM | 4.79 | 3.16 |
+| BWD 的 dGrad epilogue、写回与 tile 等待 | 3.80 | 2.51 |
+| BWD 的 dW2、dW1（含输入等待与输出写回） | 4.81 | 3.46 |
+
+独立 CUPTI trace 中，FP8 输入量化在前向和反向各约 0.03 ms。前向主核从 8.76 降到 6.23 ms，反向主核从 21.91 降到 16.81 ms（每次取最慢 rank，两次采样的中位数）。主要改动是激活和权重的三级 TMA 流水、FC1 gate/up 共用激活、量化时乘以精确的二次幂倒数，以及 dW 使用更宽的 N tile。使用 `--cuda-trace-dir /tmp/weftmoe-trace` 可以另行导出各 rank 的 CUPTI trace。
 
 [逐样本耗时和路由摘要](../benchmarks/sm100/block-fp8-results.csv)。将下例的 `--forward-only` 换成 `--backward-only` 即可测反向。GLM 使用 `--model flash --experts 288 --top-k 8`。
 

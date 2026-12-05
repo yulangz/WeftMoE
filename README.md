@@ -20,7 +20,7 @@ Hopper 单机采用 CUDA IPC/NVLink，跨机采用 NCCL GIN/GDAKI。多机协议
 
 ## 数值一致性与稳定性
 
-B300 的 BF16/NVFP4 默认用动态 M，blockwise FP8 使用 M128/N128，沿 K 每次处理一至两个量化块。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
+B300 的 BF16/NVFP4 默认用动态 M，blockwise FP8 前向使用 M128/N128/K128。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
 
 ### Hopper / SM90 数值约定
 
