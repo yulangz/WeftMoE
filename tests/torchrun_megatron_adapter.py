@@ -147,6 +147,34 @@ def main():
             return layer(x)[0]
 
         baseline = infer()
+        baseline_dx, = torch.autograd.grad(layer(x)[0], x, dy)
+        assert baseline.count_nonzero() and baseline_dx.count_nonzero()
+        pending = layer(x)[0]
+        key = adapter._resident_key(params)
+        # DistributedOptimizer writes shards and gathers buckets via storage
+        # aliases. Both writes are invisible to the expert Parameter versions.
+        for param in params:
+            param.data.copy_(-param.detach())
+        assert adapter._resident_key(params) == key
+        assert torch.equal(infer(), -baseline)
+        expected_neg_dx, = torch.autograd.grad(layer(x)[0], x, dy)
+        assert not torch.equal(expected_neg_dx, baseline_dx)
+        training = layer(x)[0]
+        assert torch.equal(training, -baseline)
+        for param in params:
+            bucket = param.data.view(-1)
+            shard = bucket.new_zeros(bucket.numel() // world)
+            dist.all_gather_into_tensor(bucket, shard)
+        assert adapter._resident_key(params) == key
+        assert infer().count_nonzero() == 0
+        zero = layer(x)[0]
+        assert zero.count_nonzero() == 0
+        torch.autograd.grad(zero, x, dy)
+        neg_dx, = torch.autograd.grad(training, x, dy)
+        pending_dx, = torch.autograd.grad(pending, x, dy)
+        assert torch.equal(neg_dx, expected_neg_dx)
+        assert torch.equal(pending_dx, baseline_dx)
+        linear.load_state_dict(checkpoint_weights)
         live = layer(x)[0]
         for param in params:
             param.grad = torch.ones_like(param)

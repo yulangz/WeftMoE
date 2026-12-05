@@ -21,8 +21,11 @@ class _Routed(torch.autograd.Function):
         ctx.save_for_backward(*parameters)
         ctx.runtime = runtime
         ctx.tape = manager.forward_experts(layer, x, routes, gates, parameters)
-        entry = manager.resident_weights.get(layer)
-        ctx.resident = (layer, entry[0]) if entry is not None else None
+        ctx.resident = None
+        if runtime.die_affinity and manager._masters is None:
+            entry = manager.resident_weights.get(layer)
+            key = entry[0] if entry is not None else manager._resident_key(parameters)
+            ctx.resident = (layer, key)
         return ctx.tape.output
 
     @staticmethod
@@ -105,7 +108,7 @@ class MegatronAdapter:
     def prepare(self):
         """Validate and allocate the communication context before rollout starts."""
         runtime = self.get_runtime(self.layers[0])
-        if runtime.die_affinity and self._masters is None:
+        if runtime.die_affinity and self._masters is None and self._optimizer_hook is not None:
             self._publish_resident()
 
     @staticmethod
@@ -119,14 +122,14 @@ class MegatronAdapter:
         self.packed.clear()
 
     @torch.no_grad()
-    def _publish_layer(self, layer, parameters, key):
+    def _publish_layer(self, layer, parameters, key=None):
         from .blackwell_locality import LocalRows
 
         count = layer.num_local_experts
         if self.runtime.precision == "nvfp4":
             weights = self.runtime.prepare_training_weights(*self.pack(parameters))
         else:
-            entry = self.resident_weights.get(layer)
+            entry = self.resident_weights.get(layer) if key is not None else None
             weights = entry[1] if entry is not None else tuple(
                 LocalRows.allocate((count, *p.shape), p.dtype, p.device.index)
                 for p in (parameters[0], parameters[count])
@@ -134,7 +137,8 @@ class MegatronAdapter:
             for index, parameter in enumerate(parameters):
                 kind, expert = divmod(index, count)
                 weights[kind].write(parameter, gate=kind == 0, expert=expert)
-        self.resident_weights[layer] = (key, weights)
+        if key is not None:
+            self.resident_weights[layer] = (key, weights)
         return weights
 
     @property
@@ -219,7 +223,8 @@ class MegatronAdapter:
         else:
             self.fp8_weights.clear()
             self.nvfp4_weights.clear()
-            if not self.fp8 and self.runtime is not None and self.runtime.die_affinity:
+            if (self._optimizer_hook is not None and self.runtime is not None
+                    and self.runtime.die_affinity):
                 self._publish_resident()
 
     def forward_experts(self, layer, x, routes, gates, parameters, *, retain=True):
@@ -229,6 +234,10 @@ class MegatronAdapter:
         if not self.fp8:
             if self._local_masters is not None:
                 weights = self._local_masters.weights[layer]
+            elif runtime.die_affinity and self._optimizer_hook is None:
+                # DistributedOptimizer can replace bucket contents without bumping
+                # Parameter versions. Each tape must own the weights its FWD read.
+                weights = self._publish_layer(layer, parameters)
             elif runtime.die_affinity:
                 if layer not in self.resident_weights:
                     raise RuntimeError("Prepare Megatron expert weights before compute")
@@ -328,6 +337,8 @@ class MegatronAdapter:
 
     def suspend(self):
         """Release idle training workspaces while rollout owns the GPUs."""
+        release_local = (self.runtime is not None and self.runtime.die_affinity
+                         and self._masters is None)
         if self.runtime is not None:
             torch.cuda.synchronize()
             self.runtime.drain()
@@ -342,7 +353,7 @@ class MegatronAdapter:
             self._masters.offload()
         else:
             self.weights_updated()
-        if self.resident_weights:
+        if release_local:
             from .blackwell_locality import release_pools
             device = self._parameters(self.layers[0])[0].device
             self.resident_weights.clear()
