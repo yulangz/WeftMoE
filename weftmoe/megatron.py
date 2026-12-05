@@ -17,25 +17,36 @@ class _Routed(torch.autograd.Function):
         runtime = manager.get_runtime(layer)
         ctx.manager = manager
         ctx.weight_version = manager.weight_version
-        # Retain the original tensors and let autograd detect a premature
-        # optimizer update before backward repacks their values.
+        # Autograd checks the original parameter versions before backward.
         ctx.save_for_backward(*parameters)
         ctx.runtime = runtime
         ctx.tape = manager.forward_experts(layer, x, routes, gates, parameters)
+        ctx.resident = None
+        if runtime.die_affinity and manager._masters is None:
+            entry = manager.resident_weights.get(layer)
+            key = entry[0] if entry is not None else manager._resident_key(parameters)
+            ctx.resident = (layer, key)
         return ctx.tape.output
 
     @staticmethod
     def backward(ctx, dy):
-        # A single fixed weight workspace serves all layers. Forward is
-        # complete before reuse; restore this layer's weights before backward
-        # consumes the retained lease. Optimizer steps happen after all tapes.
-        if ctx.manager.fp8 and ctx.weight_version != ctx.manager.weight_version:
-            raise RuntimeError("Expert weights changed before FP8 backward")
+        # Only the shared canonical workspace needs this layer repacked.
+        versioned = ctx.runtime.precision in ("fp8", "nvfp4") or ctx.manager._masters is not None or ctx.runtime.die_affinity
+        if versioned and ctx.weight_version != ctx.manager.weight_version:
+            ctx.tape = None
+            path = "FP8 " if ctx.manager.fp8 else ""
+            raise RuntimeError(f"Expert weights changed before {path}backward")
+        if ctx.resident is not None:
+            layer, key = ctx.resident
+            if key != ctx.manager._resident_key(ctx.manager._parameters(layer)):
+                ctx.tape = None
+                raise RuntimeError("Expert weights changed before backward")
         parameters = ctx.saved_tensors
-        if not ctx.manager.fp8:
+        if ctx.runtime.precision == "bf16" and not ctx.runtime.die_affinity:
             ctx.manager.pack(parameters)
         dx, dg, dw1, dw2 = ctx.runtime.backward_async(ctx.tape, dy)
         ctx.tape = None
+        ctx.resident = None
         ctx.runtime = None
         ctx.manager = None
         # Returning each parameter gradient invokes Megatron DDP's normal hooks.
@@ -43,6 +54,8 @@ class _Routed(torch.autograd.Function):
 
 
 class MegatronAdapter:
+    _local_masters = None
+
     def __init__(self, models, *, max_tokens, fp8=None, batch_invariant=True):
         from megatron.core.transformer.moe.moe_layer import MoELayer
 
@@ -50,6 +63,8 @@ class MegatronAdapter:
         self.batch_invariant = batch_invariant
         self.fp8 = os.environ.get("WEFTMOE_FP8", "0") == "1" if fp8 is None else fp8
         self.fp8_weights = {}
+        self.nvfp4_weights = {}
+        self.resident_weights = {}
         self.master_weights = None
         self._optimizer_hook = None
         self._models = tuple(models)
@@ -92,12 +107,54 @@ class MegatronAdapter:
 
     def prepare(self):
         """Validate and allocate the communication context before rollout starts."""
-        self.get_runtime(self.layers[0])
+        runtime = self.get_runtime(self.layers[0])
+        if runtime.die_affinity and self._masters is None and self._optimizer_hook is not None:
+            self._publish_resident()
+
+    @staticmethod
+    def _resident_key(parameters):
+        return tuple((id(p), p.data_ptr(), p._version) for p in parameters)
+
+    def _publish_resident(self):
+        for layer in self.layers:
+            parameters = self._parameters(layer)
+            self._publish_layer(layer, parameters, self._resident_key(parameters))
+        self.packed.clear()
+
+    @torch.no_grad()
+    def _publish_layer(self, layer, parameters, key=None):
+        from .blackwell_locality import LocalRows
+
+        count = layer.num_local_experts
+        if self.runtime.precision == "nvfp4":
+            weights = self.runtime.prepare_training_weights(*self.pack(parameters))
+        else:
+            entry = self.resident_weights.get(layer) if key is not None else None
+            weights = entry[1] if entry is not None else tuple(
+                LocalRows.allocate((count, *p.shape), p.dtype, p.device.index)
+                for p in (parameters[0], parameters[count])
+            )
+            for index, parameter in enumerate(parameters):
+                kind, expert = divmod(index, count)
+                weights[kind].write(parameter, gate=kind == 0, expert=expert)
+        if key is not None:
+            self.resident_weights[layer] = (key, weights)
+        return weights
+
+    @property
+    def _masters(self):
+        # master_weights is also the external FP8 AWEX serializer. BF16 uses
+        # standard parameter export via restore_bf16_weights().
+        return self._local_masters or self.master_weights
 
     def bind_fp32_masters(self, optimizer):
+        from .blackwell_locality import enabled
+        from ._master_weights import MasterWeights
         if self.fp8:
-            from ._master_weights import MasterWeights
             self.master_weights = MasterWeights(self, optimizer)
+        elif enabled() and self.get_runtime(self.layers[0]).die_local_bf16:
+            self.resident_weights.clear()
+            self._local_masters = MasterWeights(self, optimizer, die_local=True)
 
     def bind_optimizer(self, optimizer):
         """Enable non-master cache reuse for a torch.optim.AdamW instance.
@@ -136,15 +193,17 @@ class MegatronAdapter:
         return packed
 
     def release_bf16_weights(self):
-        """Restore FP8 compute storage; BF16 experts remain metadata only."""
-        if self.master_weights is not None:
-            self.master_weights.discard_materialized()
-            self.master_weights.resume()
+        """Restore compute weights backed by FP32 masters and release export buffers."""
+        if self._masters is not None:
+            self._masters.discard_materialized()
+            self._masters.resume()
+        elif not self.resident_weights:
+            self.prepare()
 
     def restore_bf16_weights(self):
         """Materialize checkpoint BF16 weights on demand from FP32 masters."""
-        if self.master_weights is not None:
-            self.master_weights.materialize()
+        if self._masters is not None:
+            self._masters.materialize()
 
     @staticmethod
     def _parameters(layer):
@@ -154,27 +213,57 @@ class MegatronAdapter:
 
     def weights_updated(self):
         """Invalidate after optimizer/checkpoint writes, including .data copies."""
-        if self.master_weights is None or not self.master_weights.dirty:
+        if self._local_masters is not None and self._local_masters.materialized:
+            self._masters.refresh()
+            return
+        if self._masters is None or not self._masters.dirty:
             self.weight_version += 1
-        if self.master_weights is not None:
-            self.master_weights.publish()
+        if self._masters is not None:
+            self._masters.publish()
         else:
             self.fp8_weights.clear()
+            self.nvfp4_weights.clear()
+            if (self._optimizer_hook is not None and self.runtime is not None
+                    and self.runtime.die_affinity):
+                self._publish_resident()
 
     def forward_experts(self, layer, x, routes, gates, parameters, *, retain=True):
-        if self.master_weights is not None and self.master_weights.dirty:
-            raise RuntimeError("Publish FP32-master FP8 weights before compute")
+        if self._masters is not None and self._masters.dirty:
+            raise RuntimeError("Publish updated master weights before compute")
         runtime = self.get_runtime(layer)
         if not self.fp8:
-            return runtime.forward_async(x, routes, gates, *self.pack(parameters),
+            if self._local_masters is not None:
+                weights = self._local_masters.weights[layer]
+            elif runtime.die_affinity and self._optimizer_hook is None:
+                # DistributedOptimizer can replace bucket contents without bumping
+                # Parameter versions. Each tape must own the weights its FWD read.
+                weights = self._publish_layer(layer, parameters)
+            elif runtime.die_affinity:
+                if layer not in self.resident_weights:
+                    raise RuntimeError("Prepare Megatron expert weights before compute")
+                key, weights = self.resident_weights[layer]
+                current = self._resident_key(parameters)
+                if current != key:
+                    weights = self._publish_layer(layer, parameters, current)
+                    self.packed.clear()
+            elif runtime.precision == "nvfp4" and self._optimizer_hook is not None:
+                versions = tuple(p._version for p in parameters)
+                entry = self.nvfp4_weights.get(layer)
+                if entry is None or entry[0] != versions:
+                    entry = (versions, runtime.prepare_training_weights(*self.pack(parameters)))
+                    self.nvfp4_weights[layer] = entry
+                weights = entry[1]
+            else:
+                weights = self.pack(parameters)
+            return runtime.forward_async(x, routes, gates, *weights,
                                          retain_backward_state=retain)
         from .fp8 import prepare_fp8_weights
 
         versions = tuple(p._version for p in parameters)
-        cacheable = self.master_weights is not None or self._optimizer_hook is not None
+        cacheable = self._masters is not None or self._optimizer_hook is not None
         entry = self.fp8_weights.get(layer) if cacheable else None
         if entry is None or entry[0] != versions:
-            if self.master_weights is not None:
+            if self._masters is not None:
                 raise RuntimeError("FP32-master FP8 weights are not ready for compute")
             weights = prepare_fp8_weights(*self.pack(parameters), training=True,
                                           version=self.weight_version)
@@ -190,7 +279,11 @@ class MegatronAdapter:
     def get_runtime(self, layer):
         if self.runtime is None:
             cfg = layer.config
+            from .nvfp4 import framework_scales
+            nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
             self.runtime = TensorRuntime(
+                precision="nvfp4" if nvfp4 else None,
+                nvfp4_scales=framework_scales() if nvfp4 else None,
                 group=layer.ep_group,
                 experts=cfg.num_moe_experts,
                 top_k=cfg.moe_router_topk,
@@ -244,6 +337,8 @@ class MegatronAdapter:
 
     def suspend(self):
         """Release idle training workspaces while rollout owns the GPUs."""
+        release_local = (self.runtime is not None and self.runtime.die_affinity
+                         and self._masters is None)
         if self.runtime is not None:
             torch.cuda.synchronize()
             self.runtime.drain()
@@ -253,17 +348,22 @@ class MegatronAdapter:
                 )
             self.runtime.close()
             self.runtime = None
-        if self.master_weights is not None:
-            self.master_weights.discard_materialized()
-            self.master_weights.offload()
+        if self._masters is not None:
+            self._masters.discard_materialized()
+            self._masters.offload()
         else:
             self.weights_updated()
+        if release_local:
+            from .blackwell_locality import release_pools
+            device = self._parameters(self.layers[0])[0].device
+            self.resident_weights.clear()
+            release_pools(device)
         self.packed.clear()
 
     def close(self):
         """Release buffers and the session when the training engine is destroyed."""
-        if self.master_weights is not None:
-            self.master_weights.materialize()
+        if self._masters is not None:
+            self._masters.materialize()
         else:
             self.suspend()
         if self.runtime is not None:
@@ -271,10 +371,11 @@ class MegatronAdapter:
             self.runtime = None
         self.packed.clear()
         self.fp8_weights.clear()
+        self.nvfp4_weights.clear()
         self.session = None
-        if self.master_weights is not None:
-            self.master_weights.detach()
-            self.master_weights = None
+        if self._masters is not None:
+            self._masters.detach()
+            self._local_masters = self.master_weights = None
         if self._optimizer_hook is not None:
             self._optimizer_hook.remove()
             self._optimizer_hook = None

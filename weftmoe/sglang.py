@@ -134,11 +134,70 @@ def fp8_parameter_map(model):
     return result
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
+def nvfp4_parameter_map(model):
+    """AWEX receives the deployed wire format, including its FC1 row order."""
+    result = {}
+    for layer in model.modules():
+        holder = _sglang_bf16._layers.get(layer)
+        if holder is None or holder.nvfp4 is None:
+            continue
+        receive = holder.wire_buffers
+        if receive is None:
+            receive = []
+            for data, sf in (holder.nvfp4.fc1, holder.nvfp4.fc2):
+                device = layer.w13_weight.device
+                receive.append((torch.empty(data.shape, device=device, dtype=data.dtype),
+                                torch.empty_like(sf, device=device)))
+            holder.wire_buffers = receive
+        result[id(layer.w13_weight)], result[id(layer.w2_weight)] = receive
+    return result
+
+
+@torch.inference_mode()
+def publish_nvfp4_weights(model, *, from_wire):
+    """Publish this worker model's completed transfer into its serving allocations."""
+    from .blackwell_locality import LocalRows
+    from .nvfp4 import NVFP4Weights
+
+    for layer in model.modules() if model is not None else list(_sglang_bf16._layers):
+        holder = _sglang_bf16._layers.get(layer)
+        if holder is None or holder.nvfp4 is None:
+            continue
+        if not from_wire:
+            holder.wire_current = False
+            if holder.active:
+                holder.invalidate()
+                holder.publish(layer)
+            continue
+        holder.move_nvfp4(layer.w13_weight.device)
+        canonical = NVFP4Weights(*holder.wire_buffers, holder.scales)
+        for index, (src, dst) in enumerate(zip((canonical.fc1, canonical.fc2),
+                                                (holder.nvfp4.fc1, holder.nvfp4.fc2))):
+            if isinstance(dst[0], LocalRows):
+                dst[0].write(src[0], gate=index == 0)
+            else:
+                dst[0].copy_(src[0])
+            dst[1].copy_(src[1])
+        holder.wire_current = True
+    torch.cuda.synchronize()
+
+
+def refresh_nvfp4_weights(version):
+    """Compatibility with BF16-transfer workers that do not pass their model."""
+    publish_nvfp4_weights(None, from_wire=False)
+
+
 def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode_only=False):
     global _stream
     if _stream is None:
         _stream = torch.cuda.Stream()
+    from .nvfp4 import framework_scales
+    nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
     runtime = TensorRuntime(
+        precision="nvfp4" if nvfp4 else None,
+        nvfp4_scales=framework_scales() if nvfp4 else None,
         group=group,
         experts=layer.num_experts,
         top_k=top_k,
@@ -152,9 +211,6 @@ def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode
         fp8_workspace=_use_fp8(),
         batch_invariant=batch_invariant,
     )
-    runtime._sglang_tiled_bf16 = (runtime.supports_tiled_weights and not _use_fp8()
-                                  and os.environ.get("WEFTMOE_SGLANG_TILED_BF16", "1") == "1"
-                                  and worker_api().private_weights())
     return runtime
 
 
@@ -195,6 +251,15 @@ def _prepare_memory_budget(model):
     layers = [layer for layer in model.modules() if isinstance(layer, FusedMoE)]
     if not layers:
         return
+    from . import blackwell_locality
+    from .nvfp4 import framework_scales
+    nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
+    if nvfp4 or (blackwell_locality.enabled() and torch.cuda.get_device_capability() == (10, 3)):
+        scales = framework_scales() if nvfp4 else None
+        for layer in layers:
+            _sglang_bf16.prepare_layer(layer, (scales.w1, scales.w2) if scales else None)
+    if nvfp4 and os.environ.get("WEFTMOE_NVFP4_WIRE") == "1":
+        nvfp4_parameter_map(model)
     previous_decode = _decode_batch
     try:
         # Allocate both transport workspaces before KV/Mamba capacity is
@@ -217,7 +282,7 @@ def _prepare_memory_budget(model):
         logging.getLogger(__name__).info(
             "Prepared %s WeftMoE before KV sizing: %d layers; "
             "training/decode workspaces included in available-memory measurement",
-            "FP8" if _use_fp8() else "BF16", len(layers),
+            "NVFP4" if nvfp4 else "FP8" if _use_fp8() else "BF16", len(layers),
         )
     finally:
         _decode_batch = previous_decode
@@ -483,12 +548,9 @@ def install(*, batch_invariant=True):
                     layer, group, k, capacity, batch_invariant=batch_invariant, decode_only=True
                 )
             runtime = _decode_runtime
-        if runtime._sglang_tiled_bf16:
-            expert_weights = _sglang_bf16.serving_weights(layer)
-        else:
-            expert_weights = (layer.w13_weight, layer.w2_weight)
-        inputs = (x, routes, gates, *expert_weights)
-        if _use_fp8():
+        if runtime.precision == "nvfp4":
+            output = runtime.inference_nvfp4(layer.layer_id, x, routes, gates, _sglang_bf16.serving_weights(layer))
+        elif _use_fp8():
             prepared = _prepare_fp8_layer(layer)
             if _eager_pending is not None:
                 _eager_pending.native.drain_eager_inference()
@@ -500,16 +562,20 @@ def install(*, batch_invariant=True):
                     x, routes, gates, prepared, synchronize=False,
                     retain_backward_state=False).output
                 _eager_pending = runtime
-        elif capturing:
-            if _eager_pending is not None:
-                _eager_pending.native.drain_eager_inference()
-                _eager_pending = None
-            output = runtime.inference(layer.layer_id, *inputs)
         else:
-            if _eager_pending is not None and _eager_pending is not runtime:
-                _eager_pending.native.drain_eager_inference()
-            output = runtime.inference_eager_async(*inputs, layer=layer.layer_id)
-            _eager_pending = runtime
+            weights = (_sglang_bf16.serving_weights(layer) if runtime.die_affinity
+                       else (layer.w13_weight, layer.w2_weight))
+            inputs = (x, routes, gates, *weights)
+            if capturing:
+                if _eager_pending is not None:
+                    _eager_pending.native.drain_eager_inference()
+                    _eager_pending = None
+                output = runtime.inference(layer.layer_id, *inputs)
+            else:
+                if _eager_pending is not None and _eager_pending is not runtime:
+                    _eager_pending.native.drain_eager_inference()
+                output = runtime.inference_eager_async(*inputs, layer=layer.layer_id)
+                _eager_pending = runtime
         if not sharded_rows:
             # Every row in this rank's batch is complete already.
             return output
@@ -714,6 +780,10 @@ def suspend(model_runner, *, discard_fp8=False):
         # than leaving captured graphs pointing at the previous weight version.
         _recapture = _recapture or _decode_graph_runner(model_runner) is not None
         close(model_runner, keep_fp8=_use_fp8(), discard_fp8=discard_fp8, keep_bf16_bindings=True)
+        for holder in _sglang_bf16._layers.values():
+            if holder.nvfp4 is not None and isinstance(holder.nvfp4.fc1[0], torch.Tensor):
+                holder.wire_buffers = None
+                holder.move_nvfp4(torch.device("cpu"))
     else:
         _release_prefill()
     _sglang_bf16.restore_all()

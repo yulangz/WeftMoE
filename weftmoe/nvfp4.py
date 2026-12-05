@@ -1,6 +1,6 @@
 """B300 NVFP4 block-16 E2M1 operands with E4M3 block scales."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import NamedTuple
 
@@ -8,7 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .blackwell import BlackwellRuntime, _sorted_route_keys, _validate_expert_weights, _weight_tile_shape
+from . import blackwell_locality as locality
+from .blackwell import BlackwellRuntime, _sorted_route_keys, _validate_expert_weights
 
 
 @triton.jit
@@ -41,8 +42,9 @@ def _pack_rows(
     K: tl.constexpr,
     COLS: tl.constexpr,
     WEIGHT: tl.constexpr,
-    INTERLEAVE: tl.constexpr,
-    TILE_BYTES: tl.constexpr = 0,
+    GATE: tl.constexpr,
+    High=None,
+    WIRE: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     start = tl.program_id(1) * COLS
@@ -52,22 +54,25 @@ def _pack_rows(
     dest = row
     if WEIGHT:
         e, local = row // N, row % N
-        if INTERLEAVE:
+        sf_row = local
+        if GATE:
             half = N // 2
-            local = ((local % half) // 8 * 2 + local // half) * 8 + local % 8
-        dest = e * N + local
-        sf_m = local // 128 * 128 + local % 32 * 4 + (local % 128) // 32
+            sf_row = ((local % half) // 8 * 2 + local // half) * 8 + local % 8
+        if WIRE:
+            dest = e * N + sf_row
+        sf_m = sf_row // 128 * 128 + sf_row % 32 * 4 + (sf_row % 128) // 32
         sg = start // 16 + group
         sf_dest = ((e.to(tl.int64) * (K // 64) + sg // 4) * N + sf_m) * 4 + sg % 4
     else:
         sf_dest = row.to(tl.int64) * (K // 16) + start // 16 + group
     tl.store(Scale + sf_dest, sf, start // 16 + group < K // 16)
     col = start // 2 + tl.arange(0, COLS // 2)
-    if TILE_BYTES:
-        tile = (dest // 128).to(tl.int64) * (K // (2 * TILE_BYTES)) + col // TILE_BYTES
-        offset = (tile * 128 + dest % 128) * TILE_BYTES + col % TILE_BYTES
-    else:
-        offset = dest.to(tl.int64) * (K // 2) + col
+    if High is not None:
+        span: tl.constexpr = N // 4 if GATE else N // 2
+        if local // span % 2:
+            Data = High
+        dest = e * (N // 2) + local // (2 * span) * span + local % span
+    offset = dest.to(tl.int64) * (K // 2) + col
     tl.store(Data + offset, packed, col < K // 2)
 
 
@@ -106,6 +111,23 @@ class NVFP4Weights:
     fc1: tuple
     fc2: tuple
     tensor_scales: tuple
+    canonical_rows: bool = field(default=False, kw_only=True, repr=False)
+
+    def __post_init__(self):
+        # Older three-argument wire payloads stored FC1 as alternating groups
+        # of eight gate/up rows. Normalize once when importing those bytes.
+        if not self.canonical_rows:
+            data, scales = self.fc1
+            if data.ndim != 3:
+                raise ValueError("Expected packed NVFP4 expert rows [E,N,K/2]; regenerate with prepare_nvfp4_weights")
+            e, n, k = data.shape
+            rows = data.view(e, n // 16, 2, 8, k).transpose(1, 2).reshape_as(data)
+            object.__setattr__(self, "fc1", (rows, scales))
+            object.__setattr__(self, "canonical_rows", True)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.__post_init__()
 
 
 def _validate_scales(scales):
@@ -133,24 +155,127 @@ def nvfp4_block_stats(tensor, scale):
     }
 
 
-def prepare_nvfp4_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), tiled=False):
-    """Quantize canonical BF16 experts. tiled=True prepares the single-node SM103 inference layout."""
+def _matrix_storage(w, die_local):
+    e, n, k = w.shape
+    shape = (e, n, k // 2)
+    data = (locality.LocalRows.allocate(shape, torch.int8, w.device.index) if die_local
+            else torch.empty(shape, dtype=torch.int8, device=w.device))
+    sf = torch.empty((e, k // 64, n), dtype=torch.int32, device=w.device).transpose(1, 2)
+    return data, sf
+
+
+def _pack_matrix(w, scale, fc1, die_local, wire=False, out=None):
+    e, n, k = w.shape
+    data, sf = _matrix_storage(w, die_local) if out is None else out
+    if not w.is_meta:
+        low, high = data.halves if die_local else (data, None)
+        _pack_rows[(e * n, triton.cdiv(k, 512))](
+            w, low, sf.transpose(1, 2).view(torch.uint8), scale, n, k, 512, True, fc1, high, wire
+        )
+    return data, sf
+
+
+def pack_expert_matrix(w, scale, *, fc1):
+    """Export one canonical BF16 projection in the existing AWEX wire layout."""
+    if w.ndim != 3 or w.dtype != torch.bfloat16 or not (w.is_cuda or w.is_meta) or not w.is_contiguous():
+        raise ValueError("Expected contiguous BF16 expert matrices")
+    if min(w.shape) <= 0 or w.shape[1] % (256 if fc1 else 128) or w.shape[2] % 128:
+        raise ValueError("Unsupported NVFP4 expert matrix dimensions")
+    _validate_scales((scale,))
+    return _pack_matrix(w, scale, fc1, False, wire=True)
+
+
+def prepare_nvfp4_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_local=None, out=None):
+    """Quantize canonical BF16 experts directly into their serving allocations."""
     _validate_expert_weights(w1, w2)
     if len(weight_scales) != 2:
         raise ValueError("Expected two weight scales")
     _validate_scales(weight_scales)
-    tile_bytes = (128 if w2.size(2) % 256 == 0 else 64) if tiled else 0
-    matrices = []
-    for idx, (w, scale) in enumerate(zip((w1, w2), weight_scales)):
-        e, n, k = w.shape
-        shape = _weight_tile_shape(e, n, k // 2, tile_bytes) if tiled else (e, n, k // 2)
-        data = torch.empty(shape, dtype=torch.int8, device=w.device)
-        sf = torch.empty((e, k // 64, n), dtype=torch.int, device=w.device)
-        _pack_rows[(e * n, triton.cdiv(k, 512))](
-            w, data, sf.view(torch.uint8), scale, n, k, 512, True, idx == 0, tile_bytes
-        )
-        matrices.append((data, sf.transpose(1, 2)))
-    return NVFP4Weights(*matrices, tuple(weight_scales))
+    if die_local is None:
+        die_local = locality.enabled()
+    if out is not None and tuple(weight_scales) != out.tensor_scales:
+        raise ValueError("Cannot change the scales of captured NVFP4 weights")
+    fc1 = _pack_matrix(w1, weight_scales[0], True, die_local, out=out.fc1 if out else None)
+    fc2 = _pack_matrix(w2, weight_scales[1], False, die_local, out=out.fc2 if out else None)
+    return NVFP4Weights(fc1, fc2, tuple(weight_scales), canonical_rows=True)
+
+
+@dataclass(frozen=True)
+class NVFP4TrainingMatrix:
+    shape: tuple
+    scale: float
+    forward: tuple
+    transposed: tuple
+    transposed_high: tuple = (None, None)
+
+
+def prepare_training_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_local=None):
+    """Quantize W and WT from one BF16 read per projection and optimizer version."""
+    from .blackwell_cutlass import quantize_extension
+
+    _validate_expert_weights(w1, w2)
+    if len(weight_scales) != 2:
+        raise ValueError("Expected two weight scales")
+    _validate_scales(weight_scales)
+    if die_local is None:
+        die_local = locality.enabled()
+    result = []
+    with torch.cuda.device(w1.device):
+        ext = quantize_extension(*torch.cuda.get_device_capability(w1.device))
+        stream = torch.cuda.current_stream().cuda_stream
+        for index, (w, scale) in enumerate(zip((w1, w2), weight_scales)):
+            e, n, k = w.shape
+            data, sf = _matrix_storage(w, die_local)
+            low, high = data.halves if die_local else (data, None)
+            # Each dGrad cluster computes 256 adjacent output channels.
+            left = min(k, (k + 511) // 512 * 256) if die_local else k
+
+            def transpose_storage(width, domain):
+                if not width:
+                    return (None, None)
+                shapes = [(e * width, n // div) for div in (2, 16)]
+                if die_local:
+                    return tuple(
+                        locality.empty(shape, torch.uint8, w.device.index, domain) for shape in shapes
+                    )
+                return tuple(torch.empty(shape, dtype=torch.uint8, device=w.device) for shape in shapes)
+
+            transposed = transpose_storage(left, 0)
+            transposed_high = transpose_storage(k - left, 1)
+            ext.quantize_weight(
+                w.data_ptr(),
+                low.data_ptr(),
+                high.data_ptr() if high is not None else 0,
+                sf.data_ptr(),
+                *(t.data_ptr() if t is not None else 0 for t in (*transposed, *transposed_high)),
+                left,
+                e,
+                n,
+                k,
+                scale,
+                index == 0,
+                stream,
+            )
+            result.append(NVFP4TrainingMatrix(tuple(w.shape), scale, (data, sf), transposed, transposed_high))
+    return tuple(result)
+
+
+def forward_weights(w1, w2, scales, affinity, save):
+    if save and not isinstance(w1, NVFP4TrainingMatrix):
+        w1, w2 = prepare_training_weights(w1, w2, weight_scales=scales, die_local=affinity)
+    if isinstance(w1, NVFP4TrainingMatrix):
+        if (w1.scale, w2.scale) != scales:
+            raise ValueError("Prepared NVFP4 training scales differ from the runtime")
+        weights = NVFP4Weights(w1.forward, w2.forward, scales, canonical_rows=True)
+    else:
+        weights = prepare_nvfp4_weights(w1, w2, weight_scales=scales, die_local=affinity)
+    return weights, w1, w2
+
+
+def framework_scales():
+    import json
+    import os
+    return NVFP4Scales(**json.loads(os.environ.get("WEFTMOE_NVFP4_SCALES", "{}")))
 
 
 def stage_nvfp4(buffer, x, routes, gates, scale):
@@ -163,19 +288,17 @@ def stage_nvfp4(buffer, x, routes, gates, scale):
         )
 
 
-def validate_prepared(b, device, x, routes, gates, weights, x_scale, intermediate_scale, *, allow_tiled=False):
+def validate_prepared(b, device, x, routes, gates, weights, x_scale, intermediate_scale):
     _validate_scales((x_scale, intermediate_scale))
     if not isinstance(weights, NVFP4Weights):
         raise TypeError("Expected prepared NVFP4 expert weights")
     e = b.num_experts // b.group.size()
-    tiled = weights.fc1[0].ndim == 5
-    if tiled and not allow_tiled:
-        raise ValueError("Tiled NVFP4 weights require a single-node SM103 inference runtime")
-    width = 128 if b.intermediate_hidden % 256 == 0 else 64
     matrices = ((weights.fc1, 2 * b.intermediate_hidden, b.hidden // 2),
                 (weights.fc2, b.hidden, b.intermediate_hidden // 2))
     for (data, scales), cols, packed in matrices:
-        shape = _weight_tile_shape(e, cols, packed, width) if tiled else (e, cols, packed)
+        shape = (e, cols, packed)
+        if isinstance(data, locality.LocalRows) != getattr(b, "die_affinity", False):
+            raise ValueError("NVFP4 weight residency must match the runtime die affinity")
         if data.shape != shape:
             raise ValueError("NVFP4 weights do not match the prepared experts")
         if data.dtype != torch.int8 or not data.is_contiguous():
@@ -196,16 +319,38 @@ def validate_prepared(b, device, x, routes, gates, weights, x_scale, intermediat
             raise ValueError("Invalid NVFP4 routing shape, dtype or layout")
 
 
-def save_routed_x(runtime, saved_x, origins):
-    from .blackwell_backward import _gather_dy
+@triton.jit
+def _gather_routed_x(
+    Peers,
+    Origins,
+    Out,
+    rows,
+    CAP: tl.constexpr,
+    K: tl.constexpr,
+    H: tl.constexpr,
+    BH: tl.constexpr,
+    R: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    orig = tl.load(Origins + row, row < rows, -1)
+    addr = tl.maximum(orig, 0)
+    base = tl.multiple_of(tl.load(Peers + addr // (CAP * K)), 16)
+    x = base.to(tl.pointer_type(tl.bfloat16))
+    token = (addr % (CAP * K) // K).to(tl.int64)
+    col = tl.arange(0, BH)
+    val = tl.load(
+        x[:, None] + token[:, None] * H + col[None, :], (orig[:, None] >= 0) & (col[None, :] < H), 0.0
+    )
+    tl.store(Out + row[:, None] * H + col[None, :], val, (row[:, None] < rows) & (col[None, :] < H))
 
+
+def save_routed_x(runtime, saved_x, origins):
     b = runtime.buffer
-    _gather_dy[(triton.cdiv(len(origins), 4),)](
+    _gather_routed_x[(triton.cdiv(len(origins), 4),)](
         runtime.dy_peers,
         origins,
         saved_x,
         len(origins),
-        0,
         b.num_max_tokens_per_rank,
         b.num_topk,
         b.hidden,
@@ -228,9 +373,6 @@ class NVFP4Runtime(BlackwellRuntime):
         self.scales = NVFP4Scales()
         if training:
             import torch.distributed._symmetric_memory as symm
-            from .nvfp4_backward import expert_gradients
-
-            self.expert_gradients = expert_gradients
             allocator = torch if group.size() == 1 else symm
             self.dy_buffer = allocator.empty(
                 (self.buffer.num_max_tokens_per_rank, hidden), dtype=torch.bfloat16, device=stream.device
@@ -243,7 +385,7 @@ class NVFP4Runtime(BlackwellRuntime):
         from .blackwell_backward import Tape, checkpoint
 
         sx, s1, sm, s2 = self.scales[:4]
-        weights = prepare_nvfp4_weights(w1, w2, weight_scales=(s1, s2))
+        weights, w1, w2 = forward_weights(w1, w2, (s1, s2), self.buffer.die_affinity, save)
         if not save:
             return self.inference(x, routes, gates, weights, sx, sm)
         if len(self.tapes) >= self.max_saved:
@@ -256,16 +398,15 @@ class NVFP4Runtime(BlackwellRuntime):
         self.launch(
             y, weights.fc1, weights.fc2, b, tensor_scales=(sx * s1, sm, sm * s2), saved=buffers
         )
-        _, _, saved_x, ab, expert_gates, origins = buffers
+        saved_x, ab, expert_gates, origins = buffers[-4:]
         save_routed_x(self, saved_x, origins)
         tape = Tape(y, (routes.clone(), w1, w2, saved_x, ab, expert_gates, origins, ends))
         self.tapes.add(tape)
         return tape
 
-    def inference(self, x, routes, gates, weights, x_scale, intermediate_scale, *, allow_tiled=False):
+    def inference(self, x, routes, gates, weights, x_scale, intermediate_scale):
         b = self.buffer
-        validate_prepared(b, self.stream.device, x, routes, gates, weights, x_scale, intermediate_scale,
-                          allow_tiled=allow_tiled)
+        validate_prepared(b, self.stream.device, x, routes, gates, weights, x_scale, intermediate_scale)
         caller = torch.cuda.current_stream(x.device)
         if caller != self.stream:
             self.stream.wait_stream(caller)

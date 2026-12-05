@@ -13,6 +13,7 @@ from weftmoe.megatron import MegatronAdapter
 
 # models：本 rank 的 Megatron model chunks，已初始化 EP group。
 adapter = MegatronAdapter(models, max_tokens=max_local_moe_tokens, batch_invariant=True)
+# 在模型权重加载完成后调用。
 adapter.prepare()
 # 之后使用原有 model forward/backward、DDP 和 optimizer。
 # 共卡 offload 前：adapter.suspend()
@@ -40,6 +41,10 @@ Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑�
 `TypeError`；不会递归绑定其内部 optimizer，以免在完整 step 结束前发布部分权重。
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
 router/shared experts 保持原实现。
+
+**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 NVFP4 权重。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
+
+对 BF16，若本 rank 某层的 routed expert 参数共 `W` 字节，该层有 `m` 个前向已完成、反向尚未完成的 micro-batch，则双域副本额外占 `m × W` 字节，加上原参数共 `(m + 1) × W` 字节。PP 1F1B 按本 stage 各层实际在途数累加；整层重算的首次 `no_grad` 前向不保留副本。生产训练建议用 `bind_fp32_masters`（支持的 AReaL GPU-staged AdamW/Muon）或 `bind_optimizer`（原生 PyTorch AdamW），让同一次参数更新内的 micro-batch 共用每层一份双域权重。
 
 AReaL 的 GPU-staged AdamW/Muon 接入需要配套的
 [AReaL 接入改动](https://github.com/areal-project/AReaL/pull/1890)，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
@@ -100,13 +105,13 @@ python tools/launch_sglang.py \
   --disable-shared-experts-fusion --language-only
 ```
 
-单机 B300 的私有 BF16 专家参数默认在 KV/Mamba 预算前转换成分块布局。training 和 decode 的 5D 视图共享原 Parameter 的 GPU 地址，每层只保留一份 BF16 权重。原址转换复用单个本地专家的 FC1 大小的临时空间（Qwen35B 为 4 MiB、Qwen122B 为 12 MiB、Flash 为 32 MiB）。SGLang 使用权重共享 daemon 时继续读取常规布局。可在启动前设置 `WEFTMOE_SGLANG_TILED_BF16=0` 选择常规布局。脚本默认使用 triton MoE runner、none A2A 和未量化的 BF16 专家。独立 TensorRuntime 也支持 training/decode 共用预打包 NVFP4，调用方式见[B300 接口](blackwell.md#单机-decode)。
+B300 在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`，actor 和 rollout 使用同一值，默认 `0`。开启时，Megatron 按上文的优化器绑定方式准备计算权重。SGLang 在 KV/Mamba 预算前分配 BF16 或 NVFP4 计算权重，prefill 和 decode 共用地址。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。
 
-SGLang 连续更新多个 bucket 时，首个 bucket 在原地址还原常规布局。后续 bucket 复用这份权重，下一次 eager 推理或图回放前再统一分块。直接连续调用 expert weight loader 时，一层在首个分片还原，在下次推理前统一分块。如果独立加载分片失败，须成功重试所有失败的分片，再恢复推理。首次分块申请临时显存失败时，释放显存后可直接重试。
+SGLang 将连续写入的 bucket 合并，在下次 eager 推理或 CUDA Graph 回放前刷新常驻权重。显式使用 `canonical_weights()` 时在外层上下文退出时发布，挂起期间的更新在恢复时发布。加载分片失败时，可修复对应分片后继续。
 
-Worker 在 PyTorch 的 `torch.cuda.CUDAGraph.replay()` 入口检查布局，因此直接回放图的 runner 也会在首次回放前完成分块。挂起、更新中或更新失败时，回放会在提交 GPU 工作前报错。
+Worker 在 PyTorch 的 `torch.cuda.CUDAGraph.replay()` 入口检查权重是否已刷新。挂起或尚未完成的更新会阻止回放。
 
-普通 PyTorch `state_dict()` 在两种布局下都返回独立的常规布局专家权重，可以在恢复服务后保存。SGLang 的同步 `save_sharded_model` 和 `save_remote_model` 在保存期间直接读取常规布局的原存储，避免额外分配全模型的 GPU 权重副本。SGLang 权重更新接口、expert weight loader、PyTorch state dict 及配套 AReaL 的 AWEX 接收路径都使用这一机制。自行通过 `.data`、已缓存的指针或外部流读写 BF16 专家时，在 worker 的请求调度已暂停期间使用以下上下文；异步传输需在退出前完成提交。所有 rank 在恢复推理前完成更新。
+使用 BF16 传权时，普通 PyTorch `state_dict()` 在两种布局下都返回独立的常规布局专家权重，可以在恢复服务后保存。SGLang 的同步 `save_sharded_model` 和 `save_remote_model` 在保存期间直接读取常规布局的原存储，避免额外分配全模型的 GPU 权重副本。SGLang 权重更新接口、expert weight loader、PyTorch state dict 及配套 AReaL 的 AWEX 接收路径都使用这一机制。自行通过 `.data`、已缓存的指针或外部流读写 BF16 专家时，在 worker 的请求调度已暂停期间使用以下上下文；异步传输需在退出前完成提交。所有 rank 在恢复推理前完成更新。
 
 ```python
 from weftmoe.sglang import canonical_weights
@@ -155,7 +160,7 @@ decode 是机内协议，因此 rollout EP group 应留在单节点；训练 EP1
 可使用下面已接入的 AReaL worker，或在自己的 worker 入口显式调用 `install()`。
 
 BF16 共卡切换由 `suspend(model_runner)` / `resume(model_runner)` 管理：默认保留 decode 图，
-释放 prefill runtime。分块 BF16 在 suspend 时恢复为普通布局，resume 时在同一地址重新分块，已有 decode 图可直接回放。
+释放 prefill runtime。恢复时原址刷新双域 BF16 权重，保留的 decode 图可直接回放。
 显存紧张可设 `WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS=0`，代价是释放后需要重新准备图。
 模型权重地址改变时不能继续回放旧图。最终退出使用 `close(model_runner)`。
 
@@ -185,7 +190,7 @@ WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: "2"
 WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS: "1"
 ```
 
-分块 BF16 的在线 AWEX 更新需使用配套含 `canonical_weights` 更新上下文的 AReaL adapter。与更早的 AWEX 代码配合时可设置 `WEFTMOE_SGLANG_TILED_BF16=0` 使用常规布局。
+使用双域 BF16 时，配套 AReaL adapter 通过 `canonical_weights` 上下文提交 AWEX 在线更新。
 
 同时传递所需的 `PYTHONPATH`、`LD_LIBRARY_PATH`、开发依赖路径和网络环境。
 开启 autotune 表时分别核对 actor/rollout 的模式、精度、容量与图 bucket；

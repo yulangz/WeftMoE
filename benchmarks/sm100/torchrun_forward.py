@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from benchmarks.models import add_model_arguments, resolve_model
 from benchmarks.sm100.hardware import check_blackwell
 from benchmarks.workload import decode_routes, make_workload, workload_sha256
+from weftmoe import blackwell_locality as locality
 from weftmoe.runtime import TensorRuntime
 
 
@@ -50,15 +51,7 @@ def pack_mega_mixed(w1, w2):
     return dg.transform_weights_for_mega_moe(*matrices)
 
 
-def prepare_tiled_weights(w1, w2, nvfp4):
-    if nvfp4:
-        from weftmoe.nvfp4 import prepare_nvfp4_weights
-        return prepare_nvfp4_weights(w1, w2, tiled=True)
-    from weftmoe.blackwell import prepare_bf16_weights
-    return prepare_bf16_weights(w1, w2)
-
-
-def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=None):
+def measure(args, n, w1, w2, packed, group, mixed_weights=None):
     if args.compare_mega:
         import deep_gemm as dg
 
@@ -88,10 +81,14 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=No
     use_decode = decode and group.size() == int(os.environ["LOCAL_WORLD_SIZE"]) and torch.cuda.get_device_capability() == (10, 3)
     if args.compare_training and not use_decode:
         raise ValueError("decode/training comparison requires single-node SM103 decode")
+    if args.dynamic_decode and not use_decode:
+        raise ValueError("--dynamic-decode requires single-node SM103 decode")
     rt = TensorRuntime(**config, decode_only=use_decode)
-    if tiled_weights is not None and not rt.supports_tiled_weights:
-        rt.close()
-        raise ValueError("Weight-layout comparison requires single-node SM103 inference")
+    if args.dynamic_decode:
+        from weftmoe.blackwell_cutlass import decode_config
+        tuning = rt.native.buffer.decode_tuning
+        m, _ = tuning.get(n) or decode_config(world, args.experts, n, args.top_k)
+        tuning[n] = (m, False)
     training = TensorRuntime(**config) if args.compare_training else None
     ref = (
         dg.SymmBuffer(
@@ -135,10 +132,24 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=No
             ref.topk_weights[:count].copy_(weights[:count].gather(1, perm))
         return count
 
+    weft_packed = packed
+    if locality.enabled():
+        if nvfp4:
+            from weftmoe.nvfp4 import prepare_nvfp4_weights
+
+            weft_packed = prepare_nvfp4_weights(w1, w2, die_local=True)
+        else:
+            w1, w2 = locality.place_rows((w1, w2))
+
     def run_weft(count, runtime=rt):
         if nvfp4:
-            return runtime.inference_nvfp4(0, x[:count], routes[:count], weights[:count], packed)
+            return runtime.inference_nvfp4(0, x[:count], routes[:count], weights[:count], weft_packed)
         return runtime.inference(0, x[:count], routes[:count], weights[:count], w1, w2)
+
+    if ref is not None and nvfp4 and mixed_weights is None:
+        data, scale = packed.fc1
+        e, rows, k = data.shape
+        mega_fc1 = (data.view(e, 2, rows // 16, 8, k).transpose(1, 2).reshape_as(data), scale)
 
     def run_mega(count):
         if mixed_weights:
@@ -146,7 +157,7 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=No
         elif nvfp4:
             dg.nvfp4_mega_moe(
                 expected[:count],
-                packed.fc1,
+                mega_fc1,
                 packed.fc2,
                 ref,
                 tensor_scales=(packed.tensor_scales[0] / 32, 1 / 512, packed.tensor_scales[1] / 512),
@@ -162,15 +173,6 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=No
     if training is not None:
         runners.append(lambda count: run_weft(count, training))
         names.append("training")
-    if tiled_weights is not None:
-        def run_tiled(count):
-            inputs = (0, x[:count], routes[:count], weights[:count])
-            if nvfp4:
-                return rt.inference_nvfp4(*inputs, tiled_weights)
-            return rt.inference(*inputs, *tiled_weights)
-
-        runners.append(run_tiled)
-        names.append("tiled_decode" if use_decode else "tiled_training")
     count = prepare(*trace[0])
     for runner in runners:
         runner(count)
@@ -217,9 +219,8 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None, tiled_weights=No
         valid = torch.isfinite(outputs[0]).all()
         if ref is not None:
             valid &= torch.isfinite(outputs[1]).all() if mixed_weights else (outputs[0] == outputs[1]).all()
-        for backend in ("training", "tiled_decode", "tiled_training"):
-            if backend in names:
-                valid &= (outputs[0].view(torch.int16) == outputs[names.index(backend)].view(torch.int16)).all()
+        if training is not None:
+            valid &= (outputs[0].view(torch.int16) == outputs[names.index("training")].view(torch.int16)).all()
         valid = valid.int()
         dist.all_reduce(valid, op=dist.ReduceOp.MIN)
         if not valid.item():
@@ -276,11 +277,11 @@ def main():
     p.add_argument("--precision", choices=("bf16", "fp4"), default="bf16")
     p.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--tokens", type=int, nargs="+")
+    p.add_argument("--dynamic-decode", action="store_true", help="Keep the selected M and force dynamic decode scheduling")
     p.add_argument("--decode-capacity", type=int, help="Prepare a fixed capacity shared by all decode buckets")
     p.add_argument("--samples", type=int)
     p.add_argument("--warmups", type=int)
     p.add_argument("--replays", type=int, default=50)
-    p.add_argument("--compare-weight-layouts", action="store_true", help="Compare standard and tiled inference weights on the same route trace")
     p.add_argument("--compare-training", action="store_true", help="Compare decode with the training kernel on the same inputs and require bitwise parity")
     p.add_argument("--compare-mega", action="store_true", help="Also time the optional single-node DeepGEMM baseline")
     p.add_argument(
@@ -328,18 +329,17 @@ def main():
             if args.compare_mega and args.precision == "bf16" and group.size() == int(os.environ["LOCAL_WORLD_SIZE"])
             else None
         )
-        if args.precision == "fp4":
+        if args.precision == "fp4" and (args.compare_mega or not locality.enabled()):
             from weftmoe.nvfp4 import prepare_nvfp4_weights
 
-            packed = prepare_nvfp4_weights(w1, w2)
+            packed = prepare_nvfp4_weights(w1, w2, die_local=False)
         if args.mega_mixed and (
             args.precision != "fp4" or group.size() != int(os.environ["LOCAL_WORLD_SIZE"])
         ):
             p.error("--mega-mixed requires single-node NVFP4")
         mixed = pack_mega_mixed(w1, w2) if args.mega_mixed else None
-        tiled = prepare_tiled_weights(w1, w2, args.precision == "fp4") if args.compare_weight_layouts else None
         for n in args.tokens:
-            measure(args, n, w1, w2, packed, group, mixed, tiled)
+            measure(args, n, w1, w2, packed, group, mixed)
     finally:
         dist.destroy_process_group()
 

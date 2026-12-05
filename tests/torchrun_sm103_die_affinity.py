@@ -1,0 +1,191 @@
+"""Compare both SM103 locality modes on the same routes, weights and gradients."""
+
+import os
+
+import torch
+import torch.distributed as dist
+
+from torchrun_sm100_training_invariance import batch, different_bits, forward
+from weftmoe.blackwell import prepare_bf16_weights
+from weftmoe.blackwell_locality import _native, mapping
+from weftmoe.nvfp4 import prepare_nvfp4_weights
+from weftmoe.runtime import TensorRuntime, moe
+
+
+def check_refresh(weights):
+    from weftmoe._sglang_bf16 import _ExpertWeights
+
+    layer = torch.nn.Module()
+    layer.w13_weight, layer.w2_weight = [
+        torch.nn.Parameter(w.clone(), requires_grad=False) for w in weights
+    ]
+    holder = _ExpertWeights(layer)
+    holder.publish(layer)
+    addresses = [[t.data_ptr() for t in local.halves] for local in holder.local_weights]
+    holder.invalidate()
+    layer.w13_weight.add_(1)
+    layer.w2_weight = torch.nn.Parameter(-layer.w2_weight, requires_grad=False)
+    expected = (layer.w13_weight.clone(), layer.w2_weight.clone())
+    holder.publish(layer)
+    for got, want in zip(holder.canonical_copy(), expected):
+        assert torch.equal(got, want)
+    for old, got, want in zip(
+        addresses, holder.local_weights, prepare_bf16_weights(*expected)
+    ):
+        assert [t.data_ptr() for t in got.halves] == old
+        assert all(torch.equal(a, b) for a, b in zip(got.halves, want.halves))
+
+
+def check_captured_update(rt, data, weights):
+    if rt.precision == "bf16":
+        params = prepare_bf16_weights(*weights)
+        down = params[1]
+
+        def infer():
+            return rt.inference(0, *data[:3], *params)
+    else:
+        packed = prepare_nvfp4_weights(*weights)
+        down = packed.fc2[0]
+
+        def infer():
+            return rt.inference_nvfp4(0, *data[:3], packed)
+
+    assert infer().count_nonzero()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = infer()
+    for half in down.halves:
+        half.zero_()
+    graph.replay()
+    assert out.count_nonzero() == 0
+
+
+@torch.enable_grad()
+def check_strided_dy(rt, data, weights, ready):
+    x, routes, gates, dy = data
+    x, gates, w1, w2 = (t.detach().requires_grad_() for t in (x, gates, *weights))
+    # Transposed storage exercises a non-unit inner stride; sum supplies (0, 0).
+    for upstream in (dy.T.contiguous().T, None):
+        expected_dy = torch.ones_like(x) if upstream is None else upstream.contiguous()
+        expected = rt.backward(rt.forward(x, routes, gates, *ready), expected_dy)
+        y = moe(rt, x, routes, gates, w1, w2, prepared_weights=ready)
+        if upstream is None:
+            y.sum().backward()
+        else:
+            assert upstream.stride(1) != 1
+            y.backward(upstream)
+        for t, want in zip((x, gates, w1, w2), expected):
+            assert different_bits(t.grad, want).item() == 0
+            t.grad = None
+
+
+@torch.no_grad()
+def main():
+    device = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=torch.device("cuda", device))
+    world = dist.group.WORLD
+    e, h, i, k, n = world.size() * 5, 768, 384, 4, 24
+    torch.manual_seed(2306 + world.rank())
+    from weftmoe.blackwell_cutlass import ExpertWorkspace
+    os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "1"
+    try:
+        ExpertWorkspace(world, e, n, k, h, i, compute_sms=2)
+    except ValueError as exc:
+        assert "cover both domains" in str(exc)
+    else:
+        raise AssertionError("An undersized physical-domain grid was accepted")
+    data = batch(n, h, e, k, device)
+    # Leave the last expert empty and one token completely unrouted.
+    data[1].clamp_max_(e - 2)
+    data[1][0].fill_(-1)
+    weights = tuple(
+        torch.randn(shape, device=device, dtype=torch.bfloat16) * 0.02
+        for shape in ((5, 2 * i, h), (5, h, i))
+    )
+    for precision in ("bf16", "nvfp4"):
+        expected = {}
+        for affinity in (0, 1):
+            os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = str(affinity)
+            if affinity:
+                domains = mapping(device)
+                assert mapping(device) is domains
+                assert torch.equal(domains[::2], domains[1::2])
+                assert (domains.bincount().diff().abs() <= 2).all()
+            packed = (
+                prepare_bf16_weights(*weights)
+                if precision == "bf16"
+                else prepare_nvfp4_weights(*weights, die_local=bool(affinity))
+            )
+            if affinity:
+                matrices = (
+                    packed if precision == "bf16" else (packed.fc1[0], packed.fc2[0])
+                )
+                for matrix in matrices:
+                    assert [_native().ordinal(t.data_ptr()) for t in matrix.halves] == [
+                        0,
+                        1,
+                    ]
+            for mode in ("training", "prefill", "decode"):
+                rt = TensorRuntime(
+                    group=world,
+                    experts=e,
+                    top_k=k,
+                    hidden=h,
+                    intermediate=i,
+                    max_tokens=n,
+                    max_rows=n * k * world.size(),
+                    training=mode == "training",
+                    precision=precision,
+                    decode_only=mode == "decode",
+                )
+                if affinity and mode == "training":
+                    try:
+                        rt.forward(*data[:3], *weights)
+                    except ValueError as exc:
+                        assert "resident weights" in str(exc)
+                    else:
+                        raise AssertionError("Raw parameters accepted with affinity enabled")
+                ready = rt.prepare_training_weights(*weights) if rt.training else packed
+                result = forward(rt, data, weights, ready)
+                if rt.training:
+                    counts = torch.bincount(data[1][data[1] >= 0].long(), minlength=e)
+                    dist.all_reduce(counts)
+                    local = counts.chunk(world.size())[world.rank()]
+                    sx, ab, gates, origins, ends = result.state[3:8]
+                    row = torch.arange(len(sx), device=sx.device)
+                    expert = torch.bucketize(row, ends, right=True)
+                    starts = torch.nn.functional.pad(ends[:-1], (1, 0))
+                    tail = row >= (starts + local)[expert]
+                    assert torch.equal(origins < 0, tail)
+                    for saved in (sx, ab, gates):
+                        assert torch.count_nonzero(saved[tail]) == 0
+                tensors = (
+                    (result.output, *rt.backward(result, data[3]))
+                    if rt.training
+                    else (result,)
+                )
+                for j, actual in enumerate(tensors):
+                    if affinity:
+                        assert different_bits(actual, expected[mode, j]).item() == 0, (
+                            mode,
+                            j,
+                        )
+                    else:
+                        expected[mode, j] = actual.clone()
+                if affinity and rt.training:
+                    check_strided_dy(rt, data, weights, ready)
+                if affinity and mode == "decode":
+                    check_captured_update(rt, data, weights)
+                rt.close()
+        if not world.rank():
+            print(
+                f"{precision}: FWD, prefill, decode and all four gradients match with affinity on/off",
+                flush=True,
+            )
+    check_refresh(weights)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

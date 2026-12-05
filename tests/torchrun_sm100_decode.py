@@ -22,14 +22,12 @@ def check(group, owned, capacity, precision, intermediate=256):
     torch.manual_seed(1234 + rank)
     w1 = torch.randn(owned, 2 * i, h, device="cuda", dtype=torch.bfloat16) * 0.03
     w2 = torch.randn(owned, h, i, device="cuda", dtype=torch.bfloat16) * 0.03
-    packed = prepare_nvfp4_weights(w1, w2) if precision == "nvfp4" else None
+    prepared = (prepare_nvfp4_weights(w1, w2) if precision == "nvfp4" else prepare_bf16_weights(w1, w2))
 
-    tiled = prepare_bf16_weights(w1, w2) if packed is None else prepare_nvfp4_weights(w1, w2, tiled=True)
-
-    def forward(rt, x, ids, gates, use_tiles=False):
-        if packed is None:
-            return rt.inference(0, x, ids, gates, *(tiled if use_tiles else (w1, w2)))
-        return rt.inference_nvfp4(0, x, ids, gates, tiled if use_tiles else packed, intermediate_scale=0.003)
+    def forward(rt, x, ids, gates):
+        if precision == "bf16":
+            return rt.inference(0, x, ids, gates, *prepared)
+        return rt.inference_nvfp4(0, x, ids, gates, prepared, intermediate_scale=0.003)
 
     try:
         sizes = (capacity, 0, capacity - rank, 0 if rank == 0 else 1, capacity, 0 if rank == 0 else capacity)
@@ -51,10 +49,6 @@ def check(group, owned, capacity, precision, intermediate=256):
             samples.append((x, ids, gates, reference))
             actual = forward(decode, x, ids, gates)
             same = torch.isfinite(actual).all() & (reference.view(torch.int16) == actual.view(torch.int16)).all()
-            tiled_out = forward(decode, x, ids, gates, use_tiles=True)
-            shared_training = forward(prefill, x, ids, gates, use_tiles=True)
-            same &= (reference.view(torch.int16) == tiled_out.view(torch.int16)).all()
-            same &= (reference.view(torch.int16) == shared_training.view(torch.int16)).all()
             dist.all_reduce(same, op=dist.ReduceOp.MIN, group=group)
             assert same.item(), (precision, owned, capacity, step)
         # Queue generations without host/collective synchronization. Delay a
@@ -64,7 +58,7 @@ def check(group, owned, capacity, precision, intermediate=256):
             x, ids, gates, reference = samples[step % len(samples)]
             if step % world == rank:
                 torch.cuda._sleep(300_000)
-            actual = forward(decode, x, ids, gates, use_tiles=bool(step % 2))
+            actual = forward(decode, x, ids, gates)
             comparisons.append((reference.view(torch.int16) == actual.view(torch.int16)).all())
         equal = torch.stack(comparisons).all().int()
         dist.all_reduce(equal, op=dist.ReduceOp.MIN, group=group)
@@ -74,8 +68,9 @@ def check(group, owned, capacity, precision, intermediate=256):
             # %gridid repeats on replay. Change every input between consecutive
             # executions of the same graph and compare every generation with training.
             train = TensorRuntime(**(config | {"training": True}),
-                                  nvfp4_scales=NVFP4Scales(intermediate=0.003) if packed else None)
+                                  nvfp4_scales=NVFP4Scales(intermediate=0.003) if precision == "nvfp4" else None)
             try:
+                train_weights = train.prepare_training_weights(w1, w2)
                 fixed = tuple(t.clone() for t in samples[0][:3])
                 references = []
                 for j in range(8):
@@ -85,12 +80,12 @@ def check(group, owned, capacity, precision, intermediate=256):
                         ids.fill_((rank + j) % experts)
                         ids[::3, 0] = -1
                     gates = torch.rand_like(fixed[2])
-                    references.append(((x, ids, gates), train.forward(x, ids, gates, w1, w2).output))
+                    references.append(((x, ids, gates), train.forward(x, ids, gates, *train_weights).output))
                 for runtime in (prefill, decode):
-                    forward(runtime, *fixed, use_tiles=True)
+                    forward(runtime, *fixed)
                     graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(graph):
-                        out = forward(runtime, *fixed, use_tiles=True)
+                        out = forward(runtime, *fixed)
                     comparisons = []
                     for j in range(128):
                         inputs, reference = references[j % len(references)]

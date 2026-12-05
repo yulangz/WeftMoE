@@ -85,24 +85,36 @@ class TensorRuntime:
         # one node must report a collective error, not strand peers in bootstrap.
         requests = [None] * self.world
         capability = torch.cuda.get_device_capability()
-        self.supports_tiled_weights = not training and self.nodes == 1 and capability == (10, 3)
-        use_decode = decode_only and self.supports_tiled_weights
+        self.single_node_sm103_inference = not training and self.nodes == 1 and capability == (10, 3)
+        use_decode = decode_only and self.single_node_sm103_inference
         build_error = None
+        die_affinity = False
         if capability[0] == 10:
             try:
+                from . import blackwell_locality as locality
                 from .blackwell_cutlass import decode_key, load_decode_plan, native
+                die_affinity = locality.enabled()
+                if die_affinity:
+                    if capability != (10, 3):
+                        raise ValueError("Die affinity requires SM103")
+                    device = torch.cuda.current_device()
+                    locality.mapping(device)
                 if use_decode:
                     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-                    profile_key = decode_key(sms, self.world, experts, hidden, intermediate, top_k, self.precision)
+                    profile_key = decode_key(sms, self.world, experts, hidden, intermediate, top_k, self.precision,
+                                             die_affinity=die_affinity)
                     decode_plan = load_decode_plan(profile_key, decode_plan)
                 native()
             except Exception as exc:
                 build_error = str(exc)
+        self.die_affinity = die_affinity
+        self.die_local_bf16 = die_affinity and self.precision == "bf16"
         request = dict(
             key=key, precision=self.precision, nvfp4_scales=nvfp4_scales, capability=capability,
             max_tokens=max_tokens, max_saved=max_saved, batch_invariant=batch_invariant,
             fp8_workspace=fp8_workspace, decode_only=decode_only,
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
+            die_affinity=die_affinity,
         )
         dist.all_gather_object(requests, (request, build_error), group=group)
         if any(r != request for r, _ in requests):
@@ -243,12 +255,22 @@ class TensorRuntime:
         if intermediate_scale is None:
             intermediate_scale = self.nvfp4_scales.intermediate
         if self.nodes == 1:
-            return self.native.inference(x, routes, gates, weights, x_scale, intermediate_scale,
-                                         allow_tiled=self.supports_tiled_weights)
+            return self.native.inference(x, routes, gates, weights, x_scale, intermediate_scale)
         from .nvfp4 import validate_prepared
         window = self.native.windows[0] if hasattr(self.native, "windows") else self.native
         validate_prepared(window.buffer, self.stream.device, x, routes, gates, weights, x_scale, intermediate_scale)
         return self.native._run(x, routes, gates, None, None, prepared=weights, scales=(x_scale, intermediate_scale))
+
+    def prepare_training_weights(self, w1, w2):
+        """Publish canonical expert parameters for subsequent train/recompute calls."""
+        if self.precision == "nvfp4":
+            from .nvfp4 import prepare_training_weights
+            scales = self.nvfp4_scales
+            return prepare_training_weights(w1, w2, weight_scales=(scales.w1, scales.w2), die_local=self.die_affinity)
+        if not self.die_affinity:
+            return w1, w2
+        from .blackwell_locality import place_rows
+        return place_rows((w1, w2))
 
     def _check(self, x, routes, gates, w1, w2):
         if self.fp8_workspace:
@@ -260,22 +282,35 @@ class TensorRuntime:
         owned = self.experts // self.world
         w1_shape = (owned, 2 * self.intermediate, self.hidden)
         w2_shape = (owned, self.hidden, self.intermediate)
-        if w1.ndim == 5 and self.supports_tiled_weights and self.precision == "bf16":
-            from .blackwell import _weight_tile_shape
-            w1_shape = _weight_tile_shape(*w1_shape, 64)
-            w2_shape = _weight_tile_shape(*w2_shape, 64)
+        packed_nvfp4 = False
+        if self.precision == "nvfp4":
+            from .blackwell_locality import LocalRows
+            from .nvfp4 import NVFP4TrainingMatrix
+            packed_nvfp4 = all(isinstance(w, NVFP4TrainingMatrix) for w in (w1, w2))
+            if packed_nvfp4 and any(isinstance(w.forward[0], LocalRows) != self.die_affinity for w in (w1, w2)):
+                raise ValueError("Prepared weights must match runtime die affinity")
+        if self.die_affinity and not packed_nvfp4:
+            from .blackwell_locality import LocalRows
+            if self.precision != "bf16" or not all(isinstance(w, LocalRows) for w in (w1, w2)):
+                raise ValueError("Die affinity requires resident weights prepared before compute")
+        elif not packed_nvfp4 and not all(isinstance(w, torch.Tensor) for w in (w1, w2)):
+            raise ValueError("Expected a matching pair of expert parameters")
         shapes = ((len(x), self.top_k), (len(x), self.top_k), w1_shape, w2_shape)
         for tensor, shape in zip((routes, gates, w1, w2), shapes):
             if tensor.shape != shape:
                 raise ValueError(f"Expected {shape}, got {tuple(tensor.shape)}")
+        weight_dtype = torch.bfloat16
+        if packed_nvfp4:
+            w1, w2 = w1.forward[0], w2.forward[0]
+            weight_dtype = torch.int8
         for tensor, dtype in zip(
             (x, routes, gates, w1, w2),
             (
                 torch.bfloat16,
                 torch.int32,
                 torch.float32,
-                torch.bfloat16,
-                torch.bfloat16,
+                weight_dtype,
+                weight_dtype,
             ),
         ):
             if (
@@ -290,7 +325,7 @@ class TensorRuntime:
         self._check(x, routes, gates, w1, w2)
         return self.native.forward(x, routes, gates, w1, w2)
 
-    def _source_input(self, value):
+    def _source_input(self, value, *, allow_strided=False):
         from .fp8 import FP8Tensor
 
         if isinstance(value, FP8Tensor):
@@ -308,7 +343,7 @@ class TensorRuntime:
             data, buffers = value, (value,)
         if (data.ndim != 2 or data.shape[1] != self.hidden
                 or data.shape[0] > self.max_tokens or not data.is_cuda
-                or not data.is_contiguous() or data.device != self.stream.device):
+                or (not allow_strided and not data.is_contiguous()) or data.device != self.stream.device):
             raise ValueError("Source shape/device/layout does not match runtime")
         return data, buffers
 
@@ -363,13 +398,18 @@ class TensorRuntime:
         caller.wait_stream(self.stream)
         return tape
 
-    def backward(self, tape, dy):
-        """Consume BF16 dY, or a rowwise FP8Tensor for an FP8 tape."""
+    def _backward_input(self, dy):
         if torch.cuda.current_stream() != self.stream:
             raise RuntimeError("Backward must use the preparation stream")
-        dy = dy.contiguous() if isinstance(dy, torch.Tensor) else dy
-        self._source_input(dy)
-        return self.native.backward(tape, dy)
+        strided = self.nodes == 1 and getattr(self.native, "strided_dy", False) and isinstance(dy, torch.Tensor)
+        if isinstance(dy, torch.Tensor) and not strided:
+            dy = dy.contiguous()
+        self._source_input(dy, allow_strided=strided)
+        return dy
+
+    def backward(self, tape, dy):
+        """Consume BF16 dY, or a rowwise FP8Tensor for an FP8 tape."""
+        return self.native.backward(tape, self._backward_input(dy))
 
     def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True):
         """Enqueue FWD, optionally omitting X/AB for checkpoint's no-grad pass."""
@@ -380,11 +420,7 @@ class TensorRuntime:
 
     def backward_async(self, tape, dy):
         """Return stream-ordered gradients; reclaim completed calls without waiting."""
-        if torch.cuda.current_stream() != self.stream:
-            raise RuntimeError("Backward must use the preparation stream")
-        dy = dy.contiguous() if isinstance(dy, torch.Tensor) else dy
-        self._source_input(dy)
-        return self.native.backward_async(tape, dy)
+        return self.native.backward_async(tape, self._backward_input(dy))
 
     def drain(self):
         """Finish the pending training call before inspecting or releasing leases."""
@@ -478,17 +514,19 @@ class TensorRuntime:
 
 class _MoE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, runtime, x, routes, gates, w1, w2):
+    def forward(ctx, runtime, x, routes, gates, w1, w2, prepared):
         ctx.runtime = runtime
-        ctx.tape = runtime.forward(x, routes, gates, w1, w2)
+        ctx.save_for_backward(w1, w2)
+        ctx.tape = runtime.forward(x, routes, gates, *(prepared or (w1, w2)))
         return ctx.tape.output
 
     @staticmethod
     def backward(ctx, dy):
+        _ = ctx.saved_tensors  # Check the optimizer did not update a live tape.
         dx, dg, dw1, dw2 = ctx.runtime.backward(ctx.tape, dy)
         ctx.tape = None
         ctx.runtime = None
-        return None, dx, None, dg, dw1, dw2
+        return None, dx, None, dg, dw1, dw2, None
 
 
 class _MoEFP8(torch.autograd.Function):
@@ -515,10 +553,10 @@ class _MoEFP8(torch.autograd.Function):
         return None, dx, None, dg, dw1.to(w1.dtype), dw2.to(w2.dtype), None
 
 
-def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None):
+def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights=None):
     """Apply the fused operation, preserving router and expert autograd edges."""
     if torch.is_grad_enabled() and not runtime.training:
         raise ValueError("Autograd requires a runtime prepared with training=True")
     if fp8_weights is not None:
         return _MoEFP8.apply(runtime, x, routes, gates, w1, w2, fp8_weights)
-    return _MoE.apply(runtime, x, routes, gates, w1, w2)
+    return _MoE.apply(runtime, x, routes, gates, w1, w2, prepared_weights)

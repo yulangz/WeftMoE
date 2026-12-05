@@ -18,27 +18,12 @@ def _validate_expert_weights(w1, w2):
         raise ValueError("Expected positive expert dimensions and H and I divisible by 128")
 
 
-def _weight_tile_shape(experts, rows, columns, width):
-    # Columns and width are storage elements (packed bytes for E2M1).
-    if rows % 128 or columns % width:
-        raise ValueError(f"Expert matrix [{rows},{columns}] must contain whole 128x{width} weight tiles")
-    return experts, rows // 128, columns // width, 128, width
-
-
-def _bf16_weight_views(w1, w2):
-    e, h, i = w2.shape
-    # Each FC1 tile holds eight groups of eight gate rows and eight up rows.
-    gate_up = w1.view(e, 2, i // 64, 8, 8, h // 64, 64).permute(0, 2, 5, 3, 1, 4, 6)
-    down = w2.view(e, h // 128, 128, i // 64, 64).transpose(2, 3)
-    return gate_up, down
-
-
-@torch.no_grad()
 def prepare_bf16_weights(w1, w2):
-    """Snapshot canonical weights into contiguous 128x64 tiles for single-node SM103 inference."""
+    """Prepare reusable row-major experts for the selected SM103 placement."""
+    from . import blackwell_locality as locality
+
     _validate_expert_weights(w1, w2)
-    gate_up, down = _bf16_weight_views(w1, w2)
-    return gate_up.contiguous().view(_weight_tile_shape(*w1.shape, 64)), down.contiguous()
+    return locality.place_rows((w1, w2)) if locality.enabled() else (w1, w2)
 
 
 @triton.jit
@@ -109,9 +94,9 @@ class BlackwellRuntime:
             intermediate,
             fp4=fp4, compute_sms=compute_sms, decode_only=decode_only, decode_plan=decode_plan,
         )
+        self.strided_dy = training
 
         if training:
-            self.wgrad_stream = None if fp4 else torch.cuda.Stream(device=stream.device)
             self.alignment = 128
             self.peers = torch.tensor(self.buffer.handle.buffer_ptrs, dtype=torch.int64, device=stream.device)
 
@@ -148,7 +133,7 @@ class BlackwellRuntime:
                     raise RuntimeError("Blackwell training tape capacity exhausted")
                 buffers, ends = checkpoint(b, n, x.device, self.alignment)
                 self.launch(y, w1, w2, b, saved=buffers)
-                tape = Tape(y, (routes.clone(), w1, w2, *buffers[2:], ends))
+                tape = Tape(y, (routes.clone(), w1, w2, *buffers[-4:], ends))
                 self.tapes.add(tape)
             else:
                 self.launch(y, w1, w2, b)

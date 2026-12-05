@@ -95,6 +95,7 @@ WEFT_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Inv
 // GEMM M/K alignment. Source ordinals fix the row ordering across launches.
 struct BF16Checkpoint {
     const int* source_ordinals;
+    const int* source_bounds;
     const int* expert_starts;
     uint16_t* x;
     uint16_t* gate_up;

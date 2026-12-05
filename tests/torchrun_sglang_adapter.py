@@ -179,11 +179,64 @@ def main():
     else:
         raise AssertionError("SGLang pool sizing hook did not run")
     print(rank, "SGLANG_MEMORY_BUDGET_PASS", flush=True)
+    if os.environ.get("WEFTMOE_NVFP4") == "1":
+        from weftmoe.nvfp4 import framework_scales, pack_expert_matrix
+        from weftmoe.blackwell_locality import LocalRows
+        scales = framework_scales()
+        model_runner = SimpleNamespace()
+        with adapter._batch_phase(True):
+            reference = layer(x, topk)
+            nonzero = reference.count_nonzero()
+            if not dp_attention:
+                dist.all_reduce(nonzero)
+            assert nonzero.item()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = layer(x, topk)
+        # A wire update while suspended must survive resume, even when the
+        # original BF16 parameters still contain the previous checkpoint.
+        keep_graph = os.environ.get("WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS", "1") != "0"
+        if not keep_graph:
+            del graph, output
+        adapter.suspend(model_runner)
+        holder = adapter._sglang_bf16._layers[layer]
+        if not keep_graph and not isinstance(holder.nvfp4.fc1[0], LocalRows):
+            assert holder.nvfp4.fc1[0].device.type == "cpu"
+        wire = os.environ.get("WEFTMOE_NVFP4_WIRE") == "1"
+        if wire:
+            receive = adapter.nvfp4_parameter_map(layer)
+            for j, (w, scale) in enumerate(((layer.w13_weight, scales.w1), (layer.w2_weight, scales.w2))):
+                value = -w if j else w
+                source = pack_expert_matrix(value, scale, fc1=j == 0)
+                for dst, src in zip(receive[id(w)], source):
+                    dst.copy_(src)
+        else:
+            layer.w2_weight.neg_()
+        adapter.publish_nvfp4_weights(layer, from_wire=wire)
+        adapter.resume(model_runner)
+        if not keep_graph:
+            with adapter._batch_phase(True):
+                layer(x, topk)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    output = layer(x, topk)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(output, -reference)
+        with adapter._batch_phase(False):
+            assert torch.equal(output, layer(x, topk))
+        holder = adapter._sglang_bf16.serving_weights(layer)
+        assert isinstance(holder.fc1[0], LocalRows) == adapter._decode_runtime.die_affinity
+        del graph
+        adapter.close(model_runner)
+        print(rank, "SGLANG_NVFP4_PREFILL_DECODE_REPLAY_PASS", "wire", wire, flush=True)
+        dist.destroy_process_group()
+        return
     if adapter._use_fp8():
         assert all(p.untyped_storage().nbytes() == 0
                    for p in (layer.w13_weight, layer.w2_weight))
         print(rank, "SGLANG_FP8_MEMORY_BUDGET_PASS", flush=True)
-    else:
+    elif not adapter._runtime.die_local_bf16:
         # Another layer must only add descriptors, not a full FC1 weight copy.
         # Workspaces were warmed above; the reference layer is already allocated.
         probe_layer = FusedMoE(experts, hidden, intermediate, layer_id=1, top_k=top_k,
@@ -193,14 +246,14 @@ def main():
         growth = torch.cuda.memory_allocated() - before
         assert growth < layer.w13_weight.numel() * layer.w13_weight.element_size(), growth
         print(rank, "SGLANG_BF16_NO_WEIGHT_COPY_PASS", growth, flush=True)
-    tiled = adapter._runtime._sglang_tiled_bf16
-    if adapter._runtime.supports_tiled_weights and not adapter._use_fp8():
+    die_local = adapter._runtime.die_local_bf16
+    if adapter._runtime.single_node_sm103_inference and not adapter._use_fp8():
         # This worker owns its weights. Test the serving default and its opt-out.
-        assert tiled == (os.environ.get("WEFTMOE_SGLANG_TILED_BF16", "1") == "1")
-    if tiled:
+        assert die_local == (os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "0") == "1")
+    if die_local:
         storage = (layer.w13_weight, layer.w2_weight)
         views = adapter._sglang_bf16.serving_weights(layer)
-        assert all(p.data_ptr() == v.data_ptr() and v.ndim == 5 for p, v in zip(storage, views))
+        assert all(p.shape == v.shape and len(v.halves) == 2 for p, v in zip(storage, views))
         # The SGLang checkpoint loader can also update just one expert shard.
         gate = reference_layer.w13_weight[0, :intermediate].clone()
         # A bad tensor from the checkpoint reader leaves this expert unavailable
@@ -213,10 +266,10 @@ def main():
         layer.w13_weight.weight_loader(layer.w13_weight, gate, weight_name="w13_weight",
                                        shard_id="w1", expert_id=rank * layer.num_local_experts)
         weights = adapter._sglang_bf16._layers[layer]
-        assert not weights.active and weights.pending_shards
+        assert weights.active and not weights.pending_shards
         layer.w13_weight.weight_loader(layer.w13_weight, gate, weight_name="w13_weight",
                                        shard_id="w1", expert_id=rank * layer.num_local_experts)
-        assert not weights.active and weights.pending_shards
+        assert weights.active and not weights.pending_shards
         snapshot = layer.state_dict()
         assert torch.equal(snapshot["w13_weight"], reference_layer.w13_weight)
         assert torch.equal(snapshot["w2_weight"], reference_layer.w2_weight)
@@ -254,9 +307,9 @@ def main():
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as probe:
         graph.replay()
         torch.cuda.synchronize()
-    symbol = "routed_bf16" if adapter._decode_runtime.supports_tiled_weights else "weftmoe_decode"
+    symbol = "routed_bf16" if adapter._decode_runtime.single_node_sm103_inference else "weftmoe_decode"
     kernels = [event.name for event in probe.events() if symbol in event.name]
-    if adapter._decode_runtime.supports_tiled_weights:
+    if adapter._decode_runtime.single_node_sm103_inference:
         assert adapter._decode_runtime.native.buffer.decode_capacity > 0
     assert kernels, "decode capture did not use decode"
     for iteration in range(3):
@@ -274,10 +327,12 @@ def main():
             check_output(captured, eager)
         except AssertionError as error:
             raise AssertionError(("graph_vs_eager", rank, iteration, str(error))) from error
-    if tiled:
+    if die_local:
         # The stock Triton reference below expects valid expert IDs.
         ids.clamp_min_(0)
         previous = layer(x, topk).clone()
+        if not dp_attention:
+            dist.all_reduce(previous)  # Replicated inputs can leave the last ranks with zero valid rows.
         if modern:
             # Exercise the installed SGLang updater with the real expert loader.
             # The first tensor is written before the second tensor fails.
@@ -301,9 +356,10 @@ def main():
             with pytest.raises(RuntimeError, match="weight update"):
                 adapter._sglang_bf16.serving_weights(layer)
             assert update(updater, [("w1", gate), ("w3", up)])[0]
-            assert not adapter._sglang_bf16._layers[layer].active
+            assert adapter._sglang_bf16._layers[layer].shards_ready
             # A runner can replay this decode graph without calling the SGLang hooks.
             graph.replay()
+            assert adapter._sglang_bf16._layers[layer].active
             torch.cuda.synchronize()
             after_replay = captured.clone()
             eager = layer(x, topk)
@@ -320,11 +376,11 @@ def main():
             layer.w13_weight[:, :intermediate].copy_(reference_layer.w13_weight[:, :intermediate])
         eager = layer(x, topk)
         graph.replay()
-        assert not torch.equal(eager, previous)
         assert torch.equal(eager.view(torch.int16), captured.view(torch.int16))
         actual = eager.clone()
         if not dp_attention:
             dist.all_reduce(actual)
+        assert not torch.equal(actual, previous)
         check_output(actual, reference())
         print(rank, "SGLANG_SHARED_BF16_UPDATE_PASS", flush=True)
     # Keep the existing BF16 graph while AWEX updates weights in place.
@@ -344,7 +400,7 @@ def main():
     if discard_graphs:
         del graph, captured
     adapter.suspend(model_runner, discard_fp8=adapter._use_fp8())
-    if tiled:
+    if die_local:
         suspended_state = layer.state_dict()
         before_update = (reference_layer.w13_weight.clone(), reference_layer.w2_weight.clone())
         # Call the installed runner methods. The guard must fire before any
@@ -374,7 +430,7 @@ def main():
     expected = reference()
     adapter.resume(model_runner)
     if not adapter._use_fp8():
-        if tiled:
+        if die_local:
             assert torch.equal(suspended_state["w13_weight"], before_update[0])
             assert torch.equal(suspended_state["w2_weight"], before_update[1])
         resumed_eager = layer(x, topk)
@@ -408,6 +464,7 @@ def main():
     ids.add_(1).remainder_(experts)
     update_weights()
     expected = reference()
+    adapter._prepare_memory_budget(layer)
     restored = layer(x, topk)
     actual = restored.clone()
     if not dp_attention:
@@ -430,7 +487,7 @@ def main():
         # This test owns a local TMS instance. Destroy its private MemPool
         # while HookUtil's pluggable allocator is still alive, after tensor
         # owners are gone; the default attribute teardown order does the reverse.
-        if tiled:
+        if die_local:
             del storage, views
         del baseline, reference_layer, layer, model_runner
         import gc

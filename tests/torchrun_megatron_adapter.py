@@ -96,6 +96,7 @@ def main():
             for _ in range(2)
         ]
     )
+    model.config = config
     for i, layer in enumerate(model):
         layer.set_layer_number(i + 1)
     staged_adamw = os.environ.get("TEST_STAGED_ADAMW") == "1"
@@ -133,6 +134,69 @@ def main():
     originals = [layer.forward for layer in model]
     adapter = MegatronAdapter([ddp if ddp is not None else model], max_tokens=max(32, capacity))
     adapter.prepare()
+    if os.environ.get("TEST_UNBOUND") == "1":
+        # Keep the runtime resident across both an unhooked step and a checkpoint load.
+        import copy
+        layer = model[0]
+        linear = layer.experts.linear_fc2
+        checkpoint_weights = copy.deepcopy(linear.state_dict())
+        params = list(linear.parameters())
+        optimizer = torch.optim.SGD(params, lr=1.0)
+        @torch.no_grad()
+        def infer():
+            return layer(x)[0]
+
+        baseline = infer()
+        baseline_dx, = torch.autograd.grad(layer(x)[0], x, dy)
+        assert baseline.count_nonzero() and baseline_dx.count_nonzero()
+        pending = layer(x)[0]
+        key = adapter._resident_key(params)
+        # DistributedOptimizer writes shards and gathers buckets via storage
+        # aliases. Both writes are invisible to the expert Parameter versions.
+        for param in params:
+            param.data.copy_(-param.detach())
+        assert adapter._resident_key(params) == key
+        assert torch.equal(infer(), -baseline)
+        expected_neg_dx, = torch.autograd.grad(layer(x)[0], x, dy)
+        assert not torch.equal(expected_neg_dx, baseline_dx)
+        training = layer(x)[0]
+        assert torch.equal(training, -baseline)
+        for param in params:
+            bucket = param.data.view(-1)
+            shard = bucket.new_zeros(bucket.numel() // world)
+            dist.all_gather_into_tensor(bucket, shard)
+        assert adapter._resident_key(params) == key
+        assert infer().count_nonzero() == 0
+        zero = layer(x)[0]
+        assert zero.count_nonzero() == 0
+        torch.autograd.grad(zero, x, dy)
+        neg_dx, = torch.autograd.grad(training, x, dy)
+        pending_dx, = torch.autograd.grad(pending, x, dy)
+        assert torch.equal(neg_dx, expected_neg_dx)
+        assert torch.equal(pending_dx, baseline_dx)
+        linear.load_state_dict(checkpoint_weights)
+        live = layer(x)[0]
+        for param in params:
+            param.grad = torch.ones_like(param)
+        optimizer.step()
+        try:
+            live.sum().backward()
+        except RuntimeError as exc:
+            assert "changed before backward" in str(exc)
+        else:
+            raise AssertionError("A stale training tape was accepted")
+        del live
+        updated = infer()
+        assert not torch.equal(updated, baseline)
+        adapter.weights_updated()
+        assert torch.equal(updated, infer())
+        linear.load_state_dict(checkpoint_weights)
+        assert torch.equal(baseline, infer())
+        adapter.close()
+        parallel_state.destroy_model_parallel()
+        dist.destroy_process_group()
+        print("UNBOUND_UPDATE_CHECKPOINT_PASS", flush=True)
+        return
     adapted = [layer.forward for layer in model]
     use_muon = os.environ.get("TEST_MUON") == "1"
     if staged_adamw:
@@ -177,18 +241,21 @@ def main():
         adapter.bind_optimizer(optimizer)
     primary = os.environ.get("TEST_FP32_MASTER") == "1"
     if primary:
-        assert adapter.fp8 and (use_muon or staged_adamw) and reference_adapter
+        assert (adapter.fp8 or os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") == "1")
+        assert (use_muon or staged_adamw) and reference_adapter
         adapter.bind_fp32_masters(optimizer)
 
     def clear_gradients():
         optimizer.zero_grad() if (use_muon or staged_adamw) else optimizer.zero_grad(set_to_none=True)
         if ddp is not None:
             ddp.zero_grad_buffer()
+        elif use_muon:
+            # The staged optimizer owns only local shards; the parity pass reads all model grads.
+            model.zero_grad(set_to_none=True)
         x.grad = None
 
     for step in range(2):
-        if primary:
-            adapter.release_bf16_weights()
+        adapter.release_bf16_weights()
         clear_gradients()
         # At long sequence lengths, tiny BF16 differences between GEMM
         # implementations can flip the next layer's top-k boundary. Compare
@@ -263,7 +330,20 @@ def main():
             assert update[0] and torch.isfinite(torch.as_tensor(update[1])), update
             adapter.weights_updated()
         assert adapter.weight_version == weight_version + 1
-        if primary:
+        if primary and not adapter.fp8:
+            manager = adapter._local_masters
+            manager._drain()
+            assert not adapter.packed and adapter.master_weights is None
+            for layer in model:
+                for index, p in enumerate(adapter._parameters(layer)):
+                    kind, expert = divmod(index, layer.num_local_experts)
+                    assert p.untyped_storage().nbytes() == 0
+                    master = manager.masters[id(p)].view(p.shape).bfloat16()
+                    groups = 1 if kind else 2
+                    halves = master.reshape(groups, -1, master.size(1)).chunk(2, dim=1)
+                    for want, got in zip(halves, manager.weights[layer][kind].halves):
+                        assert torch.equal(want.reshape_as(got[expert]).cpu(), got[expert].cpu())
+        if primary and adapter.fp8:
             from weftmoe.fp8 import _quantize_fp8_weight_pair
             adapter.master_weights._drain()
             for layer in model:
@@ -280,7 +360,9 @@ def main():
         runtime = adapter.runtime
         session = adapter.session
         adapter.suspend()
-        if primary:
+        if primary and not adapter.fp8:
+            assert not adapter._local_masters.weights
+        if primary and adapter.fp8:
             assert all(t.untyped_storage().nbytes() == 0
                        for weights in adapter.master_weights.weights.values()
                        for w in weights for t in (w.data, w.scales))
@@ -330,8 +412,12 @@ def main():
     if primary and os.environ.get("TEST_FP32_MASTER_CHECKPOINT") == "1":
         import copy
         adapter.release_bf16_weights()
-        manager = adapter.master_weights
-        saved_weights = {layer: tuple(t.cpu().clone() for w in weights for t in (w.data, w.scales))
+        manager = adapter._masters
+
+        def compute_tensors(weights):
+            return [t for w in weights for t in (w.halves if manager.die_local else (w.data, w.scales))]
+
+        saved_weights = {layer: [t.cpu().clone() for t in compute_tensors(weights)]
                          for layer, weights in manager.weights.items()}
         adapter.restore_bf16_weights()
         for key, (_, _, _, parameter) in manager.bindings.items():
@@ -345,16 +431,19 @@ def main():
         adapter.restore_bf16_weights()
         for owner, state in zip(checkpoint_owners, checkpoint_state):
             owner.load_state_dict(state)
-        manager.refresh()
+        if manager.die_local:
+            adapter.weights_updated()
+        else:
+            manager.refresh()
         for layer, expected_tensors in saved_weights.items():
-            for actual_tensor, expected_tensor in zip(adapter.fp8_weights[layer][1]._tensors(), expected_tensors):
+            for actual_tensor, expected_tensor in zip(compute_tensors(manager.weights[layer]), expected_tensors, strict=True):
                 assert torch.equal(actual_tensor.view(torch.uint8).cpu(), expected_tensor.view(torch.uint8))
         assert all(p.untyped_storage().nbytes() == 0 for layer in model for p in adapter._parameters(layer))
         print(dist.get_rank(), "FP32_MASTER_CHECKPOINT_ROUNDTRIP_PASS", flush=True)
     if primary:
-        close_expected = {id(p): adapter.master_weights.masters[id(p)].view(p.shape).bfloat16().cpu()
+        close_expected = {id(p): adapter._masters.masters[id(p)].view(p.shape).bfloat16().cpu()
                           for layer in model for p in adapter._parameters(layer)}
-    manager = adapter.master_weights
+    manager = adapter._masters
     adapter.close()
     if primary:
         for layer in model:

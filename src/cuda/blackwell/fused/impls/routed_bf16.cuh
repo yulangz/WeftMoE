@@ -5,13 +5,14 @@
 #include <cutlass/arch/barrier.h>
 #include <cutlass/arch/reg_reconfig.h>
 
+#include "swiglu.cuh"
 #include "fused/common/math.cuh"
 #include "fused/common/tma_copy.cuh"
 #include "fused/common/utils.cuh"
 #include "fused/comm/barrier.cuh"
 #include "fused/layout/sym_buffer.cuh"
 #include "fused/layout/mega_moe.cuh"
-#include "fused/mma/sm100.cuh"
+#include "fused/mma/expert_gemm.cuh"
 #include "fused/scheduler/mega_moe.cuh"
 #include "fused/scheduler/decode.cuh"
 #include "fused/ptx/tcgen05.cuh"
@@ -36,7 +37,7 @@ template <
     float kActivationClamp,
     bool kFastMath,
     bool kSave = false,
-    uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, bool kTiledWeights = false,
+    uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, uint32_t kForwardWaveBlocks = 0, bool kDieAffinity = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -61,6 +62,8 @@ routed_bf16(void* y,
                          const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts,
                          const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
 
+                         const __grid_constant__ cute::TmaDescriptor high_w1,
+                         const __grid_constant__ cute::TmaDescriptor high_w2,
                          const uint8_t* sm_locality_domains,
                          const __grid_constant__ layout::BF16Checkpoint checkpoint) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
@@ -116,10 +119,7 @@ routed_bf16(void* y,
     // MMA configs
     // NOTES: always swap A/B, 2-CTA MMA, and matrices are K-major
     constexpr uint32_t LAYOUT_AD_M = 128;
-    constexpr uint32_t UMMA_M = LAYOUT_AD_M * 2;
     constexpr uint32_t UMMA_N = BLOCK_M;  // Swap AB
-    constexpr uint32_t UMMA_BLOCK_K = 64;
-    constexpr uint32_t UMMA_K = 16;
     constexpr uint32_t LOAD_BLOCK_M = BLOCK_M / 2;  // Multicast on A
     constexpr uint32_t LOAD_BLOCK_N = BLOCK_N;
     WEFT_STATIC_ASSERT(BLOCK_M % 16 == 0, "Invalid block M");
@@ -148,8 +148,7 @@ routed_bf16(void* y,
     constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
 
     // Tensor memory size
-    constexpr uint32_t kNumAccumTmemCols = UMMA_N * kNumEpilogueStages;
-    constexpr uint32_t kNumTmemCols = utils::get_num_aligned_tmem_cols<kNumAccumTmemCols>();
+    constexpr uint32_t kNumTmemCols = ExpertTile<false, BLOCK_M, BLOCK_K>::tmem_cols;
     WEFT_STATIC_ASSERT(32 <= kNumTmemCols and kNumTmemCols <= 512, "Invalid tensor memory columns");
 
     // Assign shared memory
@@ -245,7 +244,7 @@ routed_bf16(void* y,
         L2_SHAPE_N, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster>(
+        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -298,8 +297,10 @@ routed_bf16(void* y,
         // Compute warps can already be waiting here while dispatch uses barrier 0.
         __barrier_sync(15);
         scheduler.decode_counts = shared_storage.expert_token_count;
-        if constexpr (kStaticRaster)
-            scheduler.init_decode_raster();
+        if constexpr (kStaticRaster) {
+            scheduler.fetch_expert_recv_count();
+            scheduler.init_raster();
+        }
     }
 
     // Different warp roles
@@ -555,15 +556,19 @@ routed_bf16(void* y,
         // GEMM TMA load warp for weights
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
-            const auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
+            auto tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_weights :
                                           &tensor_map_l2_weights;
             const auto shape_k = task_info.shape_k;
             const auto shape_n = task_info.shape_n;
             const auto n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             const auto num_k_blocks = math::ceil_div(shape_k, BLOCK_K);
 
-            const uint32_t half_n = shape_n / 2, n_idx = n_block_idx * BLOCK_N, half_idx = n_idx >= half_n;
-            const uint32_t half_n_idx = n_idx - half_idx * half_n, expert_idx = task_info.local_expert_idx;
+            const uint32_t n_idx = n_block_idx * BLOCK_N;
+            const bool high = kDieAffinity && n_idx >= shape_n / 2;
+            const uint32_t local_n = high ? n_idx - shape_n / 2 : n_idx;
+            const uint32_t expert_idx = task_info.local_expert_idx;
+            if (high)
+                tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &high_w1 : &high_w2;
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -574,20 +579,14 @@ routed_bf16(void* y,
 
                 // TMA copy weights
                 if (cute::elect_one_sync()) {
-                    if constexpr (kTiledWeights) {
-                        const uint32_t tile = (expert_idx * (shape_n / BLOCK_N) + n_block_idx) * num_k_blocks + k_block_idx;
-                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx],
-                            0, tile * BLOCK_N, 2);
-                    } else if (task_info.block_phase == sched::BlockPhase::Linear1) {
-                        // TMA gathers [8 gate rows, 8 up rows] per group directly
-                        // from canonical [expert, gate | up, K] weights.
+                    if (task_info.block_phase == sched::BlockPhase::Linear1) {
                         tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 5>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx],
-                            shared_storage.smem_b[stage_idx], 2, k_idx, 0, 0, n_idx / 16, expert_idx);
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx],
+                            2, k_idx, 0, 0, local_n / 16, expert_idx);
                     } else {
-                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+                        tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 3>(
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx],
+                            2, k_idx, local_n, expert_idx);
                     }
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(shared_storage.smem_b[0]) * 2);
@@ -602,92 +601,8 @@ routed_bf16(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        // GEMM MMA issue warp (only the leader CTA will run)
-        if (is_leader_cta) {
-            // Make instruction descriptor
-            // NOTES: always swap A/B
-            auto instr_desc = cute::UMMA::make_instr_desc<b_dtype_t, a_dtype_t, float, UMMA_M, UMMA_N, cute::UMMA::Major::K, cute::UMMA::Major::K>();
-
-            WEFT_STATIC_ASSERT(kNumStages <= 32, "Too many stages");
-            auto a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, UMMA_BLOCK_K, kSwizzleAMode>(shared_storage.smem_a[0], 0, 0);
-            auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K, kSwizzleBMode>(shared_storage.smem_b[0], 0, 0);
-            const uint32_t a_desc_lo = a_desc.lo;
-            const uint32_t b_desc_lo = b_desc.lo;
-
-            // Checks for MMA instructions
-            WEFT_STATIC_ASSERT((UMMA_M == 64  and UMMA_N %  8 == 0 and  8 <= UMMA_N and UMMA_N <= 256) or
-                             (UMMA_M == 128 and UMMA_N % 16 == 0 and 16 <= UMMA_N and UMMA_N <= 256) or
-                             (UMMA_M == 256 and UMMA_N % 16 == 0 and 16 <= UMMA_N and UMMA_N <= 256),
-                             "Invalid MMA instruction shape");
-
-            // Persistently schedule over blocks
-            uint32_t current_iter_idx = 0;
-            task_info_t task_info;
-            while (scheduler.get_next_task(task_info)) {
-                const auto num_k_blocks = task_info.shape_k / BLOCK_K;
-                // Dynamic update of UMMA N based on effective M
-                mma::sm100::update_instr_desc_with_umma_n(instr_desc, task_info.get_umma_aligned_valid_m());
-
-                // Wait tensor memory empty barrier arrival
-                const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
-                const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
-                shared_storage.tmem_empty_barriers[accum_stage_idx].wait(accum_phase ^ 1);
-                ptx::tcgen05_after_thread_sync();
-
-                // Empty barrier arrival
-                auto empty_barrier_arrive = [&](const bool& do_tmem_full_arrive) {
-                    auto umma_arrive = [](const uint64_t* barrier) {
-                        constexpr uint16_t kCTAMask = (1 << 2) - 1;
-                        cutlass::arch::umma_arrive_multicast_2x1SM(barrier, kCTAMask);
-                    };
-                    umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.empty_barriers[stage_idx]));
-
-                    // NOTES: the tensor memory accumulator pipeline has nothing to do with multicasting
-                    if (do_tmem_full_arrive)
-                        umma_arrive(reinterpret_cast<uint64_t*>(&shared_storage.tmem_full_barriers[accum_stage_idx]));
-                    __syncwarp();
-                };
-
-                // Launch MMAs
-                #pragma unroll 2
-                for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                    // Wait TMA load completion
-                    shared_storage.full_barriers[stage_idx].wait(phase);
-                    ptx::tcgen05_after_thread_sync();
-
-                    const uint32_t a_desc_base_lo = a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16;
-                    const uint32_t b_desc_base_lo = b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16;
-                    if (cute::elect_one_sync()) {
-                        #pragma unroll
-                        for (uint32_t umma_k_block_idx = 0; umma_k_block_idx < BLOCK_K / UMMA_BLOCK_K; ++ umma_k_block_idx) {
-                            // Issue UMMA
-                            #pragma unroll
-                            for (uint32_t k = 0; k < UMMA_BLOCK_K / UMMA_K; ++ k) {
-                                a_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                    cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_M, k * UMMA_K);
-                                b_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                    cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_N, k * UMMA_K);
-                                ptx::SM100_MMA_F16BF16_2x1SM_SS::fma(
-                                    b_desc, a_desc, accum_stage_idx * UMMA_N,
-                                    k_block_idx > 0 or umma_k_block_idx > 0 or k > 0,
-                                    static_cast<uint64_t>(static_cast<uint32_t>(instr_desc)) << 32);
-                            }
-                        }
-                    }
-                    __syncwarp();
-
-                    // Commit to the mbarrier object
-                    // No explicit `tcgen05.fence::before_thread_sync` is needed, as this is implicitly performed by `tcgen05.commit`
-                    empty_barrier_arrive(k_block_idx == num_k_blocks - 1);
-                }
-            }
-
-            // To safely deconstruct barriers, we need another round of waits
-            if (current_iter_idx > 0) {
-                const auto accum_phase_idx = ((current_iter_idx - 1) / kNumEpilogueStages) & 1;
-                shared_storage.tmem_empty_barriers[(current_iter_idx - 1) % kNumEpilogueStages].wait(accum_phase_idx);
-            }
-        }
+        if (is_leader_cta)
+            expert_gemm<false, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -835,27 +750,8 @@ routed_bf16(void* y,
                                     saved[(first + 1) * L1_SHAPE_N + kIntermediateHidden + col] = bf16_up.y;
                                 }
                             }
-                            // Clamp
-                            if constexpr (kActivationClamp != cute::numeric_limits<float>::infinity()) {
-                                bf16_gate = __hmin2(bf16_gate, {kActivationClamp, kActivationClamp});
-                                bf16_up = __hmax2(bf16_up, {-kActivationClamp, -kActivationClamp});
-                                bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
-                            }
-
-                            // SwiGLU
-                            auto gate = __bfloat1622float2(bf16_gate);
-                            auto neg_gate_exp = make_float2(
-                                kFastMath ? __expf(-gate.x) : expf(-gate.x),
-                                kFastMath ? __expf(-gate.y) : expf(-gate.y));
-                            const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            if constexpr (kFastMath) {
-                                gate = __fmul2_rn(gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
-                            } else {
-                                gate = {gate.x / denom.x, gate.y / denom.y};
-                            }
-                            const auto up = __bfloat1622float2(bf16_up);
-                            bf16x2_output[i * 2 + k] = __float22bfloat162_rn(
-                                __fmul2_rn(__fmul2_rn(gate, up), weights));
+                            const auto u = swiglu<kFastMath, kActivationClamp>(bf16_gate, bf16_up, weights).weighted;
+                            bf16x2_output[i * 2 + k] = __float22bfloat162_rn(u);
                         }
                     }
 
@@ -964,20 +860,8 @@ routed_bf16(void* y,
 
                         // Store into shared memory
                         // NOTES: each lane provides its own address for stmatrix; 2 warps share a BF16 swizzle atom
-                        uint32_t row = lane_idx % 8;
-                        uint32_t col = (warp_idx_in_wg % 2) * 4 + lane_idx / 8;
-                        const auto smem_ptr = shared_storage.smem_d.l2[epilogue_wg_idx] +
-                            (warp_idx_in_wg / 2) * STORE_BLOCK_M * (kSwizzleCDMode / sizeof(d_dtype_t)) +
-                            i * ATOM_M * (kSwizzleCDMode / sizeof(d_dtype_t)) +
-                            row * ((kNumBankGroupBytes * 8) / sizeof(d_dtype_t)) +
-                            (col ^ row) * (kNumBankGroupBytes / sizeof(d_dtype_t));
-                        ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
-                            math::cast_into_bf16_and_pack(values[0], values[1]),
-                            math::cast_into_bf16_and_pack(values[2], values[3]),
-                            math::cast_into_bf16_and_pack(values[4], values[5]),
-                            math::cast_into_bf16_and_pack(values[6], values[7]),
-                            smem_ptr
-                        );
+                        store_expert_atom<STORE_BLOCK_M>(shared_storage.smem_d.l2[epilogue_wg_idx],
+                            i * ATOM_M, warp_idx_in_wg, lane_idx, values);
                     }
 
                     // Wait shared memory ready

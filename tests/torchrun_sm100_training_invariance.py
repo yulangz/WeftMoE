@@ -32,7 +32,7 @@ def different_bits(actual, expected):
 def forward(runtime, data, weights, packed):
     x, routes, gates, _ = data
     if runtime.training:
-        return runtime.forward(x, routes, gates, *weights)
+        return runtime.forward(x, routes, gates, *packed)
     if runtime.precision == "nvfp4":
         return runtime.inference_nvfp4(0, x, routes, gates, packed)
     return runtime.inference_eager(x, routes, gates, *(weights if packed is None else packed))
@@ -55,15 +55,12 @@ def tile_m(runtime, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decode-only", action="store_true", help="Compare single-node decode inference against training")
-    parser.add_argument("--tiled-weights", action="store_true", help="Use tiled weights for the distributed decode inference path")
     parser.add_argument("--precision", choices=["bf16", "nvfp4"], required=True)
     parser.add_argument("--hidden", type=int, default=512)
     parser.add_argument("--intermediate", type=int, default=256)
     parser.add_argument("--experts", type=int, default=64)
     parser.add_argument("--top-k", type=int, default=4)
     args = parser.parse_args()
-    if args.tiled_weights and not args.decode_only:
-        parser.error("--tiled-weights requires --decode-only")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device)
@@ -105,13 +102,12 @@ def main():
                 assert child.buffer.layout.sf_ring == 8 * child.buffer.layout.ring
         return rt
 
-    def pack(weights, training, tiled=False):
-        if training:
-            return None
+    def pack(weights, rt):
+        if rt.training:
+            return rt.prepare_training_weights(*weights)
         if args.precision == "nvfp4":
-            return prepare_nvfp4_weights(*weights, tiled=tiled)
-        if tiled:
-            return prepare_bf16_weights(*weights)
+            return prepare_nvfp4_weights(*weights)
+        return prepare_bf16_weights(*weights)
 
     anchors = batch(128, h, e, k, device)
     anchors[1][0] = 3
@@ -121,7 +117,7 @@ def main():
     reference = {}
     for training in (False, True):
         rt = runtime(single, anchor_count, training)
-        result = forward(rt, anchors, weights, pack(weights, training))
+        result = forward(rt, anchors, weights, pack(weights, rt))
         reference[training] = (result.output if training else result).clone()
         assert (
             torch.isfinite(reference[training]).all()
@@ -143,7 +139,7 @@ def main():
         tiles = []
         for training in (False, True):
             rt = runtime(world, capacity, training)
-            packed = pack(local_weights, training, args.tiled_weights)
+            packed = pack(local_weights, rt)
             for j, total in enumerate(lengths):
                 torch.manual_seed(3029 + total)
                 n = total // ep
@@ -163,8 +159,8 @@ def main():
                     other = tuple(
                         v.flip([0])[: max(1, n // 2)].contiguous() for v in data
                     )
-                    rt.backward(forward(rt, other, local_weights, None), other[3])
-                    again = rt.backward(forward(rt, data, local_weights, None), data[3])
+                    rt.backward(forward(rt, other, local_weights, packed), other[3])
+                    again = rt.backward(forward(rt, data, local_weights, packed), data[3])
                     for col, (a, b) in enumerate(zip(grads, again, strict=True), 2):
                         assert torch.isfinite(a).all() and torch.isfinite(b).all()
                         diffs[j, col] = different_bits(a, b)

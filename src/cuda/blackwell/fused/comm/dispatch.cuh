@@ -38,20 +38,23 @@ CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const
         }
     };
 
-    // Count experts' tokens
-    read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
-       atomicAdd_block(counts + expert_idx, 1);
-    });
-    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+    // Stable source ordinals already index the complete expert directory.
+    if constexpr (!kSave) {
+        // Count experts' tokens
+        read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
+           atomicAdd_block(counts + expert_idx, 1);
+        });
+        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
-    // Get SM offset (~6.5 us)
-    #pragma unroll
-    for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
-        const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(counts[i]);
-        counts[i] = static_cast<uint32_t>(
-            ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+        // Get SM offset (~6.5 us)
+        #pragma unroll
+        for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
+            const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(counts[i]);
+            counts[i] = static_cast<uint32_t>(
+                ptx::atomic_add(workspace.get_expert_send_count_ptr(i), send_value));
+        }
+        ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
     }
-    ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
 
     // Write source indices (~2 us with 512 tokens)
     read_topk_idx([&](const uint32_t& token_topk_idx, const int& expert_idx) {
@@ -74,7 +77,16 @@ CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const
         for (uint32_t i = thread_idx; i < kNumExperts; i += kNumDispatchThreads) {
             const auto dst_rank_idx = i / kNumExpertsPerRank;
             const auto dst_local_expert_idx = i % kNumExpertsPerRank;
-            const auto expert_status = *workspace.get_expert_send_count_ptr(i);
+            uint64_t expert_status;
+            if constexpr (kSave) {
+                const uint32_t n = checkpoint.source_bounds[i + 1] - checkpoint.source_bounds[i];
+                // The owner waits for kNumSMs contributions from every source,
+                // including sources with no routes. The grid barrier above
+                // already covers them all.
+                expert_status = (uint64_t{kNumSMs} << 32) | n;
+            } else {
+                expert_status = *workspace.get_expert_send_count_ptr(i);
+            }
             *sym_buffer.map(
                 workspace.get_expert_recv_count_ptr(sym_buffer.rank_idx, dst_local_expert_idx),
                 dst_rank_idx) = expert_status & 0xffffffff;

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -148,3 +151,19 @@ def write_result(path: Path, result: Mapping[str, Any]) -> None:
     temporary.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n",
                          encoding="utf-8")
     temporary.replace(path)
+
+
+def publish_profile(path, key, winners):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        profiles = json.loads(path.read_text()) if path.exists() else {}
+        profiles.setdefault(key, {}).update(
+            {str(n): config for n, config in winners.items()}
+        )
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False
+        ) as tmp:
+            json.dump(profiles, tmp, indent=2, sort_keys=True)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
