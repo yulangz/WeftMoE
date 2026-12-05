@@ -397,3 +397,35 @@ Flash 8K 完整 BWD 相对整卡的配对变化 95% bootstrap 区间为 [−2.45
 | 完整训练 FWD，稳定编号相对仅计数并原子领取多用的时间（ms） | 0.093 | 0.416 |
 
 两种槽位策略都保存 X、gate/up、路由权重和来源。源端准备以 CUDA Graph 测量，取最慢 rank。目录写入用 GPU 计时器包围同一写入循环，取各 rank 的 CTA 中位数再取 rank 中位数。端到端测 24 批不同路由，正反顺序各跑一轮，每次取最慢 rank，再按路由计算配对差值。仅切换槽位分配的配对差值 95% bootstrap 区间分别为 [−0.004, 0.063] 和 [−0.265, 0.443] ms。32K 消除重复计数的端到端变化也在波动范围内。原子领取仅用于诊断，训练采用稳定编号。[逐样本数据](../benchmarks/sm100/flash-bf16-slot-assignment.csv)
+
+## Blockwise FP8
+
+8 张 B300（SM103，148 SM/卡），EP8、NVLink。CUDA 13.4、PyTorch 2.13.0+cu130、Triton 3.7.1、NCCL 2.31.2。每格为单层 routed MoE 的毫秒数。每次取最慢 rank，预热 4 次后取 9 次的中位数。相同形状复用相同路由。输入为 BF16，FP8 激活在线量化，权重已准备，dW 输出为 BF16。FWD 保存反向所需状态，BWD 使用单独准备的 tape。
+
+| 模型 | tokens/rank | 双 die 亲和 | BF16 FWD | FP8 FWD | BF16 BWD | FP8 BWD |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | 256 | 关 | 0.59 | 0.99 | 0.29 | 0.78 |
+| Qwen3.5-35B-A3B | 8,192 | 关 | 1.77 | 2.83 | 1.89 | 5.05 |
+| GLM-5.3-Flash | 8,192 | 关 | 3.66 | 9.37 | 6.65 | 21.17 |
+| GLM-5.3-Flash | 8,192 | 开 | 3.83 | 9.72 | 6.62 | 20.55 |
+| GLM-5.3-Flash | 16,384 | 关 | 6.52 | 16.39 | 12.88 | 39.47 |
+| GLM-5.3-Flash | 16,384 | 开 | 5.98 | 16.73 | 12.82 | 37.89 |
+
+这两组模型上，WeftMoE BF16 的前反向都快于当前 FP8。GLM 的双 die 亲和使 FP8 反向耗时降低约 3–4%，前向耗时增加约 2–4%。
+
+Qwen3.5-35B-A3B 使用 H2048、I512、E256、top-8。GLM-5.3-Flash 使用 H4096、I2048、E288、top-8。下表给出相同 Qwen 路由上的 Megatron BF16 训练与 WeftMoE eager prefill。
+
+| tokens/rank | Megatron FWD（all-to-all） | Megatron BWD（all-to-all） | BF16 prefill | FP8 prefill |
+| ---: | ---: | ---: | ---: | ---: |
+| 256 | 3.58 | 4.73 | 0.20 | 0.91 |
+| 8,192 | 3.88 | 5.04 | 1.29 | 2.74 |
+
+FP8 数值验证使用 H512、I256，从 128 到 8192 个全局 token 共六档。亲和开关两种设置下，固定 token 的 EP1 训练与 EP8 推理、EP1 推理与 EP8 训练输出逐位一致。EP8 重放的 dX、dGate、dW1、dW2 均逐位一致。
+
+[逐样本耗时和路由摘要](../benchmarks/sm100/block-fp8-results.csv)。将下例的 `--forward-only` 换成 `--backward-only` 即可测反向。GLM 使用 `--model flash --experts 288 --top-k 8`。
+
+```bash
+torchrun --standalone --nproc-per-node=8 benchmarks/sm100/torchrun_training.py \
+  --backend weft --precision fp8 --model qwen35b --tokens 256 8192 \
+  --token-std-fraction 0 --warmups 4 --samples 9 --forward-only
+```

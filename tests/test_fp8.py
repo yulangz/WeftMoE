@@ -8,13 +8,13 @@ import pytest
 import torch
 from benchmarks.fp8_validation import assert_diff
 
-from weftmoe.fp8 import (FP8Tensor, fp8_gemm, prepare_fp8_weights,
+from weftmoe.fp8 import (FP8Tensor, LocalFP8Weight, fp8_gemm, prepare_fp8_weights,
                          quantize_fp8, transpose_fp8_weight, _quantize_fp8_weight_pair)
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not os.environ.get("WEFTMOE_TENSOR_EXTENSION")
-    or torch.cuda.get_device_capability() != (9, 0),
-    reason="requires SM90 and the native tensor adapter")
+    not torch.cuda.is_available() or not (torch.cuda.get_device_capability() == (10, 3)
+    or (torch.cuda.get_device_capability() == (9, 0) and os.environ.get("WEFTMOE_TENSOR_EXTENSION"))),
+    reason="requires SM103 or an SM90 tensor adapter")
 
 
 def quant_reference(x, block_rows, transpose):
@@ -124,6 +124,8 @@ def test_weight_pair_unaligned_input(dtype):
 
 
 def test_weight_pair_native_validation():
+    if torch.cuda.get_device_capability() == (10, 3):
+        pytest.skip("SM90 extension API")
     from weftmoe.runtime import _extension
     x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
     row, column = _quantize_fp8_weight_pair(x)
@@ -189,11 +191,17 @@ def test_weight_preparation_and_versions():
     original.validate_parameters(w1, w2)
     with pytest.raises(ValueError, match="different parameters"):
         original.validate_parameters(w1.clone(), w2)
-    torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
+    if torch.cuda.get_device_capability() == (10, 3):
+        assert original.w1_t is original.w2_t is None
+        stored = sum(t.nbytes for t in original._tensors())
+        assert stored == sum(w.numel() + 4 * (w.numel() // (128 * 128)) for w in (w1, w2))
+    else:
+        torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
     # An imported checkpoint may use general FP32 dequantization scales.
-    scales = original.w1.scales * 1.25
-    imported_w1 = FP8Tensor(original.w1.data, scales, original.w1.shape, 128)
-    imported = prepare_fp8_weights(imported_w1, original.w2, version=8)
+    row1, row2 = (w.canonical() if isinstance(w, LocalFP8Weight) else w for w in (original.w1, original.w2))
+    scales = row1.scales * 1.25
+    imported_w1 = FP8Tensor(row1.data, scales, row1.shape, 128)
+    imported = prepare_fp8_weights(imported_w1, row2, version=8)
     scales.zero_()
     imported.wait(training=True)  # importing owns a snapshot
     assert (imported.w1.scales > 0).all()
@@ -201,8 +209,11 @@ def test_weight_preparation_and_versions():
     with pytest.raises(RuntimeError, match="modified"):
         original.wait()
     inference = prepare_fp8_weights(w1, w2, training=False)
-    with pytest.raises(ValueError, match="training=True"):
+    if torch.cuda.get_device_capability() == (10, 3):
         inference.wait(training=True)
+    else:
+        with pytest.raises(ValueError, match="training=True"):
+            inference.wait(training=True)
     with torch.inference_mode():
         inference = prepare_fp8_weights(w1, w2, training=False)
         inference.wait()
@@ -242,7 +253,8 @@ def test_nonfinite_source_weight_propagates_nan_scale(bad):
     x[0, 0, 0] = bad
     weights = prepare_fp8_weights(x, x[:, :128].contiguous())
     for w in (weights.w1, weights.w2, weights.w1_t, weights.w2_t):
-        assert w.scales[0, 0, 0].isnan()
+        if w is not None:
+            assert w.scales[0, 0, 0].isnan()
 
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])

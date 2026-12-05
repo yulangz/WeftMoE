@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from weftmoe.blackwell import prepare_bf16_weights
 from weftmoe.blackwell_cutlass import tile_m as select_m
+from weftmoe.fp8 import LocalFP8Weight, prepare_fp8_weights
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime
 
@@ -31,6 +32,9 @@ def different_bits(actual, expected):
 
 def forward(runtime, data, weights, packed):
     x, routes, gates, _ = data
+    if runtime.precision == "fp8":
+        tape = runtime.forward_fp8(x, routes, gates, packed, weight_grad_dtype=torch.bfloat16)
+        return tape if runtime.training else tape.output
     if runtime.training:
         return runtime.forward(x, routes, gates, *packed)
     if runtime.precision == "nvfp4":
@@ -39,6 +43,8 @@ def forward(runtime, data, weights, packed):
 
 
 def tile_m(runtime, rows):
+    if runtime.precision == "fp8":
+        return 128
     window = getattr(runtime.native, "windows", [runtime.native])[0]
     buf = window.buffer
     if buf.decode_capacity and rows in buf.decode_tuning:
@@ -55,7 +61,7 @@ def tile_m(runtime, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decode-only", action="store_true", help="Compare single-node decode inference against training")
-    parser.add_argument("--precision", choices=["bf16", "nvfp4"], required=True)
+    parser.add_argument("--precision", choices=["bf16", "nvfp4", "fp8"], required=True)
     parser.add_argument("--hidden", type=int, default=512)
     parser.add_argument("--intermediate", type=int, default=256)
     parser.add_argument("--experts", type=int, default=64)
@@ -90,6 +96,8 @@ def main():
             batch_invariant=True,
             decode_only=args.decode_only and not training and group.size() > 1,
         )
+        if args.precision == "fp8":
+            return rt
         if args.decode_only and not training and group.size() > 1:
             assert rt.native.buffer.decode_capacity, "This test requires the single-node SM103 decode path"
         windows = getattr(rt.native, "windows", ())
@@ -103,6 +111,13 @@ def main():
         return rt
 
     def pack(weights, rt):
+        if args.precision == "fp8":
+            packed = prepare_fp8_weights(*weights, training=rt.training)
+            if rt.training:
+                return packed
+            # Serving receives canonical FP8 bytes/scales from training over AWEX.
+            wire = [w.canonical() if isinstance(w, LocalFP8Weight) else w for w in (packed.w1, packed.w2)]
+            return prepare_fp8_weights(*wire, training=False)
         if rt.training:
             return rt.prepare_training_weights(*weights)
         if args.precision == "nvfp4":
@@ -112,6 +127,8 @@ def main():
     anchors = batch(128, h, e, k, device)
     anchors[1][0] = 3
     anchors[1][1] = -1
+    if args.precision == "fp8":
+        anchors[1][1, 0] = e + 1
     anchors[2][2] = 0
     anchor_count = len(anchors[0])
     reference = {}

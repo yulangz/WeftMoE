@@ -285,7 +285,11 @@ def main():
             adapter.fp8_weights.clear()
         actual = run(x)
         if adapter.fp8:
-            assert adapter.runtime.native.usage()['fp8_weight_cache_entries'] == len(model)
+            if torch.cuda.get_device_capability() == (10, 3):
+                assert len(adapter.fp8_weights) == len(model)
+                assert all(w.w1_t is w.w2_t is None for _, w in adapter.fp8_weights.values())
+            else:
+                assert adapter.runtime.native.usage()['fp8_weight_cache_entries'] == len(model)
         if recompute:
             adapter.runtime.drain()
             # The initial no-grad pass must not leave backward tapes alive.
@@ -344,7 +348,7 @@ def main():
                     for want, got in zip(halves, manager.weights[layer][kind].halves):
                         assert torch.equal(want.reshape_as(got[expert]).cpu(), got[expert].cpu())
         if primary and adapter.fp8:
-            from weftmoe.fp8 import _quantize_fp8_weight_pair
+            from weftmoe.fp8 import LocalFP8Weight, _quantize_fp8_weight_pair
             adapter.master_weights._drain()
             for layer in model:
                 weights = adapter.fp8_weights[layer][1]
@@ -355,6 +359,11 @@ def main():
                     row, col = _quantize_fp8_weight_pair(master)
                     actual_pair = ((weights.w1, weights.w1_t), (weights.w2, weights.w2_t))[kind]
                     for expected_q, actual_q in zip((row, col), actual_pair):
+                        if actual_q is None:
+                            assert torch.cuda.get_device_capability() == (10, 3) and expected_q is col
+                            continue
+                        if isinstance(actual_q, LocalFP8Weight):
+                            actual_q = actual_q.canonical()
                         assert torch.equal(expected_q.data.view(torch.uint8), actual_q.data[0].view(torch.uint8))
                         assert torch.equal(expected_q.scales, actual_q.scales[0])
         runtime = adapter.runtime
@@ -415,7 +424,7 @@ def main():
         manager = adapter._masters
 
         def compute_tensors(weights):
-            return [t for w in weights for t in (w.halves if manager.die_local else (w.data, w.scales))]
+            return [t for w in weights for t in (w.halves if manager.die_local else w.tensors())]
 
         saved_weights = {layer: [t.cpu().clone() for t in compute_tensors(weights)]
                          for layer, weights in manager.weights.items()}

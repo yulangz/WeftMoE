@@ -33,6 +33,7 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     manager.master_weights = None
     manager._optimizer_hook = None
     manager.fp8_weights = {}
+    manager.nvfp4_weights = {}
     manager.packed = {}
     manager.weight_version = 0
     manager.get_runtime = lambda layer: SimpleNamespace(
@@ -79,6 +80,7 @@ def test_close_does_not_discard_materialized_parameters(monkeypatch):
     manager.session = object()
     manager.packed = {}
     manager.fp8_weights = {}
+    manager.nvfp4_weights = {}
     manager._optimizer_hook = None
 
     def materialize():
@@ -163,7 +165,8 @@ def test_master_publish_waits_for_all_writer_streams(monkeypatch):
     assert not master.writer_streams
 
 
-@requires_sm90_fp8
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 3)),
+                    reason="requires FP8 storage on SM90 or SM103")
 @pytest.mark.parametrize("discard", [False, True])
 @pytest.mark.parametrize("already_offloaded", [False, True])
 def test_sglang_offload_preserves_or_requires_full_update(

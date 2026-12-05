@@ -108,7 +108,7 @@ class MegatronAdapter:
     def prepare(self):
         """Validate and allocate the communication context before rollout starts."""
         runtime = self.get_runtime(self.layers[0])
-        if runtime.die_affinity and self._masters is None and self._optimizer_hook is not None:
+        if not self.fp8 and runtime.die_affinity and self._masters is None and self._optimizer_hook is not None:
             self._publish_resident()
 
     @staticmethod
@@ -223,7 +223,7 @@ class MegatronAdapter:
         else:
             self.fp8_weights.clear()
             self.nvfp4_weights.clear()
-            if (self._optimizer_hook is not None and self.runtime is not None
+            if (not self.fp8 and self._optimizer_hook is not None and self.runtime is not None
                     and self.runtime.die_affinity):
                 self._publish_resident()
 

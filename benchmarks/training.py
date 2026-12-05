@@ -5,7 +5,7 @@ Input preparation is untimed. This exercises changing communication sizes, not
 a full training step: expert weights are fixed and there is no optimizer.
 Forward-only retains X/GU until device completion and reports both cache-ready
 and release-inclusive wall time. Default training timing includes weight packing.
-FP8 prepares fixed weights (fused quantization plus W/W.T output) before timing;
+FP8 prepares fixed quantized weights before timing;
 source activation quantization remains inside the measured FWD/BWD calls.
 Backward-only prepares and synchronizes a fresh Forward tape outside timing;
 its cache-ready measurement ends with gradients live, before external release.
@@ -34,7 +34,7 @@ def main(*, blackwell=False):
         parser.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=True,
                             help="Pin the WeftMoE forward arithmetic across token counts and EP sizes")
         parser.add_argument("--backend", choices=("megatron", "weft"), default="megatron")
-        parser.add_argument("--precision", choices=("bf16", "fp4"), default="bf16")
+        parser.add_argument("--precision", choices=("bf16", "fp4", "fp8"), default="bf16")
     else:
         parser.add_argument("--backend", choices=("training", "megatron"), required=True)
         parser.set_defaults(precision="bf16")
@@ -103,13 +103,16 @@ def main(*, blackwell=False):
     training_defaults = training_parser.parse_args([]) if blackwell else None
     args = parser.parse_args(namespace=training_defaults)
     resolve_model(args)
+    if blackwell and args.precision == "fp8":
+        args.fp8 = True
+        args.weight_grad_dtype = "bf16"
     if args.precision == "fp4" and args.verify:
         parser.error("--verify uses strict BF16 parity thresholds")
     if args.prequantized_inputs and not args.fp8:
         parser.error("--prequantized-inputs requires --fp8")
     if args.weight_grad_dtype is not None and not args.fp8:
         parser.error("--weight-grad-dtype is an FP8 option; BF16 already returns BF16 dW")
-    if args.fp8 and (args.backend != "training" or args.prepared_weights):
+    if args.fp8 and (args.backend not in ("training", "weft") or args.prepared_weights):
         parser.error("--fp8 requires training without --prepared-weights")
     if args.backward_identity and (args.backend != "training" or not args.verify):
         parser.error("--backward-identity requires training --verify and an identity diagnostic build")
@@ -239,7 +242,7 @@ def main(*, blackwell=False):
                 group=dist.group.WORLD, experts=args.experts, top_k=args.top_k,
                 hidden=args.hidden, intermediate=args.intermediate, max_tokens=max_tokens,
                 max_rows=max_rows, training=True, max_saved=2,
-                precision="nvfp4" if args.precision == "fp4" else None,
+                precision=("nvfp4" if args.precision == "fp4" else "fp8" if blackwell and args.fp8 else None),
                 batch_invariant=args.batch_invariant if blackwell else True,
                 fp8_workspace=args.fp8 and os.environ.get("TEST_FP8_COMPACT", "1") == "1")
             if args.stream_ordered:
@@ -269,7 +272,7 @@ def main(*, blackwell=False):
 
                 runtime.backward = accumulate
         resident = getattr(runtime, "die_affinity", False)
-        forward_weights = (runtime.prepare_training_weights(w1, w2) if resident
+        forward_weights = (runtime.prepare_training_weights(w1, w2) if resident and not args.fp8
                            else (w1, w2))
         if args.verify:
             from benchmarks.training_reference import verify_step
@@ -371,7 +374,8 @@ def main(*, blackwell=False):
             # Backward consumes the native Forward handle. Inspect checkpoint
             # storage while the tape is still live, including BWD-only runs.
             if iteration == 0 and args.fp8 and getattr(tape, "saved_x_bytes", None) == 0:
-                checkpoint_layout = ("row FP8 X + row FP8 FC1 gate/up; BWD column conversion once"
+                checkpoint_layout = ("row FP8 X + BF16 FC1 gate/up" if blackwell else
+                                     "row FP8 X + row FP8 FC1 gate/up; BWD column conversion once"
                                      if hasattr(tape, "tensor_bytes")
                                      else "column FP8 X + BF16 FC1 gate/up (legacy)")
             if args.forward_only:
@@ -530,7 +534,7 @@ def main(*, blackwell=False):
                 weight_preparation_in_timing=(False if resident or args.fp8 or args.prepared_weights else
                                               True if args.precision == "fp4" and not args.backward_only
                                               else None),
-                fp8_weight_preparation=("fused_quantize_transpose" if args.fp8 else None),
+                fp8_weight_preparation=(("block_quantize" if blackwell else "fused_quantize_transpose") if args.fp8 else None),
                 cuda_trace_dir=str(args.cuda_trace_dir) if args.cuda_trace_dir else None,
                 stream_ordered=args.stream_ordered,
                 accumulate_main_grad=args.accumulate_main_grad,

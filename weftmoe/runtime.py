@@ -76,7 +76,7 @@ class TensorRuntime:
         from . import jit
         key = dict(gpu=torch.cuda.get_device_name(),
                    interconnect=interconnect or ("nvlink" if self.nodes == 1 else "nvlink+gin"),
-                   dtype="fp8" if fp8_workspace else "bfloat16", hidden=hidden,
+                   dtype="fp8" if self.precision == "fp8" else "bfloat16", hidden=hidden,
                    intermediate=intermediate, experts=experts, top_k=top_k,
                    nodes=self.nodes, gpus_per_node=self.world // self.nodes,
                    input_layout=input_layout,
@@ -99,12 +99,13 @@ class TensorRuntime:
                         raise ValueError("Die affinity requires SM103")
                     device = torch.cuda.current_device()
                     locality.mapping(device)
-                if use_decode:
+                if use_decode and self.precision != "fp8":
                     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
                     profile_key = decode_key(sms, self.world, experts, hidden, intermediate, top_k, self.precision,
                                              die_affinity=die_affinity)
                     decode_plan = load_decode_plan(profile_key, decode_plan)
-                native()
+                if self.precision != "fp8":
+                    native()
             except Exception as exc:
                 build_error = str(exc)
         self.die_affinity = die_affinity
@@ -122,11 +123,30 @@ class TensorRuntime:
         for _, error in requests:
             if error is not None:
                 raise ValueError(f"Blackwell preparation failed: {error}")
+        if decode_plan is not None and use_decode and self.precision == "fp8":
+            raise ValueError("SM103 block FP8 uses the common forward tile schedule")
         if decode_plan is not None and not use_decode:
             raise ValueError("decode_plan requires single-node SM103 decode inference")
         if nvfp4_scales is not None and self.precision != "nvfp4":
             raise ValueError("nvfp4_scales requires NVFP4 precision")
         if capability[0] == 10:
+            if self.precision == "fp8" and capability == (10, 3):
+                if input_layout != "dp":
+                    raise ValueError("SM103 FP8 requires DP-sharded inputs")
+                if (experts <= 0 or experts % self.world or not 1 <= top_k <= min(32, experts)
+                        or min(hidden, intermediate) <= 0 or hidden % 128 or intermediate % 128 or max_tokens < 0):
+                    raise ValueError("Unsupported FP8 expert shape or token capacity")
+                from .blackwell_fp8 import BlockFP8Runtime
+                self.fp8_workspace = True
+                args = (group, experts, top_k, hidden, intermediate, max_tokens,
+                        self.stream, training, max_saved, die_affinity)
+                if self.nodes == 1:
+                    self.native = BlockFP8Runtime(*args)
+                else:
+                    from .blackwell_fp8_gin import MultiNodeFP8Runtime
+                    self.native = MultiNodeFP8Runtime(*args, self.nodes)
+                self.compilation = None
+                return
             if self.precision not in ("bf16", "nvfp4") or fp8_workspace or input_layout != "dp":
                 raise ValueError("Blackwell requires DP-sharded BF16 or NVFP4")
             nvfp4 = self.precision == "nvfp4"
@@ -263,6 +283,9 @@ class TensorRuntime:
 
     def prepare_training_weights(self, w1, w2):
         """Publish canonical expert parameters for subsequent train/recompute calls."""
+        if self.precision == "fp8" and torch.cuda.get_device_capability(self.stream.device) == (10, 3):
+            from .fp8 import prepare_fp8_weights
+            return prepare_fp8_weights(w1, w2, training=self.training)
         if self.precision == "nvfp4":
             from .nvfp4 import prepare_training_weights
             scales = self.nvfp4_scales
@@ -379,7 +402,7 @@ class TensorRuntime:
                 raise ValueError(f"Expected contiguous CUDA {dtype} of shape {shape}")
         if (weights.w1.shape != (self.experts // self.world, 2 * self.intermediate, self.hidden)
                 or weights.w2.shape != (self.experts // self.world, self.hidden, self.intermediate)
-                or weights.w1.data.device != source.device):
+                or weights.w1.scales.device != source.device):
             raise ValueError("Prepared FP8 weights do not match runtime shape/device")
         # Native calls run on the preparation stream. Include preparation of
         # weights and caller-produced inputs in its dependency chain.
@@ -447,12 +470,16 @@ class TensorRuntime:
             raise TypeError("weights must be PreparedFP8Weights")
         if (weights.w1.shape != (self.experts // self.world, 2 * self.intermediate, self.hidden)
                 or weights.w2.shape != (self.experts // self.world, self.hidden, self.intermediate)
-                or weights.w1.data.device != source.device):
+                or weights.w1.scales.device != source.device):
             raise ValueError("Prepared FP8 weights do not match runtime")
         for value, dtype in ((routes, torch.int32), (gates, torch.float32)):
             if (value.shape != (source.shape[0], self.top_k) or value.dtype != dtype
                     or value.device != source.device or not value.is_contiguous()):
                 raise ValueError("Invalid inference routes/gates")
+        if self.precision == "fp8" and torch.cuda.get_device_capability(source.device) == (10, 3):
+            self.native.check_graph_inputs(layer, x, routes, gates, weights)
+            return self.forward_fp8(x, routes, gates, weights, synchronize=False,
+                                    retain_backward_state=False).output
         # A warmed native plan already owns completed weight preparation.
         # Outer capture must not add a dependency on the preparation stream.
         if torch.cuda.is_current_stream_capturing():
@@ -557,6 +584,12 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
     """Apply the fused operation, preserving router and expert autograd edges."""
     if torch.is_grad_enabled() and not runtime.training:
         raise ValueError("Autograd requires a runtime prepared with training=True")
+    if prepared_weights is not None:
+        from .fp8 import PreparedFP8Weights
+        if isinstance(prepared_weights, PreparedFP8Weights):
+            if fp8_weights is not None:
+                raise ValueError("Pass one prepared FP8 weight version")
+            fp8_weights = prepared_weights
     if fp8_weights is not None:
         return _MoEFP8.apply(runtime, x, routes, gates, w1, w2, fp8_weights)
     return _MoE.apply(runtime, x, routes, gates, w1, w2, prepared_weights)

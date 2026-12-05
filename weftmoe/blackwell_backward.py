@@ -15,11 +15,11 @@ class Tape:
 
 
 @triton.jit
-def _ordinals(Sorted, Permutation, Bounds, Dest, n, BLOCK: tl.constexpr):
+def _ordinals(Sorted, Permutation, Bounds, Dest, n, experts: tl.constexpr, BLOCK: tl.constexpr):
     j = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     expert = tl.load(Sorted + j, j < n, 0)
     slot = tl.load(Permutation + j, j < n, 0)
-    start = tl.load(Bounds + tl.maximum(0, expert))
+    start = tl.load(Bounds + tl.minimum(tl.maximum(0, expert), experts))
     tl.store(Dest + slot, j - start, j < n)
 
 
@@ -50,7 +50,7 @@ def _source_ordinals(routes, num_experts):
     bounds = torch.searchsorted(ids, experts, out_int32=True)
     ordinals = torch.empty_like(ids)
     if ids.numel():
-        _ordinals[(triton.cdiv(ids.numel(), 256),)](ids, permutation, bounds, ordinals, ids.numel(), 256)
+        _ordinals[(triton.cdiv(ids.numel(), 256),)](ids, permutation, bounds, ordinals, ids.numel(), num_experts, 256)
     return ordinals, bounds
 
 

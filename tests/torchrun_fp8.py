@@ -4,7 +4,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from weftmoe.fp8 import FP8Tensor, prepare_fp8_weights, quantize_fp8
+from weftmoe.fp8 import FP8Tensor, LocalFP8Weight, prepare_fp8_weights, quantize_fp8
 from weftmoe.runtime import TensorRuntime, moe
 from benchmarks.fp8_validation import global_diff, passes, limit_for
 
@@ -112,7 +112,11 @@ def main():
             probe = runtime.forward(x.detach(), local_routes, gates.detach(), w1.detach(), w2.detach())
             bf16_before = (probe.output, *runtime.backward(probe, dy))
         print(rank, "FP8_BEGIN", "skew", skew, flush=True)
-        y = moe(runtime, x, local_routes, gates, w1, w2, fp8_weights=local_weights)
+        if skew and torch.cuda.get_device_capability() == (10, 3):
+            weights_for_step = runtime.prepare_training_weights(w1, w2)
+            y = moe(runtime, x, local_routes, gates, w1, w2, prepared_weights=weights_for_step)
+        else:
+            y = moe(runtime, x, local_routes, gates, w1, w2, fp8_weights=local_weights)
         print(rank, "FP8_FORWARD_DONE", flush=True)
         y.backward(dy)
         print(rank, "FP8_BACKWARD_DONE", flush=True)
@@ -170,7 +174,7 @@ def main():
             data = storage[1:].view(value.shape)
             return FP8Tensor(data, value.scales, value.shape)
         bad_x, bad_dy = misaligned(qx), misaligned(qdy)
-        for entry in (runtime, runtime.native):
+        for entry in ((runtime, runtime.native) if len(x) else ()):
             try:
                 entry.forward_fp8(bad_x, local_routes, gates.detach(), local_weights)
             except (ValueError, RuntimeError) as error:
@@ -178,7 +182,7 @@ def main():
             else:
                 raise AssertionError("misaligned FP8 X was accepted")
         alignment_tape = runtime.forward_fp8(qx, local_routes, gates.detach(), local_weights)
-        for entry in (runtime, runtime.native):
+        for entry in ((runtime, runtime.native) if len(x) else ()):
             try:
                 entry.backward(alignment_tape, bad_dy)
             except (ValueError, RuntimeError) as error:
@@ -235,6 +239,8 @@ def main():
     # Imported checkpoint scales need not be powers of two; never silently
     # quantize these weights again. Exercise independent forward/transpose use.
     def imported(q, factor, local=False):
+        if isinstance(q, LocalFP8Weight):
+            q = q.canonical()
         data, scales = q.data, q.scales * factor
         if local:
             data, scales = data.chunk(world)[rank], scales.chunk(world)[rank]
