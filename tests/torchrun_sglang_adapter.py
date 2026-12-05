@@ -186,7 +186,10 @@ def main():
         model_runner = SimpleNamespace()
         with adapter._batch_phase(True):
             reference = layer(x, topk)
-            assert reference.count_nonzero()
+            nonzero = reference.count_nonzero()
+            if not dp_attention:
+                dist.all_reduce(nonzero)
+            assert nonzero.item()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = layer(x, topk)
@@ -328,6 +331,8 @@ def main():
         # The stock Triton reference below expects valid expert IDs.
         ids.clamp_min_(0)
         previous = layer(x, topk).clone()
+        if not dp_attention:
+            dist.all_reduce(previous)  # Replicated inputs can leave the last ranks with zero valid rows.
         if modern:
             # Exercise the installed SGLang updater with the real expert loader.
             # The first tensor is written before the second tensor fails.
@@ -371,11 +376,11 @@ def main():
             layer.w13_weight[:, :intermediate].copy_(reference_layer.w13_weight[:, :intermediate])
         eager = layer(x, topk)
         graph.replay()
-        assert not torch.equal(eager, previous)
         assert torch.equal(eager.view(torch.int16), captured.view(torch.int16))
         actual = eager.clone()
         if not dp_attention:
             dist.all_reduce(actual)
+        assert not torch.equal(actual, previous)
         check_output(actual, reference())
         print(rank, "SGLANG_SHARED_BF16_UPDATE_PASS", flush=True)
     # Keep the existing BF16 graph while AWEX updates weights in place.
