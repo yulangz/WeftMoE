@@ -17,6 +17,26 @@ pytestmark = pytest.mark.skipif(
     reason="requires SM103 or an SM90 tensor adapter")
 
 
+@pytest.mark.parametrize(("slots", "experts"), [(0, 1), (1, 1), (19, 7), (2048, 256), (4096, 288)])
+def test_sm103_short_source_ordinals(slots, experts):
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("B300 route planner")
+    import triton
+    from weftmoe.blackwell_backward import _source_ordinals
+    from weftmoe.blackwell_fp8 import _short_ordinals
+
+    ids = (torch.arange(slots, device="cuda", dtype=torch.int32) * 7 % (experts + 2)) - 1
+    if slots:
+        ids[-1] = 0
+    expected, bounds = _source_ordinals(ids, experts)
+    actual, counts = torch.empty_like(expected), torch.empty_like(bounds[:-1])
+    _short_ordinals[(1,)](ids, actual, counts, slots, experts,
+                          triton.next_power_of_2(max(2, slots)), triton.next_power_of_2(max(2, experts)))
+    valid = (ids >= 0) & (ids < experts)
+    assert torch.equal(actual[valid], expected[valid])
+    assert torch.equal(counts, bounds.diff())
+
+
 def test_sm103_route_offsets_across_expert_tiles():
     if torch.cuda.get_device_capability() != (10, 3):
         pytest.skip("B300 route planner")
@@ -29,8 +49,13 @@ def test_sm103_route_offsets_across_expert_tiles():
     expected = extent.cumsum(1, dtype=torch.int32)
     starts, prefix = torch.empty((2, world, owned), device="cuda", dtype=torch.int32).unbind()
     ends = torch.empty_like(starts[0])
+    pointers = torch.tensor([row.data_ptr() for row in counts], device="cuda")
     for rank in range(world):
-        _plan_routes[(world,)](counts, starts, prefix, ends, rank, owned, world, 4, 128)
+        origins = torch.full((int(expected[rank, -1]),), 42, device="cuda", dtype=torch.int32)
+        _plan_routes[(world,)](pointers, starts, prefix, ends, origins, rank, owned, world, 4, 128)
+        expert = torch.searchsorted(expected[rank], torch.arange(len(origins), device="cuda"), right=True)
+        offset = torch.arange(len(origins), device="cuda") - starts[rank, expert]
+        assert torch.equal(origins == -1, offset >= counts[:, rank].sum(0)[expert])
         assert torch.equal(starts, expected - extent)
         assert torch.equal(prefix, counts[:rank].sum(0, dtype=torch.int32))
         assert torch.equal(ends, expected[rank])
@@ -218,9 +243,12 @@ def test_weight_preparation_and_versions():
         torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
     # An imported checkpoint may use general FP32 dequantization scales.
     row1, row2 = (w.canonical() if isinstance(w, LocalFP8Weight) else w for w in (original.w1, original.w2))
+    if torch.cuda.get_device_capability() == (10, 3):
+        assert prepare_fp8_weights(row1, row2)._power2
     scales = row1.scales * 1.25
     imported_w1 = FP8Tensor(row1.data, scales, row1.shape, 128)
     imported = prepare_fp8_weights(imported_w1, row2, version=8)
+    assert not imported._power2
     scales.zero_()
     imported.wait(training=True)  # importing owns a snapshot
     assert (imported.w1.scales > 0).all()

@@ -8,7 +8,6 @@ and the BF16 gate/up values needed to reproduce the forward SwiGLU.
 import weakref
 
 import torch
-import torch.distributed as dist
 import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
@@ -135,17 +134,39 @@ def diagnostic_gemm(a, b, out, accumulate):
 
 
 @triton.jit
+def _max_slot(left, right):
+    return tl.maximum(left, right)
+
+
+@triton.jit
+def _short_ordinals(Ids, Ord, Counts, slots, E: tl.constexpr, B: tl.constexpr, BE: tl.constexpr):
+    pos = tl.arange(0, B)
+    ids = tl.load(Ids + pos, pos < slots, -1)
+    ids = tl.where((ids >= 0) & (ids < E), ids, E).to(tl.int32)
+    e = tl.arange(0, BE)
+    tl.store(Counts + e, tl.histogram(ids, BE, mask=ids < E), e < E)
+    # The unique source slot is the tie-breaker for the expert-local row number.
+    key = tl.sort(ids * B + pos)
+    expert = key // B
+    prev = tl.gather(expert, tl.maximum(pos - 1, 0), 0)
+    start = tl.associative_scan(tl.where(expert != prev, pos, 0), 0, _max_slot)
+    tl.store(Ord + key % B, pos - start, key % B < slots)
+
+
+@triton.jit
 def _plan_routes(
-    Counts, Starts, Prefix, Ends, rank, OWN: tl.constexpr, W: tl.constexpr, BW: tl.constexpr, BE: tl.constexpr
+    CountPtrs, Starts, Prefix, Ends, Origins, rank,
+    OWN: tl.constexpr, W: tl.constexpr, BW: tl.constexpr, BE: tl.constexpr,
 ):
     owner = tl.program_id(0)
     src = tl.arange(0, BW)
+    counts = tl.load(CountPtrs + src, src < W, 0).to(tl.pointer_type(tl.int32))
     offset = 0
     for first in range(0, OWN, BE):
         e = first + tl.arange(0, BE)
         expert = owner * OWN + e
         rows = tl.load(
-            Counts + src[:, None] * (W * OWN) + expert[None, :], (src[:, None] < W) & (e[None, :] < OWN), 0
+            counts[:, None] + expert[None, :], (src[:, None] < W) & (e[None, :] < OWN), 0
         )
         total = tl.sum(rows, 0)
         padded = tl.cdiv(total, 128) * 128
@@ -154,6 +175,9 @@ def _plan_routes(
         tl.store(Prefix + expert, tl.sum(tl.where(src[:, None] < rank, rows, 0), 0), e < OWN)
         if owner == rank:
             tl.store(Ends + e, ends, e < OWN)
+            # Live slots are written by their source. Only the last incomplete panel needs clearing.
+            tail = ends[:, None] - padded[:, None] + total[:, None] + tl.arange(0, 128)[None, :]
+            tl.store(Origins + tail, -1, (e[:, None] < OWN) & (tail < ends[:, None]))
         offset += tl.sum(padded, 0)
 
 
@@ -177,6 +201,20 @@ def _route(
     peer = tl.load(Peers + e // OWN, live, 0)
     row = tl.load(Start + e, live, 0) + tl.load(Prefix + e, live, 0) + tl.load(Ord + i, i < slots, 0)
     tl.store((peer + ORIGIN).to(tl.pointer_type(tl.int32)) + row, SOURCE + i, live)
+
+
+@triton.jit
+def _panel_experts(Ends, Experts, blocks, E: tl.constexpr, B: tl.constexpr):
+    panel = tl.program_id(0) * B + tl.arange(0, B)
+    # Upper bound in the local expert ends, including empty experts.
+    lo = tl.full((B,), 0, tl.int32)
+    hi = tl.full((B,), E, tl.int32)
+    for _ in tl.static_range(E.bit_length()):
+        mid = (lo + hi) // 2
+        advance = tl.load(Ends + mid, mid < E, 2147483647) <= panel * 128
+        lo = tl.where(advance, mid + 1, lo)
+        hi = tl.where(advance, hi, mid)
+    tl.store(Experts + panel, tl.minimum(lo, E - 1), panel < blocks)
 
 
 @triton.jit
@@ -248,9 +286,18 @@ def _mm(
     if PAIR:
         up = tl.full((128, 128), 0, tl.float32)
     base_col = tl.min(n, 0)
-    # Each TMA tile is exactly one quantization group. Keep the accumulator in TMEM.
+    # One logical row of weight scales covers this output tile across all K blocks.
+    nk: tl.constexpr = 1 << (K // 128 - 1).bit_length()
+    groups = tl.arange(0, nk)
+    if TRANS:
+        scales = tl.load(sw + groups * (N // 128) + base_col // 128, groups < K // 128, 1)
+    else:
+        scales = tl.load(sw + base_col // 128 * (K // 128) + groups, groups < K // 128, 1)
+        if PAIR:
+            up_scales = tl.load(sw + (base_col + N // 2) // 128 * (K // 128) + groups, groups < K // 128, 1)
     for b in tl.range(K // 128, num_stages=3):
-        sa = tl.load(SA + r.to(tl.int64) * (K // 128) + b, cache_modifier=".cg")
+        # A panel stores the 128 token scales for each K block contiguously.
+        sa = tl.load(SA + row.to(tl.int64) * (K // 128) + b * 128 + r % 128, cache_modifier=".cg")
         if POWER2:
             a = A.load([row, b * 128])
         # FC1 gate/up share the same activation tile, with independent weight scales.
@@ -258,12 +305,10 @@ def _mm(
             col = base_col + half * (N // 2)
             if half == 0:
                 previous = acc
+                scale = tl.sum(tl.gather(scales, tl.full((1,), b, tl.int32), 0), 0)
             else:
                 previous = up
-            if TRANS:
-                scale = tl.load(sw + b * (N // 128) + col // 128)
-            else:
-                scale = tl.load(sw + (col // 128) * (K // 128) + b)
+                scale = tl.sum(tl.gather(up_scales, tl.full((1,), b, tl.int32), 0), 0)
             # Locally quantized weights have a power-of-two scale. Imported
             # checkpoints may have an arbitrary FP32 multiplier per block.
             bits = scale.to(tl.uint32, bitcast=True)
@@ -303,15 +348,20 @@ def _mm(
 
 @triton.jit
 def _row_quant(x):
-    sf, inverse = _scale(tl.max(x.to(tl.uint32, bitcast=True) & 0x7FFFFFFF, 1))
-    return (x * inverse[:, None]).to(tl.float8e4nv), sf
+    # BF16 magnitudes have the same exponent field as FP32. Widen only the maximum.
+    if x.dtype == tl.bfloat16:
+        amax = tl.max(x.to(tl.uint16, bitcast=True) & 0x7FFF, 1).to(tl.uint32) << 16
+    else:
+        amax = tl.max(x.to(tl.uint32, bitcast=True) & 0x7FFFFFFF, 1)
+    sf, inverse = _scale(amax)
+    return (x.to(tl.float32) * inverse[:, None]).to(tl.float8e4nv), sf
 
 
 @triton.jit
 def _store_rows(Q, SF, r, n, x, N: tl.constexpr):
     data, s = _row_quant(x)
     tl.store(Q + r[:, None].to(tl.int64) * N + n[None, :], data)
-    tl.store(SF + r * (N // 128) + tl.min(n, 0) // 128, s)
+    tl.store(SF + (r // 128).to(tl.int64) * N + tl.min(n, 0) + r % 128, s)
 
 
 @triton.jit
@@ -327,7 +377,7 @@ def _swiglu(a, b, gate):
     sig = tl.sigmoid(a)
     silu = a * sig
     raw = silu * b
-    return sig, silu, raw, (raw * gate[:, None]).to(tl.bfloat16).to(tl.float32)
+    return raw, (raw * gate[:, None]).to(tl.bfloat16)
 
 
 @triton.jit
@@ -428,36 +478,41 @@ def _expert_tiles(
         Blocks = tl.load(Ends + E - 1) // 128
     grid_size = tl.num_programs(0)
     ij = tl.arange(0, 128)
-    nmath = Blocks * (first + second)
-    # Pull compact row packets over NVLink. Publish each M128 panel when
-    # every channel block is resident. In BWD, the same loads feed dW's
-    # separate per-channel, 128-token quantization.
-    pulls = Blocks * second
+    # Pull several adjacent cache lines from each remote row. BWD retains all
+    # 128 rows together for its independent columnwise quantization.
+    R: tl.constexpr = 128 if BACK else 32
+    preferred_groups: tl.constexpr = 2 if BACK else 4
+    G: tl.constexpr = preferred_groups if second % preferred_groups == 0 else 1
+    per_panel: tl.constexpr = (128 // R) * (second // G)
+    pulls = Blocks * per_panel
     for ticket in range(tl.program_id(0), pulls, grid_size):
-        m = ticket // second
-        r = m * 128 + ij
-        n = ticket % second * 128 + ij
+        m = ticket // per_panel
+        r = m * 128 + (ticket % per_panel) // (second // G) * R + tl.arange(0, R)
+        ch = ticket % (second // G) * G
+        n = ch * 128 + tl.arange(0, G * 128)
         orig = tl.load(Origins + r)
         peer = tl.load(Peers + tl.maximum(orig, 0) // CAP)
         slot = tl.maximum(orig, 0) % CAP
         tok = slot // TOP
         src = peer.to(tl.pointer_type(tl.uint8)) + tok.to(tl.int64) * H
         data = tl.load(src[:, None] + n[None, :], orig[:, None] >= 0, 0).to(tl.float8e4nv, bitcast=True)
-        sf = tl.load(
-            (peer + SF_OFF).to(tl.pointer_type(tl.float32)) + tok * second + ticket % second, orig >= 0, 1.0
-        )
+        k = ch + tl.arange(0, G)
+        scale_ptr = (peer + SF_OFF).to(tl.pointer_type(tl.float32)) + tok.to(tl.int64) * second
+        sf = tl.load(scale_ptr[:, None] + k[None, :], orig[:, None] >= 0, 1.0)
         off = r[:, None].to(tl.int64) * H + n[None, :]
-        idx = r * second + ticket % second
+        idx = (m.to(tl.int64) * second + k[None, :]) * 128 + r[:, None] % 128
         if BACK:
             tl.store(DY + off, data)
             tl.store(SDY + idx, sf)
-            _store_cols(DYT, SDYT, m, n, data.to(tl.float32) * sf[:, None], H)
-            x = tl.load(X + off).to(tl.float32) * tl.load(SX + idx)[:, None]
+            d = (data.to(tl.float32).reshape(R, G, 128) * sf[:, :, None]).reshape(R, G * 128)
+            _store_cols(DYT, SDYT, m, n, d, H)
+            x = tl.load(X + off).to(tl.float32).reshape(R, G, 128)
+            x = (x * tl.load(SX + idx)[:, :, None]).reshape(R, G * 128)
             _store_cols(XT, SXT, m, n, x, H)
         else:
             tl.store(X + off, data)
             tl.store(SX + idx, sf)
-            if ticket % second == 0:
+            if ch == 0:
                 g = tl.load((peer + G_OFF).to(tl.pointer_type(tl.float32)) + slot, orig >= 0, 0.0)
                 tl.store(Gate + r, g)
         _async_fence()
@@ -503,7 +558,7 @@ def _expert_tiles(
             r = m * 128 + ij
             n = idx % first * 128 + ij
             e = tl.load(Experts + m)
-            _wait(Ready + Blocks + m, second)
+            _wait(Ready + Blocks + m, per_panel)
             g = tl.load(Gate + r, cache_modifier=".cg")
             aboff = r[:, None].to(tl.int64) * (2 * INTER) + n[None, :]
             if BACK:
@@ -512,8 +567,26 @@ def _expert_tiles(
                     .to(tl.bfloat16)
                     .to(tl.float32)
                 )
-                a = tl.load(AB + aboff).to(tl.float32)
-                b = tl.load(AB + aboff + INTER).to(tl.float32)
+                # Finish one quantized output before producing the next. Keeping U,
+                # dGate, dA and dB live together spills full M128/N128 tiles.
+                for part in tl.range(3, loop_unroll_factor=1):
+                    a = tl.load(AB + aboff, volatile=True).to(tl.float32)
+                    if part == 0:
+                        b = tl.load(AB + aboff + INTER, volatile=True).to(tl.float32)
+                        raw, u = _swiglu(a, b, g)
+                        _store_cols(UT, SUT, m, n, u, INTER)
+                        tl.store(Partial + r * (INTER // 128) + idx % first, tl.sum(du * raw, 1))
+                    else:
+                        sig = tl.sigmoid(a)
+                        if part == 1:
+                            b = tl.load(AB + aboff + INTER, volatile=True).to(tl.float32)
+                            value = (du * g[:, None] * b) * (sig * (1.0 + a * (1.0 - sig)))
+                        else:
+                            value = du * g[:, None] * (a * sig)
+                        value = value.to(tl.bfloat16)
+                        col = n + (part - 1) * INTER
+                        _store_rows(Mid, SMid, r, col, value, 2 * INTER)
+                        _store_cols(DAT, SDAT, m, col, value, 2 * INTER)
             else:
                 a, b = _mm(X, FirstA, SX, fc1, e, r, n, 2 * INTER, H, False, True, POWER2, True)
                 a = a.to(tl.bfloat16).to(tl.float32)
@@ -521,18 +594,8 @@ def _expert_tiles(
                 if SAVE:
                     tl.store(AB + aboff, a)
                     tl.store(AB + aboff + INTER, b)
-            sig, silu, raw, u = _swiglu(a, b, g)
-            if BACK:
-                da = ((du * g[:, None] * b) * (sig * (1.0 + a * (1.0 - sig)))).to(tl.bfloat16).to(tl.float32)
-                db = (du * g[:, None] * silu).to(tl.bfloat16).to(tl.float32)
-                _store_rows(Mid, SMid, r, n, da, 2 * INTER)
-                _store_rows(Mid, SMid, r, n + INTER, db, 2 * INTER)
-                _store_cols(DAT, SDAT, m, n, da, 2 * INTER)
-                _store_cols(DAT, SDAT, m, n + INTER, db, 2 * INTER)
-                _store_cols(UT, SUT, m, n, u, INTER)
-                tl.store(Partial + r * (INTER // 128) + idx % first, tl.sum(du * raw, 1))
-            else:
-                _store_rows(Mid, SMid, r, n, u, INTER)
+                _, u = _swiglu(a, b, g)
+                _store_rows(Mid, SMid, r, n, u.to(tl.float32), INTER)
             _async_fence()
             tl.debug_barrier()
             tl.atomic_add(Ready + m, 1, sem="acq_rel", scope="gpu")
@@ -596,21 +659,29 @@ def _expert_tiles(
                     512,
                 )
     if BACK:
-        # Continue the same raster with dW2 then dW1. Each dW waits only for
-        # the producer rows contributing to its expert's K reduction.
+        # CTAs returning from combine join the dW2 -> dW1 queue. Each tile owns
+        # its full K reduction, so work stealing cannot change accumulation order.
         ntwo: tl.constexpr = (H // 128) * (INTER // _dw_cols(INTER))
         none: tl.constexpr = (2 * INTER // 128) * (H // _dw_cols(H))
-        start = (tl.program_id(0) - (pulls + nmath) % grid_size + grid_size) % grid_size
-        for task in range(start, E * (ntwo + none), grid_size):
-            if task < E * ntwo:
-                e = task // ntwo
-                _dw_tile(DYT, SDYT, UT, SUT, Ends, DW2, Ready + 2 * Blocks, e, task % ntwo, H, INTER, first)
-            else:
-                idx = task - E * ntwo
-                e = idx // none
-                _dw_tile(
-                    DAT, SDAT, XT, SXT, Ends, DW1, Ready + 2 * Blocks, e, idx % none, 2 * INTER, H, first
-                )
+        chunk: tl.constexpr = 4
+        cursor = Ready + 2 * Blocks + E + 4
+        offset = tl.atomic_add(cursor, chunk, sem="relaxed")
+        while offset < E * (ntwo + none):
+            for task in range(offset, tl.minimum(offset + chunk, E * (ntwo + none))):
+                if task < E * ntwo:
+                    e = task // ntwo
+                    _dw_tile(
+                        DYT, SDYT, UT, SUT, Ends, DW2, Ready + 2 * Blocks,
+                        e, task % ntwo, H, INTER, first,
+                    )
+                else:
+                    idx = task - E * ntwo
+                    e = idx // none
+                    _dw_tile(
+                        DAT, SDAT, XT, SXT, Ends, DW1, Ready + 2 * Blocks,
+                        e, idx % none, 2 * INTER, H, first,
+                    )
+            offset = tl.atomic_add(cursor, chunk, sem="relaxed")
 
 
 @triton.jit
@@ -747,38 +818,48 @@ class BlockFP8Runtime:
         device = stream.device
         allocator = symm if self.world > 1 else torch
         self.flag = self.dg + slots * 4
-        self.buffer = allocator.empty(self.flag + self.world * 4, dtype=torch.uint8, device=device)
+        counts_offset = self.flag + self.world * 4
+        self.buffer = allocator.empty(counts_offset + experts * 4, dtype=torch.uint8, device=device)
         self.handle = symm.rendezvous(self.buffer, group=group) if self.world > 1 else None
         self.peers = torch.tensor(
             self.handle.buffer_ptrs if self.handle else [self.buffer.data_ptr()],
             dtype=torch.int64,
             device=device,
         )
+        self.count_ptrs = self.peers + counts_offset
+        self.local_counts = self.buffer[counts_offset:].view(torch.int32)
         self.origins = self.buffer[self.origin : self.origin + self.max_rows * 4].view(torch.int32)
 
     def barrier(self):
         if self.handle is not None:
             self.handle.barrier()
 
-    def route(self, routes):
-        ordinals, bounds = _source_ordinals(routes, self.experts)
-        counts = torch.empty((self.world, self.experts), device=routes.device, dtype=torch.int32)
-        dist.all_gather_into_tensor(counts.view(-1), bounds.diff(), group=self.group)
+    def route(self, routes, save):
+        slots = routes.numel()
+        if max(slots, self.experts) <= 4096:
+            ordinals = torch.empty(slots, dtype=torch.int32, device=routes.device)
+            _short_ordinals[(1,)](
+                routes, ordinals, self.local_counts, slots, self.experts,
+                triton.next_power_of_2(max(2, slots)), triton.next_power_of_2(max(2, self.experts)),
+            )
+        else:
+            ordinals, bounds = _source_ordinals(routes, self.experts)
+            torch.sub(bounds[1:], bounds[:-1], out=self.local_counts)
+        self.barrier()
         starts, prefix = torch.empty((2, self.experts), dtype=torch.int32, device=routes.device).unbind()
         ends = torch.empty(self.owned, dtype=torch.int32, device=routes.device)
         _plan_routes[(self.world,)](
-            counts,
+            self.count_ptrs,
             starts,
             prefix,
             ends,
+            self.origins,
             self.rank,
             self.owned,
             self.world,
             triton.next_power_of_2(self.world),
             min(128, triton.next_power_of_2(self.owned)),
         )
-        rows = self.max_rows if torch.cuda.is_current_stream_capturing() else int(ends[-1])
-        self.origins[:rows].fill_(-1)
         self.barrier()
         if routes.numel():
             _route[(triton.cdiv(routes.numel(), 256),)](
@@ -795,9 +876,13 @@ class BlockFP8Runtime:
                 256,
             )
         self.barrier()
-        blocks = torch.arange(rows // 128, device=routes.device, dtype=torch.int32) * 128
-        experts = torch.searchsorted(ends, blocks, right=True, out_int32=True).clamp_max_(self.owned - 1)
-        return self.origins[:rows].clone(), ends, experts
+        rows = self.max_rows if torch.cuda.is_current_stream_capturing() else int(ends[-1])
+        origins = self.origins[:rows]
+        blocks = rows // 128
+        experts = torch.empty(blocks, device=routes.device, dtype=torch.int32)
+        if blocks:
+            _panel_experts[(triton.cdiv(blocks, 128),)](ends, experts, blocks, self.owned, 128)
+        return origins.clone() if save else origins, ends, experts
 
     def stage(self, x):
         from .fp8 import FP8Tensor
@@ -807,7 +892,7 @@ class BlockFP8Runtime:
         data = x.data if isinstance(x, FP8Tensor) else x
         n, h = data.shape
         if self.local_return:
-            self.buffer[self.flag :].zero_()
+            self.buffer[self.flag : self.flag + self.world * 4].zero_()
         q = self.buffer[: n * h].view(torch.float8_e4m3fn).view(n, h)
         sf = self.buffer[self.sf : self.sf + n * (h // 128) * 4].view(torch.float32).view(n, h // 128)
         if isinstance(x, FP8Tensor):
@@ -830,8 +915,8 @@ class BlockFP8Runtime:
         back = grad is not None
         mid, smid = self.panels(blocks * 128, self.i * 2 if back else self.i)
         # Per-panel FC1/FC2 dependencies, dispatch counters, per-expert dW
-        # readiness, then two domain counts, CTA registration and final publication.
-        ready = torch.zeros(2 * blocks + self.owned + 4, dtype=torch.int32, device=q.device)
+        # readiness, two domain counts, CTA registration, return publication and dW cursor.
+        ready = torch.zeros(2 * blocks + self.owned + 5, dtype=torch.int32, device=q.device)
         dy = sy = xt = sxt = dyt = sdyt = ut = sut = dat = sdat = partial = dw1 = dw2 = None
         if back:
             dy, sy, dtype = grad
@@ -949,7 +1034,7 @@ class BlockFP8Runtime:
             weights.wait(training=save)
         self.stage(x)
         self.buffer[self.g : self.g + gates.numel() * 4].view(torch.float32).copy_(gates.flatten())
-        origins, ends, experts = self.route(routes)
+        origins, ends, experts = self.route(routes, save)
         q, sf = self.panels(len(origins), self.h)
         gate = torch.empty(len(origins), dtype=torch.float32, device=origins.device)
         ab = torch.empty((len(q), 2 * self.i), dtype=torch.bfloat16, device=q.device) if save else None
@@ -1006,7 +1091,7 @@ class BlockFP8Runtime:
     drain_eager_inference = drain_training
 
     def retire_peer_mappings(self):
-        self.origins = self.handle = self.buffer = None
+        self.local_counts = self.count_ptrs = self.origins = self.handle = self.buffer = None
 
     def check_graph_inputs(self, layer, x, routes, gates, weights):
         from .fp8 import FP8Tensor
@@ -1015,7 +1100,7 @@ class BlockFP8Runtime:
         key = (layer, len(routes), prequantized)
         tensors = (*x.tensors(), routes, gates) if prequantized else (x, routes, gates)
         addresses = tuple(t.data_ptr() for t in tensors)
-        weight_key = (weights.version, *(t.data_ptr() for t in weights._tensors()))
+        weight_key = (weights.version, weights._power2, *(t.data_ptr() for t in weights._tensors()))
         previous = self.graph_inputs.get(key)
         if previous is None:
             if torch.cuda.is_current_stream_capturing():

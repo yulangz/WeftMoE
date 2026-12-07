@@ -119,14 +119,25 @@ def resume_fp8_weights(*, for_update=False):
 
 def commit_fp8_weights(version):
     global _fp8_needs_update
-    from .fp8 import _seal_weights
+    from .fp8 import _e8m0_scales, _seal_weights
+    # AWEX updates every layer before publishing a version. Read the flags once per device.
+    by_device = {}
+    for key, weights in _fp8_weights.items():
+        device = weights.w1.scales.device
+        if device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 3):
+            flag = _e8m0_scales(weights.w1.scales) & _e8m0_scales(weights.w2.scales)
+            by_device.setdefault(device, []).append((key, flag))
+    power2 = {}
+    for items in by_device.values():
+        keys, flags = zip(*items)
+        power2.update(zip(keys, torch.stack(flags).tolist()))
     for key, weights in list(_fp8_weights.items()):
         for kind, weight in enumerate((weights.w1, weights.w2)):
             wire = _fp8_wire.pop((key, kind), None)
             if wire is not None:
                 weight.copy_bytes(wire)
         _fp8_weights[key] = _seal_weights((weights.w1, weights.w2, None, None), version,
-                                         cache_key=weights._cache_key)
+                                         cache_key=weights._cache_key, power2=power2.get(key, False))
     _fp8_needs_update = False
 
 

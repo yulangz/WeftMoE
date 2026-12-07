@@ -268,6 +268,12 @@ class PreparedFP8Weights:
                 raise RuntimeError("FP8 cache is stale after a parameter update; prepare new weights")
 
 
+def _e8m0_scales(scales):
+    """Whether all FP32 multipliers are normal powers of two encodable by the SM103 kernel."""
+    bits = scales.view(torch.int32)
+    return ((bits >= 0x00800000) & (bits < 0x7F800000) & ((bits & 0x007FFFFF) == 0)).all()
+
+
 def _seal_weights(weights, version, sources=(), *, cache_key=0, power2=False):
     """Publish an already-written weight version without copying its tensors."""
     with torch.cuda.device(weights[0].scales.device):
@@ -310,7 +316,7 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
     if blackwell:
         from .blackwell_locality import enabled
         localized = enabled()
-    sources, prepared, transposed, valid = [], [], [], []
+    sources, prepared, transposed, valid, scale_flags = [], [], [], [], []
     with torch.cuda.device(device):
         for kind, w in enumerate((w1, w2)):
             imported = isinstance(w, FP8Tensor)
@@ -318,6 +324,8 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
             if imported:
                 if w.block_rows != 128:
                     raise ValueError("Expert weights require 128x128 quantization")
+                if blackwell:
+                    scale_flags.append(_e8m0_scales(w.scales))
                 valid.extend(((torch.isfinite(w.scales) & (w.scales > 0)).all(),
                               ((w.data.view(torch.uint8) & 0x7f) != 0x7f).all()))
             else:
@@ -341,6 +349,13 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
             sources.append(None if imported else (weakref.ref(w), None if w.is_inference() else w._version))
             prepared.append(row)
             transposed.append(wt)
-        if valid and not torch.stack(valid).all().item():
-            raise ValueError("FP8 weights must be finite and scales finite and positive")
-    return _seal_weights((*prepared, *transposed), version, sources, power2=not valid)
+        power2 = not valid
+        if valid:
+            flags = [torch.stack(valid).all()]
+            if scale_flags:
+                flags.append(torch.stack(scale_flags).all())
+            status = torch.stack(flags).tolist()
+            if not status[0]:
+                raise ValueError("FP8 weights must be finite and scales finite and positive")
+            power2 = len(status) == 2 and status[1]
+    return _seal_weights((*prepared, *transposed), version, sources, power2=power2)

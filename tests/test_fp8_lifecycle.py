@@ -209,7 +209,11 @@ def test_sglang_offload_preserves_or_requires_full_update(
         for w in row:
             w.data.fill_(3)
             w.scales.fill_(1)
+        if already_offloaded:
+            row[0].scales.fill_(1.375)
         adapter.commit_fp8_weights(1)
+        if torch.cuda.get_device_capability(device) == (10, 3):
+            assert adapter._fp8_weights[0]._power2 == (not already_offloaded)
     else:
         adapter.resume_fp8_weights()
     prepared = adapter._prepare_fp8_layer(SimpleNamespace(layer_id=0))
