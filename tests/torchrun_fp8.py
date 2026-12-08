@@ -126,6 +126,10 @@ def main():
             target = (target.chunk(world)[rank] if name.startswith("dw")
                       else target[start:start + lengths[rank]])
             compare(name, value, target, rank)
+            if skew and name.startswith("dw"):
+                # Empty experts must overwrite both halves of a two-SM gradient tile.
+                first_empty = max(0, top_k - rank * len(value))
+                assert value[first_empty:].count_nonzero().item() == 0
         del y
         if bf16_before is not None:
             probe = runtime.forward(x.detach(), local_routes, gates.detach(), w1.detach(), w2.detach())
@@ -236,8 +240,7 @@ def main():
     del tapes, reference_w1, reference_w2, expected, target
 
 
-    # Imported checkpoint scales need not be powers of two; never silently
-    # quantize these weights again. Exercise independent forward/transpose use.
+    # SM103 normalizes imported scales before either GEMM consumes the weights.
     def imported(q, factor, local=False):
         if isinstance(q, LocalFP8Weight):
             q = q.canonical()

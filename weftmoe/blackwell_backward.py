@@ -24,7 +24,7 @@ def _ordinals(Sorted, Permutation, Bounds, Dest, n, experts: tl.constexpr, BLOCK
 
 
 @triton.jit
-def _clear_padding(X, AB, Gates, Origins, Ends, Counts, H: tl.constexpr, I2: tl.constexpr,
+def _clear_padding(X, XS, AB, Gates, Origins, Ends, Counts, H: tl.constexpr, I2: tl.constexpr,
                    ALIGN: tl.constexpr, BLOCK: tl.constexpr):
     expert = tl.program_id(0)
     worker = tl.program_id(1)
@@ -36,9 +36,24 @@ def _clear_padding(X, AB, Gates, Origins, Ends, Counts, H: tl.constexpr, I2: tl.
         row = tl.arange(0, ALIGN)
         tl.store(Gates + start + row, 0, row < rows)
         tl.store(Origins + start + row, -1, row < rows)
-    for block in range(worker * BLOCK, rows * max(H, I2), tl.num_programs(1) * BLOCK):
+    if XS is not None:
+        # The FC1 writer handles the partial group. Clear only whole unused groups,
+        # including the reduction panel allocated to an expert with no tokens.
+        groups = rows // 16
+        for base in range(worker * BLOCK, groups * H, tl.num_programs(1) * BLOCK):
+            ix = base + tl.arange(0, BLOCK)
+            token = end - (ix // H + 1) * 16
+            c = ix % H
+            panel = token // 128 * (H // 128) + c // 128
+            g = token % 128 // 16
+            tl.store(X.to(tl.pointer_type(tl.uint64)) + panel * 1024 + c % 128 * 8 + g, 0, ix < groups * H)
+            sf = (g // 4 * 128 + c % 32 * 4 + c % 128 // 32) * 4 + g % 4
+            tl.store(XS + panel * 1024 + sf, 0, ix < groups * H)
+    width: tl.constexpr = max(H, I2) if XS is None else I2
+    for block in range(worker * BLOCK, rows * width, tl.num_programs(1) * BLOCK):
         offset = block + tl.arange(0, BLOCK)
-        tl.store(X + start * H + offset, 0, offset < rows * H)
+        if XS is None:
+            tl.store(X + start * H + offset, 0, offset < rows * H)
         tl.store(AB + start * I2 + offset, 0, offset < rows * I2)
 
 
@@ -54,24 +69,35 @@ def _source_ordinals(routes, num_experts):
     return ordinals, bounds
 
 
-def checkpoint(buffer, tokens, device, alignment):
-    ordinals, bounds = _source_ordinals(buffer.topk_idx[:tokens], buffer.num_experts)
+def checkpoint_routes(routes, group, experts, alignment):
+    ordinals, bounds = _source_ordinals(routes, experts)
     counts = bounds.diff()
-    dist.all_reduce(counts, group=buffer.group)
-    local = counts.chunk(buffer.group.size())[buffer.group.rank()]
+    dist.all_reduce(counts, group=group)
+    local = counts.chunk(group.size())[group.rank()]
     padded = ((local + alignment - 1) // alignment) * alignment
     # Give idle experts a valid reduction tile for dW.
     padded = padded.clamp_min(alignment)
     ends = padded.cumsum(0, dtype=torch.int32)
     starts = ends - padded
+    return ordinals, bounds, local, starts, ends
+
+
+def checkpoint(buffer, tokens, device, alignment):
+    ordinals, bounds, local, starts, ends = checkpoint_routes(
+        buffer.topk_idx[:tokens], buffer.group, buffer.num_experts, alignment
+    )
     rows = int(ends[-1])
     # The fused forward writes each live row. Block quantization and wGrad
     # consume the padded reduction extent, including an entire tile for idle experts.
-    x = torch.empty(rows, buffer.hidden, device=device, dtype=torch.bfloat16)
+    if buffer.fp4:
+        x = torch.empty(rows, buffer.hidden // 16 * 9, device=device, dtype=torch.uint8)
+    else:
+        x = torch.empty(rows, buffer.hidden, device=device, dtype=torch.bfloat16)
     ab = torch.empty(rows, 2 * buffer.intermediate_hidden, device=device, dtype=torch.bfloat16)
     gates = torch.empty(rows, device=device)
     origins = torch.empty((rows,), device=device, dtype=torch.int32)
-    _clear_padding[(len(local), 32)](x, ab, gates, origins, ends, local, buffer.hidden,
+    xs = x.view(-1)[rows * (buffer.hidden // 2):] if buffer.fp4 else None
+    _clear_padding[(len(local), 32)](x, xs, ab, gates, origins, ends, local, buffer.hidden,
                                     2 * buffer.intermediate_hidden, alignment, 1024)
     return (ordinals, bounds, starts, x, ab, gates, origins), ends
 

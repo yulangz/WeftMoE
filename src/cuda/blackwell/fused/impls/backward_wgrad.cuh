@@ -56,6 +56,51 @@ template <int H, int I, int E, int M> CUTLASS_DEVICE sched::TaskInfo claim_wgrad
             unsigned(ends[expert] - start)};
 }
 
+// Reserve dW2 and then dW1 as soon as every dGrad tile has been claimed.
+template <int H, int I, int E, int M, class Scheduler>
+CUTLASS_DEVICE void schedule_backward(Scheduler &scheduler, const uint8_t *domains, const int *ends,
+                                      uint32_t *counters, uint32_t *dw_ticket) {
+    scheduler.template mainloop<I, H>(domains, ends, counters, [&] {
+        return claim_wgrad<H, I, E, M>(ends, dw_ticket);
+    });
+}
+
+// All three backward formats and the block-FP8 forward kernel issue work through
+// the same 16 warps. The operand loader and epilogue own their precision-specific layouts.
+template <ExpertFormat Format, int M, int K, int Stages, bool Back,
+          class Scheduler, class Storage, class Pipe, class Load, class Reserve, class Epilogue, class Combine>
+CUTLASS_DEVICE void run_expert_pipeline(Scheduler &scheduler, Storage &s, Pipe &pipe, Load load,
+                                        Reserve reserve, Epilogue epilogue, Combine combine) {
+    const int warp = cutlass::canonical_warp_idx_sync();
+    if (warp < 4) {
+        s.returned.wait(0);
+        combine();
+    } else if (warp < 6) {
+        unsigned stage = 0, phase = 0;
+        sched::TaskInfo task;
+        while (scheduler.get_next_task(task))
+            load(task, stage, phase);
+    } else if (warp == 6) {
+        if (!cute::block_rank_in_cluster())
+            expert_gemm<Format, M, K, Stages, Back>(scheduler, s, pipe);
+    } else if (warp == 7) {
+        if (!cute::block_rank_in_cluster()) reserve();
+    } else {
+        sched::TaskInfo task;
+        bool published = false;
+        while (scheduler.get_next_task(task)) {
+            if constexpr (Back) {
+                if (task.is_wgrad() && !published) {
+                    s.returned.arrive();
+                    published = true;
+                }
+            }
+            epilogue(task);
+        }
+        if (!published) s.returned.arrive();
+    }
+}
+
 template <bool FP4, int H, int I, int M, int K, class Storage, class Map, class Barrier>
 CUTLASS_DEVICE void load_wgrad(const sched::TaskInfo &t, Storage &s, const Map &map, Barrier *barrier, int warp,
                                int peer, int stage, int token) {

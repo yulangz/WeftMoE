@@ -64,12 +64,12 @@ CUTLASS_DEVICE void backward_activation(const DgradState &g, cutlass::bfloat16_t
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 int c = col + j + t;
-                const float du = float(tile[c / 64 * M * 64 + r * 64 + ((c % 64) ^ ((r % 8) * 8))]);
+                const float du = float(tile[expert_output_offset<M>(r,c)]);
                 const float a = float(g.ab[index + j + t]), b = float(g.ab[index + I + j + t]);
                 const float sig = t ? value.sigmoid.y : value.sigmoid.x;
-                const float deriv = FP4 ? __fadd_rn(1.f, __fmul_rn(a, 1.f - sig)) : fmaf(a, 1.f - sig, 1.f);
-                da[j + t] = BF((du * gate * b) * (sig * deriv));
-                db[j + t] = BF(du * gate * (t ? value.silu.y : value.silu.x));
+                const auto grad = swiglu_gradient<FP4>(du, gate, a, b, sig, t ? value.silu.y : value.silu.x);
+                da[j + t] = BF(grad.x);
+                db[j + t] = BF(grad.y);
                 sum = __fadd_rn(sum, __fmul_rn(du, t ? value.activation.y : value.activation.x));
             }
         }

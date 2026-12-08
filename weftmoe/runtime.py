@@ -133,7 +133,8 @@ class TensorRuntime:
             if self.precision == "fp8" and capability == (10, 3):
                 if input_layout != "dp":
                     raise ValueError("SM103 FP8 requires DP-sharded inputs")
-                if (experts <= 0 or experts % self.world or not 1 <= top_k <= min(32, experts)
+                if (experts <= 0 or experts % self.world or experts // self.nodes > 2048
+                        or experts // self.world > 512 or not 1 <= top_k <= min(32, experts)
                         or min(hidden, intermediate) <= 0 or hidden % 128 or intermediate % 128 or max_tokens < 0):
                     raise ValueError("Unsupported FP8 expert shape or token capacity")
                 from .blackwell_fp8 import BlockFP8Runtime

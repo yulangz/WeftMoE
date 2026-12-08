@@ -212,17 +212,17 @@ def test_sglang_offload_preserves_or_requires_full_update(
         if already_offloaded:
             row[0].scales.fill_(1.375)
         adapter.commit_fp8_weights(1)
-        if torch.cuda.get_device_capability(device) == (10, 3):
-            assert adapter._fp8_weights[0]._power2 == (not already_offloaded)
     else:
         adapter.resume_fp8_weights()
     prepared = adapter._prepare_fp8_layer(SimpleNamespace(layer_id=0))
     prepared.wait()
     assert prepared._cache_key == 123
     assert prepared.version == (1 if discard else 7)
+    converted = discard and already_offloaded and torch.cuda.get_device_capability(device) == (10, 3)
+    assert (prepared.w1.scales == (2 if converted else 1.375 if discard and already_offloaded else 1)).all()
     assert torch.equal(
         prepared.w1.data.float(),
-        torch.full((1, 128, 128), 3.0 if discard else 2.0, device=device),
+        torch.full((1, 128, 128), 2.0 if converted else 3.0 if discard else 2.0, device=device),
     )
 
 

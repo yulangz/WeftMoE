@@ -322,6 +322,8 @@ def main(*, blackwell=False):
         backward_ready_samples = []
         stage_profiles = []
         checkpoint_layout = "routed BF16 X + BF16 FC1 gate/up"
+        if blackwell and args.precision == "fp4" and args.backend == "weft":
+            checkpoint_layout = "token-axis NVFP4 X + block scales + BF16 FC1 gate/up"
         if args.precision == "fp4" and args.backend == "megatron":
             checkpoint_layout = "Megatron TE NVFP4 grouped experts"
         measurement_intervals_ns = []

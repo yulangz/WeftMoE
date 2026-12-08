@@ -165,8 +165,7 @@ runtime.drain()  # 仅在需要等待或释放 runtime 时调用。
 # 若只需 BF16 dW，可在 forward_fp8 中指定 weight_grad_dtype=torch.bfloat16。
 ```
 
-`prepare_fp8_weights` 也接受外部预量化的 `FP8Tensor`，只复制其 FP8 值和 scale，
-不重新量化。布局为 contiguous `data[E,M,K]`、`scales[E,M/128,K/128]`，dtype
+`prepare_fp8_weights` 也接受外部预量化的 `FP8Tensor`。SM103 在导入时将非幂次的块尺度和对应 FP8 数据转换一次，SM90 直接复制外部数据与尺度。布局为 contiguous `data[E,M,K]`、`scales[E,M/128,K/128]`，dtype
 分别为 `torch.float8_e4m3fn` 和 `torch.float32`；scale 为正、有限的反量化乘数，
 不要求是 2 的幂。例如 `FP8Tensor(qw1, scale1, tuple(qw1.shape), block_rows=128)`。
 W1 仍使用 `[gate, up]` 规范行序，禁止先交错 gate/up 再划量化块。外部 checkpoint
@@ -279,7 +278,7 @@ X/S ring，反向不再分配未使用的全量 BF16 dR/dAB。BF16 输出、dX�
 另加路由、输出和对齐开销。`R_padded` 是每个本地专家 token 数分别向上对齐到 128 后的总和。
 权重仍预存 W1/W2 及转置副本。训练时从 BF16/FP32 准备权重，每个 W 使用一个
 kernel 同时输出 W、Wᵀ 及两份 scale；每个 128×128 block 只读取一次高精度输入、
-计算一次 amax，并复用同一份 FP8 量化字节。已量化 checkpoint 仍按原值复制和转置，
+计算一次 amax，并复用同一份 FP8 量化字节。SM90 对已量化 checkpoint 按原值复制和转置，
 支持非二次幂的外部 scale。`training=False` 仅准备正向布局。
 FP8 benchmark 的权重量化与 W/Wᵀ 输出全部在计时外，源端激活在线量化仍计时；
 JSON 中以 `weight_preparation_in_timing=false` 和

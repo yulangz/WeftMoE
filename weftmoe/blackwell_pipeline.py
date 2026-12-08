@@ -9,18 +9,18 @@ import triton.language as tl
 from .blackwell import BlackwellRuntime
 from .blackwell_backward import Tape
 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
-from .nvfp4 import forward_weights
+from .nvfp4 import forward_weights, saved_x_panels
 
 
 @triton.jit
 def _merge_checkpoint(
-    X,
+    X, XS,
     AB,
     G,
     Origin,
     End,
     OtherEnd,
-    MX,
+    MX, MXS,
     MAB,
     MG,
     MO,
@@ -41,6 +41,11 @@ def _merge_checkpoint(
         dest = row + tl.load(OtherEnd + expert)
     else:
         dest = row + tl.load(OtherEnd + expert - 1, expert > 0, 0)
+    # Window/expert boundaries align to 128 rows. Copy whole dW1 panels verbatim.
+    if XS is not None:
+        sc = tl.arange(0, BH // 8)
+        tl.store(MXS + dest.to(tl.int64) * (H // 8) + sc,
+                 tl.load(XS + row.to(tl.int64) * (H // 8) + sc, sc < H // 8, 0), sc < H // 8)
     cols = tl.arange(0, BH)
     tl.store(
         MX + dest.to(tl.int64) * H + cols, tl.load(X + row.to(tl.int64) * H + cols, cols < H, 0), cols < H
@@ -202,19 +207,21 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
         total = sum(len(state[3]) for state in states)
         merged = [t.new_empty((total, *t.shape[1:])) for t in states[0][3:7]]
         h, i = b.hidden, b.intermediate_hidden
+        mx, ms = saved_x_panels(merged[0], h) if self.nvfp4 else (merged[0], None)
         for index, state in enumerate(states):
             rows = len(state[3])
             if rows:
+                x, sf = saved_x_panels(state[3], h) if self.nvfp4 else (state[3], None)
                 _merge_checkpoint[(rows,)](
-                    *state[3:7],
+                    x, sf, *state[4:7],
                     ends[index],
                     ends[1 - index],
-                    *merged,
-                    h,
+                    mx, ms, *merged[1:],
+                    x.shape[1],
                     i,
                     len(ends[index]),
                     triton.next_power_of_2(len(ends[index])),
-                    triton.next_power_of_2(h),
+                    triton.next_power_of_2(x.shape[1]),
                     triton.next_power_of_2(2 * i),
                     bool(index),
                     index * b.group.size() * b.num_max_tokens_per_rank * b.num_topk,

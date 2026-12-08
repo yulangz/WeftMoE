@@ -23,12 +23,12 @@ template <int Ranks, int SMs> struct BackwardComm {
     layout::Workspace workspace{};
     layout::SymBuffer<Ranks> sym{};
     int tid;
-    CUTLASS_DEVICE BackwardComm(const BackwardIO &io) : io(io), tid(threadIdx.x % 128) {
+    CUTLASS_DEVICE BackwardComm(const BackwardIO &io, int64_t signal_offset = 0) : io(io), tid(threadIdx.x % 128) {
         sym.rank_idx = io.rank;
         sym.base = io.peers[io.rank];
         for (int r = 0; r < Ranks; ++r)
             sym.offsets[r] = io.peers[r] - sym.base;
-        workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(sym.base);
+        workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(sym.base + signal_offset);
     }
     template <int Tag> CUTLASS_DEVICE void sync() {
         comm::nvlink_barrier<Ranks, SMs, 128, 0, Tag>(workspace, sym, blockIdx.x, tid,
@@ -92,29 +92,38 @@ template <int Ranks, int SMs> struct BackwardComm {
                 ptx::red_add_rel(ready + start / 128, 1u);
         }
     }
-    template <int H, int I, int M>
-    CUTLASS_DEVICE static void return_tile(const BackwardIO &io, const DgradState &g, const cutlass::bfloat16_t *tile,
-                                           int row, int channel, int rows, int tid) {
-        int span = io.capacity * io.topk;
-        for (int r = tid / 16; r < rows; r += 8) {
-            int orig = io.origins[row + r];
+    template <int H, int I, bool ReturnGate, int Threads, class Read>
+    CUTLASS_DEVICE static void return_tile(const BackwardIO &io, const float *partial, int row, int channel,
+                                           int rows, int tid, bool slot_major, Read read) {
+        const int span = io.capacity * io.topk;
+        for (int r = tid / 16; r < rows; r += Threads / 16) {
+            const int orig = io.origins[row + r];
             if (orig < 0)
                 continue;
-            int slot = orig % span, col = (tid % 16) * 8;
-            auto base = io.peers[orig / span];
-            auto *dst = reinterpret_cast<cutlass::bfloat16_t *>(base + io.dx_offset) +
-                        (int64_t(slot % io.topk) * io.capacity + slot / io.topk) * H + channel + col;
-            auto *src = tile + col / 64 * M * 64 + r * 64 + ((col % 64) ^ ((r % 8) * 8));
-            *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
-            if (!channel && !col) {
-                float sum = 0;
-                for (int j = 0; j < I / 128; ++j)
-                    sum += g.partial[int64_t(row + r) * (I / 128) + j];
-                reinterpret_cast<float *>(base + io.dg_offset)[slot] = sum;
+            const int slot = orig % span, col = (tid % 16) * 8;
+            const auto base = io.peers[orig / span];
+            int64_t mailbox = slot_major ? int64_t(slot % io.topk) * io.capacity + slot / io.topk : slot;
+            auto *dst = reinterpret_cast<cutlass::bfloat16_t *>(base + io.dx_offset) + mailbox * H + channel + col;
+            *reinterpret_cast<uint4 *>(dst) = read(r, col);
+            if constexpr (ReturnGate) {
+                if (!channel && !col) {
+                    float sum = 0;
+                    for (int j = 0; j < I / 128; ++j)
+                        sum += partial[int64_t(row + r) * (I / 128) + j];
+                    reinterpret_cast<float *>(base + io.dg_offset)[slot] = sum;
+                }
             }
         }
     }
-    template <int H, int Experts> CUTLASS_DEVICE void combine() {
+    template <int H, int I, int M>
+    CUTLASS_DEVICE static void return_tile(const BackwardIO &io, const DgradState &g, const cutlass::bfloat16_t *tile,
+                                           int row, int channel, int rows, int tid) {
+        return_tile<H, I, true, 128>(io, g.partial, row, channel, rows, tid, true, [&](int r, int col) {
+            auto *src = tile + expert_output_offset<M>(r,col);
+            return *reinterpret_cast<const uint4 *>(src);
+        });
+    }
+    template <int H, int Experts, bool ReturnGate = true> CUTLASS_DEVICE void combine() {
         // Publish all of this rank's return stores before any peer reads its slots.
         const uint32_t epoch = ptx::ld_acq(workspace.get_launch_epoch_ptr()) + 1u;
         comm::grid_sync<SMs, 0>(workspace, blockIdx.x, tid, [] { ptx::sync_aligned(128, 3); });
@@ -140,7 +149,7 @@ template <int Ranks, int SMs> struct BackwardComm {
                 [&] { return __all_sync(0xffffffff, e == Experts || ptx::ld_acq_sys(ready) == epoch); },
                 [&] { printf("WeftMoE backward combine timeout: rank=%d row=%d epoch=%u\n", io.rank, row, epoch); });
             __syncwarp();
-            {
+            if constexpr (ReturnGate) {
                 int pos = 0;
                 for (int j = 0; j < io.topk; ++j) {
                     int other = __shfl_sync(0xffffffff, e, j);

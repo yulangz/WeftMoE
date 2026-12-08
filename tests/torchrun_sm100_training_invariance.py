@@ -44,7 +44,7 @@ def forward(runtime, data, weights, packed):
 
 def tile_m(runtime, rows):
     if runtime.precision == "fp8":
-        return 128
+        return runtime.native.tile_m(runtime.native.cap if hasattr(runtime.native, "nodes") else rows)
     window = getattr(runtime.native, "windows", [runtime.native])[0]
     buf = window.buffer
     if buf.decode_capacity and rows in buf.decode_tuning:
@@ -145,7 +145,10 @@ def main():
         reference_m = tile_m(rt, anchor_count)
         rt.close()
 
-    windows = [(8192 // ep, [128, 256, 640, 1536, 2304, 8192])]
+    lengths = [128, 256, 640, 1536, 2304, 8192]
+    if args.precision == "fp8" and ep == 8:
+        lengths.insert(-1, 6656)  # Include M240 for the default 64-expert workload.
+    windows = [(8192 // ep, lengths)]
     if ep == 16:
         windows.append(
             (4096, [2051 * ep])

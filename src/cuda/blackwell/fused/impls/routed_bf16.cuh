@@ -366,18 +366,11 @@ routed_bf16(void* y,
             const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr();
             const auto checkpoint_row = kSave ? checkpoint.expert_starts[cursor.current_expert_idx] + cursor.token_idx_in_expert : 0;
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
-                ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
-                ptx::tma_store_1d(
-                    math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull),
-                    pull_buffer.get_base_ptr(), kNumBytesPerPull
-                );
-                if constexpr (kSave) {
-                    auto saved_x = checkpoint.x + static_cast<size_t>(checkpoint_row) * kHidden;
-                    ptx::tma_store_1d(math::advance_ptr(saved_x, i * kNumBytesPerPull),
-                                      pull_buffer.get_base_ptr(), kNumBytesPerPull);
-                }
-                cute::tma_store_arrive();
-                ptx::tma_store_wait<0>();
+                const auto dst = math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull);
+                const void *saved = nullptr;
+                if constexpr (kSave)
+                    saved = math::advance_ptr(checkpoint.x + size_t(checkpoint_row) * kHidden, i * kNumBytesPerPull);
+                comm::finish_pull<kNumBytesPerPull, kSave>(dst, pull_buffer.get_base_ptr(), pull_mbarrier, pull_mbarrier_phase, saved);
             };
             // Load the weight first, so that its remote latency overlaps with the token pull below
             const auto weight = *sym_buffer.map(
@@ -386,12 +379,8 @@ routed_bf16(void* y,
             if (cute::elect_one_sync()) {
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumChunks; ++ i) {
-                    ptx::tma_load_1d(
-                        pull_buffer.get_base_ptr(),
-                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull),
-                        pull_mbarrier, kNumBytesPerPull
-                    );
-                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
+                    comm::begin_pull<kNumBytesPerPull>(pull_buffer.get_base_ptr(),
+                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull), pull_mbarrier);
                     i != (kNumChunks - 1) ? issue_and_wait_pull_store(i) : void();
                 }
             }
@@ -602,7 +591,7 @@ routed_bf16(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta)
-            expert_gemm<false, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
+            expert_gemm<ExpertFormat::BF16, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();

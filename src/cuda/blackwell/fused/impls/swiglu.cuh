@@ -25,4 +25,10 @@ CUTLASS_DEVICE SwiGLUValues swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float
     const auto activation = __fmul2_rn(silu, __bfloat1622float2(up));
     return {sigmoid, silu, activation, __fmul2_rn(activation, weight)};
 }
+template <bool Quantized>
+CUTLASS_DEVICE float2 swiglu_gradient(float dy, float weight, float a, float b, float sig, float silu) {
+    const float deriv = Quantized ? __fadd_rn(1.f, __fmul_rn(a, 1.f - sig)) : fmaf(a, 1.f - sig, 1.f);
+    const float weighted = dy * weight;
+    return {weighted * b * (sig * deriv), weighted * silu};
+}
 } // namespace weftmoe::sm100

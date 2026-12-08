@@ -214,7 +214,10 @@ class MultiNodeFP8Runtime(BlockFP8Runtime):
             back,
         )
         self.rail.exchange(0, 0, self.packet_stride, self.sizes, broadcast=True)
-        q, s = self.panels(self.cap, self.h)
+        from .fp8 import _storage
+
+        packet = _storage((self.cap, self.h), 1, self.stream.device)
+        q, s = packet.tensors()
         ids = None if back else torch.empty((self.cap, self.k), device=q.device, dtype=torch.int32)
         g = None if back else torch.empty_like(ids, dtype=torch.float32)
         _unpack[(self.source_cap, self.nodes)](
@@ -233,7 +236,7 @@ class MultiNodeFP8Runtime(BlockFP8Runtime):
             bk,
             back,
         )
-        return FP8Tensor(q, s, tuple(q.shape)), ids, g
+        return packet, ids, g
 
     def forward_fp8(
         self, x, routes, gates, weights, synchronize=True, retain_backward_state=True, weight_grad_fp32=True
@@ -269,7 +272,7 @@ class MultiNodeFP8Runtime(BlockFP8Runtime):
         slots = self.source_cap * self.k
         src = self.source_routes
         values = self.buffer[self.out : self.dg].view(torch.bfloat16).view(self.nodes, slots, self.h)
-        g = self.buffer[self.dg : self.flag].view(torch.float32).view(self.nodes, slots)
+        g = self.buffer[self.dg : self.return_end].view(torch.float32).view(self.nodes, slots)
         prefix = (routes.view(self.nodes, slots) >= 0).cumsum(1, dtype=torch.int32)
         sizes = prefix[:, -1].to(torch.int64) * (2 * self.h + (4 if backward else 0))
         width = triton.next_power_of_2(self.h)

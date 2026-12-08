@@ -1,7 +1,7 @@
 # WeftMoE
 
 WeftMoE 在 Hopper/SM90a 上支持 BF16 和 blockwise FP8，在 Blackwell B300/SM103 上支持 BF16、blockwise FP8 和 NVFP4 routed MoE。
-B300 的 BF16/NVFP4 使用 CUTLASS/CuTe，blockwise FP8 使用 Triton 和第五代 Tensor Core。[B300 安装与调用示例](docs/blackwell.md)
+B300 的 BF16、blockwise FP8 和 NVFP4 在训练与 prefill 中使用 CUTLASS/CuTe 双 SM 专家 GEMM。[B300 安装与调用示例](docs/blackwell.md)
 只替换 routed experts；router、shared expert、attention 和 optimizer 仍由上层框架负责。
 
 Hopper 的训练和 prefill 共用 `training` 内核，单机 decode 使用 `decode` 内核。
@@ -20,7 +20,7 @@ Hopper 单机采用 CUDA IPC/NVLink，跨机采用 NCCL GIN/GDAKI。多机协议
 
 ## 数值一致性与稳定性
 
-B300 的 BF16/NVFP4 默认用动态 M，blockwise FP8 前向使用 M128/N128/K128。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
+B300 上 BF16、NVFP4 和 blockwise FP8 的训练前向与 prefill 共用动态 M 选型。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
 
 ### Hopper / SM90 数值约定
 

@@ -477,18 +477,18 @@ struct MegaMoEScheduler {
             task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
             if constexpr (kForwardWaveBlocks)
                 task_info = next_raster_task();
-            else if constexpr (backward) {
+            else {
                 // Equal queue strides keep the FC2->FC1 reservation dependency
                 // unchanged. Discard a padding ticket before publishing to either CTA.
                 do {
-                    task_info = get_next_task(counters, counters + 2);
+                    if constexpr (backward) task_info = get_next_task(counters, counters + 2);
+                    else task_info = get_next_task(workspace.get_l1_task_count_ptr(), workspace.get_l2_task_count_ptr());
                     if constexpr (math::constexpr_ceil_div(FirstN, 2 * BLOCK_N) == kNumL1Clusters &&
                                   math::constexpr_ceil_div(SecondN, 2 * BLOCK_N) == kNumL2Clusters)
                         break;
                 } while (task_info.is_valid() && task_info.n_cluster_idx * (2 * BLOCK_N) >=
                          (task_info.block_phase == BlockPhase::Linear1 ? FirstN : SecondN));
-            } else
-                task_info = get_next_task(workspace.get_l1_task_count_ptr(), workspace.get_l2_task_count_ptr());
+            }
             if (task_info.is_valid()) publish_task(task_info);
         } while (task_info.is_valid());
 

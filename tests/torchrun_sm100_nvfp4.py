@@ -10,12 +10,15 @@ from weftmoe.nvfp4 import _pack_rows, prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime
 
 
-def round_nvfp4_blocks(x, tensor_scale):
+def round_nvfp4_blocks(x, tensor_scale, *, min_scale=0.0, return_scale=False):
     block = x.float().unflatten(-1, (-1, 16))
     # Match the FP32 layer-scale multiply and device division at E4M3 midpoints.
     tensor_scale = torch.as_tensor(tensor_scale, dtype=torch.float32, device=x.device)
     sf = (block.abs().amax(-1, keepdim=True) / (6 * tensor_scale)).clamp(max=448)
+    sf = torch.where(sf > 0, sf.clamp_min(min_scale), 0.)
     sf = sf.to(torch.float8_e4m3fn).float()
+    if return_scale:
+        return sf.squeeze(-1)
     absolute = torch.where(sf > 0, block.abs() / (sf * tensor_scale), 0.0)
     midpoints = x.new_tensor(
         [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0], dtype=torch.float32

@@ -314,7 +314,7 @@ def main():
     symbol = "routed_bf16" if adapter._decode_runtime.single_node_sm103_inference else "weftmoe_decode"
     sm103_fp8 = adapter._decode_runtime.single_node_sm103_inference and adapter._use_fp8()
     if sm103_fp8:
-        symbol = "_expert_tiles"
+        symbol = "routed_block_fp8"
     kernels = [event.name for event in probe.events() if symbol in event.name]
     if adapter._decode_runtime.single_node_sm103_inference and not sm103_fp8:
         assert adapter._decode_runtime.native.buffer.decode_capacity > 0

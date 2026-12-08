@@ -101,6 +101,7 @@ struct BF16Checkpoint {
     uint16_t* gate_up;
     float* weights;
     int* origins;
+    uint8_t* x_sf = nullptr;
 };
 
 struct Workspace {

@@ -158,7 +158,18 @@ def main():
                     starts = torch.nn.functional.pad(ends[:-1], (1, 0))
                     tail = row >= (starts + local)[expert]
                     assert torch.equal(origins < 0, tail)
-                    for saved in (sx, ab, gates):
+                    if precision == "nvfp4":
+                        from weftmoe.nvfp4 import saved_x_panels
+
+                        data, _ = saved_x_panels(sx, h)
+                        packed = data.view(-1, h, 64).transpose(1, 2)
+                        # Two adjacent token rows share the low/high nibbles.
+                        pairs = tail.view(-1, 64, 2)
+                        assert torch.count_nonzero((packed & 15)[pairs[:, :, 0]]) == 0
+                        assert torch.count_nonzero((packed >> 4)[pairs[:, :, 1]]) == 0
+                    else:
+                        assert torch.count_nonzero(sx[tail]) == 0
+                    for saved in (ab, gates):
                         assert torch.count_nonzero(saved[tail]) == 0
                 tensors = (
                     (result.output, *rt.backward(result, data[3]))

@@ -254,7 +254,7 @@ class MasterWeights:
             self.adapter.fp8_weights = {
                 layer: (tuple(p._version for p in self.adapter._parameters(layer)),
                         _seal_weights(weights if len(weights) == 4 else (*weights, None, None),
-                                      self.adapter.weight_version, cache_key=id(layer), power2=True))
+                                      self.adapter.weight_version, cache_key=id(layer)))
                 for layer, weights in self.weights.items()
             }
         self.dirty = False

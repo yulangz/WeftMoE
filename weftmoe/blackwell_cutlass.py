@@ -78,6 +78,9 @@ def quantize_extension(major, minor):
     )
 
 
+FORWARD_TILES = (16, 32, 64, 128, 192, 240)
+
+
 def tile_m(ranks, experts, rows, topk):
     expected = rows * ranks * topk / experts
     if expected <= 24:
@@ -86,10 +89,10 @@ def tile_m(ranks, experts, rows, topk):
     blocks = math.ceil(covered / 240)
     if blocks == 1 and covered > 192 and experts // ranks < 14:
         blocks = 2
-    return next(m for m in (64, 128, 192, 240) if blocks * m >= covered)
+    return next(m for m in FORWARD_TILES[2:] if blocks * m >= covered)
 
 
-DECODE_TILES = (16, 32, 64, 128, 192, 240)
+DECODE_TILES = FORWARD_TILES
 
 
 def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
@@ -156,7 +159,8 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     # One pipeline stage holds half the A tile, one B tile, and the full/empty barriers.
     stage = align_smem(m // 2 * k // 2 if fp4 else m * k) + (128 * k // 2 if fp4 else 256 * k) + 16
     if fp4:
-        stage += (sf + 128) * (k // 16)
+        stage += (sf + 128) * (k // 16) + (16 if save else 0)
+        fixed += 0 if save else 16
     stages = (232448 - fixed) // stage
     if stages < 2:
         raise ValueError("Insufficient shared memory for the requested MoE shape")
@@ -249,7 +253,7 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
 def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=None):
     """Run the owner backward. With pre-staged dY, GIN consumes the returned source slots."""
     b = rt.buffer
-    rows, h = x.shape
+    rows, h = len(x), b.hidden
     i, cap, topk = b.intermediate_hidden, b.num_max_tokens_per_rank, b.num_topk
     device, experts = x.device, len(ends)
 
@@ -260,15 +264,18 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
         return tuple(torch.empty((rows, cols // d), device=device, dtype=torch.uint8) for d in (2, 16))
 
     recv = u = dab = dr = sr = None
-    operands = [0] * 10
+    operands = [0] * 8
     high = [0] * 4
     left = (i, h)
     scales = (1.0,) * 6
     if b.fp4:
+        from .nvfp4 import saved_x_panels
+
         scales = rt.scales
-        dyr, dy_t, u_t, dab_t, x_t = pack(h), pack(h), pack(i), pack(2 * i), pack(h)
+        x_t = saved_x_panels(x, h)
+        dyr, dy_t, u_t, dab_t = pack(h), pack(h), pack(i), pack(2 * i)
         dr, sr = pack(2 * i)
-        operands = ptrs((*dyr, *dy_t, *u_t, *dab_t, *x_t))
+        operands = ptrs((*dyr, *dy_t, *u_t, *dab_t))
         fc2 = (dyr[0], w2.transposed[0], dyr[1], w2.transposed[1])
         fc1 = (dr, w1.transposed[0], sr, w1.transposed[1])
         grad2 = (dy_t[0], u_t[0], dy_t[1], u_t[1])
@@ -285,8 +292,8 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
     dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
     partial = gates.new_empty((rows, i // 128))
-    counters = torch.empty(5 + 2 * (rows // 128) + 2 * int(b.fp4), device=device, dtype=torch.int32)
-    dx = x.new_empty(dy.shape) if dy is not None else None
+    counters = torch.empty(5 + 2 * (rows // 128) + int(b.fp4), device=device, dtype=torch.int32)
+    dx = dy.new_empty(dy.shape) if dy is not None else None
     dg = gates.new_empty(routes.shape) if routes is not None else None
     base = b.buffer.data_ptr()
     offset = b.buffer.nbytes - cap * topk * h * 2
@@ -490,6 +497,8 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
             raise ValueError("Die-local weight snapshots require a die-affinity runtime")
         weights = ([v.data_ptr() for v in (*first, *second)] if b.fp4
                    else [first.data_ptr(), 0, second.data_ptr(), 0])
+    saved_ptrs = [t.data_ptr() for t in saved] if saved else [0] * 7
+    saved_ptrs.append(saved_ptrs[3] + len(saved[3]) * (b.hidden // 2) if b.fp4 and saved else 0)
     kernel.run(
         b.layout,
         b.peers,
@@ -501,7 +510,7 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         y.data_ptr(),
         weights, extra,
         [first[1].stride(-1), second[1].stride(-1)] if b.fp4 else [0, 0],
-        [v.data_ptr() for v in saved] if saved else [0] * 7,
+        saved_ptrs,
         b.domains.data_ptr(),
         tensor_scales,
         torch.cuda.current_stream(b.device).cuda_stream,

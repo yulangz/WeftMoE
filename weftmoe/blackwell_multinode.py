@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 
 from .blackwell import BlackwellRuntime, _sorted_route_keys
-from .nvfp4 import NVFP4Runtime, _encode_row, _pack_rows, forward_weights, save_routed_x
+from .nvfp4 import NVFP4Runtime, _encode_row, forward_weights
 from .blackwell_gin import RailWindow
 
 
@@ -275,8 +275,7 @@ class MultiNodeRuntime(BlackwellRuntime):
             compute_sms=compute_sms,
         )
         self.nvfp4 = self.buffer.fp4
-        self.compact_nvfp4 = self.nvfp4 and not training
-        payload = hidden // 2 + hidden // 16 if self.compact_nvfp4 else hidden * 2
+        payload = hidden // 2 + hidden // 16 if self.nvfp4 else hidden * 2
         self.packet_stride = triton.cdiv(16 + self.cap * (payload + 8 * top_k), 128) * 128
         self.return_stride = self.cap * top_k * hidden * 2
         self.grad_stride = self.cap * (hidden + top_k) * 4
@@ -310,7 +309,7 @@ class MultiNodeRuntime(BlackwellRuntime):
             self.node,
             triton.next_power_of_2(k),
             triton.next_power_of_2(h),
-            self.compact_nvfp4,
+            self.nvfp4,
         )
         return owner
 
@@ -345,8 +344,8 @@ class MultiNodeRuntime(BlackwellRuntime):
                 self.dispatch_packet()
             _unpack[(cap, nodes)](
                 data,
-                b.x if self.compact_nvfp4 else self.input_buffer,
-                b.x_sf.view(torch.uint8) if self.compact_nvfp4 else b.x,
+                b.x,
+                b.x_sf.view(torch.uint8) if self.nvfp4 else b.x,
                 b.topk_idx,
                 b.topk_weights,
                 cap,
@@ -357,7 +356,7 @@ class MultiNodeRuntime(BlackwellRuntime):
                 self.packet_stride,
                 bk,
                 bh,
-                self.compact_nvfp4,
+                self.nvfp4,
             )
             ids = b.topk_idx[: cap * nodes].view(nodes, cap * k)
             prefix = (ids >= 0).cumsum(1, dtype=torch.int32)
@@ -376,10 +375,6 @@ class MultiNodeRuntime(BlackwellRuntime):
                         w1, w2, (self.scales.w1, self.scales.w2), b.die_affinity, save,
                     )
                 sx, sm = scales
-                if not self.compact_nvfp4:
-                    _pack_rows[(cap * nodes, triton.cdiv(h, 512))](
-                        self.input_buffer, b.x, b.x_sf.view(torch.uint8), sx, 1, h, 512, False, False
-                    )
                 options["tensor_scales"] = (
                     sx * prepared.tensor_scales[0],
                     sm,
@@ -392,8 +387,6 @@ class MultiNodeRuntime(BlackwellRuntime):
             self.launch(self.dummy, a, c, b, **options)
             if on_launch is not None:
                 on_launch(ready)
-            if self.nvfp4 and save:
-                save_routed_x(self, buffers[-4], buffers[-1])
             bcap = b.num_max_tokens_per_rank
             mailbox = b.buffer[-bcap * k * h * 2 :].view(torch.bfloat16)
             tx = data[self.send_offset : self.recv_offset].view(torch.bfloat16)

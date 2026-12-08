@@ -3,18 +3,37 @@
 
 #include "fused/comm/barrier.cuh"
 #include "fused/ptx/utils.cuh"
+#include "fused/ptx/tma.cuh"
+#include <cute/arch/copy_sm90_tma.hpp>
 
 namespace weftmoe::sm100::comm {
 
+// Dispatch issues the last load before fetching the gate and scales.
+template <unsigned Bytes>
+CUTLASS_DEVICE void begin_pull(const void *scratch, const void *src,
+                               cutlass::arch::ClusterTransactionBarrier *barrier) {
+    ptx::tma_load_1d(scratch, src, barrier, Bytes);
+    ptx::mbarrier_arrive_and_set_tx(barrier, Bytes);
+}
+
+template <unsigned Bytes, bool Save = false>
+CUTLASS_DEVICE void finish_pull(const void *dst, const void *scratch, cutlass::arch::ClusterTransactionBarrier *barrier,
+                                unsigned &phase, const void *saved = nullptr) {
+    ptx::mbarrier_wait_and_flip_phase(barrier, phase);
+    ptx::tma_store_1d(dst, scratch, Bytes);
+    if constexpr (Save) ptx::tma_store_1d(saved, scratch, Bytes);
+    cute::tma_store_arrive();
+    ptx::tma_store_wait<0>();
+}
+
 template <uint32_t kNumExperts, uint32_t kNumTopk, uint32_t kNumRanks, uint32_t kNumSMs,
           uint32_t kNumDispatchThreads, uint32_t kDispatchBarrierIdx, uint32_t kDispatchGridSyncIndex,
-          bool kSave>
-CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const layout::SymBuffer<kNumRanks>& sym_buffer,
+          bool kSave, typename Id>
+CUTLASS_DEVICE void dispatch_training(const layout::Workspace& workspace, const Id* routes, const layout::SymBuffer<kNumRanks>& sym_buffer,
                                 uint32_t num_tokens, uint32_t* counts, const layout::BF16Checkpoint& checkpoint) {
     constexpr uint32_t kNumTokensPerWarp = 32 / kNumTopk;
     constexpr uint32_t kNumDispatchWarps = kNumDispatchThreads / 32;
     constexpr uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks;
-    const auto& workspace = buffer.workspace;
     const uint32_t sm_idx = blockIdx.x, thread_idx = threadIdx.x;
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync(), lane_idx = ptx::get_lane_idx();
     WEFT_STATIC_ASSERT(kNumTopk <= 32, "Invalid number of topk");
@@ -30,8 +49,8 @@ CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const
             int expert_idx = -1;
             if (i + (lane_idx / kNumTopk) < num_tokens and lane_idx < kNumActivateLanes) {
                 expert_idx = static_cast<int>(
-                    buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[i * kNumTopk + lane_idx]);
-                if (expert_idx >= 0)
+                    routes[i * kNumTopk + lane_idx]);
+                if (uint32_t(expert_idx) < kNumExperts)
                     process(i * kNumTopk + lane_idx, expert_idx);
             }
             __syncwarp();
@@ -96,6 +115,14 @@ CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const
         }
     }
     ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+}
+
+template <uint32_t Experts, uint32_t Top, uint32_t Ranks, uint32_t SMs, uint32_t Threads,
+          uint32_t Barrier, uint32_t Grid, bool Save>
+CUTLASS_DEVICE void dispatch_training(const layout::MegaMoEBuffer& buffer, const layout::SymBuffer<Ranks>& sym,
+                                      uint32_t tokens, uint32_t* counts, const layout::BF16Checkpoint& checkpoint) {
+    dispatch_training<Experts, Top, Ranks, SMs, Threads, Barrier, Grid, Save>(
+        buffer.workspace, buffer.input_topk_idx_buffer.get_base_ptr<int64_t>(), sym, tokens, counts, checkpoint);
 }
 
 // State carried by a dispatch warp as it traverses the received row directory.
