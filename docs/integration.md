@@ -42,7 +42,7 @@ Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑�
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
 router/shared experts 保持原实现。
 
-**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 FP8/NVFP4 权重。SM103 的 FP8 前反向共用一份权重和 128×128 block scale。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
+**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 FP8/NVFP4 权重。SM103 的 FP8 前反向共用一份权重和 32×32 block scale。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
 
 对 BF16，若本 rank 某层的 routed expert 参数共 `W` 字节，该层有 `m` 个前向已完成、反向尚未完成的 micro-batch，则双域副本额外占 `m × W` 字节，加上原参数共 `(m + 1) × W` 字节。PP 1F1B 按本 stage 各层实际在途数累加；整层重算的首次 `no_grad` 前向不保留副本。生产训练建议用 `bind_fp32_masters`（支持的 AReaL GPU-staged AdamW/Muon）或 `bind_optimizer`（原生 PyTorch AdamW），让同一次参数更新内的 micro-batch 共用每层一份双域权重。
 
@@ -131,7 +131,7 @@ with canonical_weights(recover=True):
     model.load_state_dict(last_good_state, strict=True)
 ```
 
-SGLang 在计算 KV/Mamba 容量前也预热 training/decode workspace。FP8 在同一阶段完成量化、释放 BF16 专家 storage，并将持久显存计入 KV 预算。
+SGLang 在计算 KV/Mamba 容量前预热推理工作区。B300 的 prefill 和 decode 共用一份工作区。FP8 在同一阶段完成量化、释放 BF16 专家 storage，并将持久显存计入 KV 预算。
 
 FP8 rollout 在初次加载后量化并释放该层 BF16 GPU storage。后续 AWEX 更新直接接收训练侧
 FP8 权重字节（uint8 view）和 FP32 block scale，不恢复 BF16，不重新量化。
@@ -148,17 +148,17 @@ AWEX 确定下一次完整覆盖权重时调用 `suspend(..., discard_fp8=True)`
 `WeftMoE decode graph recapture wall time`，不把它混入权重传输耗时。
 AWEX 包和协议不变，兼容代码位于 AReaL 的 adapter 层。
 
-- 各 EP rank 按同一执行阶段选择内核。Prefill 使用 `training`，decode 图回放使用 `decode`。
+- B300 上各 EP rank 的 prefill 和 decode 图回放共用前向调度。Hopper 按执行阶段选择内核。
 - TP attention 输入先按行分片，结果按模型原有 TP 布局合并。
 - DP attention 保持 DP-local 输入/输出，避免额外的 MoE all-gather/reduce-scatter；
   Qwen3.5 shared expert 在推理侧复制，AWEX 的 sharding 元数据必须与之匹配。
 
-decode 是机内协议，因此 rollout EP group 应留在单节点；训练 EP16 不要求 rollout 也使用跨机 EP16。
+Hopper 的专用 decode 是机内协议，因此 rollout EP group 应留在单节点；训练 EP16 不要求 rollout 也使用跨机 EP16。
 不能只设置 `AREAL_USE_WEFTMOE=1` 就让原版 `python -m sglang.launch_server` 自动安装 hook；
 可使用下面已接入的 AReaL worker，或在自己的 worker 入口显式调用 `install()`。
 
 BF16 共卡切换由 `suspend(model_runner)` / `resume(model_runner)` 管理：默认保留 decode 图，
-释放 prefill runtime。恢复时原址刷新双域 BF16 权重，保留的 decode 图可直接回放。
+B300 同时保留图引用的公共工作区。Hopper 释放独立的 prefill runtime。恢复时原址刷新双域 BF16 权重，保留的 decode 图可直接回放。
 显存紧张可设 `WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS=0`，代价是释放后需要重新准备图。
 模型权重地址改变时不能继续回放旧图。最终退出使用 `close(model_runner)`。
 

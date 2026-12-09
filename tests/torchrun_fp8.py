@@ -47,6 +47,27 @@ def compare(name, actual, expected, rank):
     assert agreed.item(), (name, values, 'at least one rank failed BF16 global diff')
 
 
+def routed_rows(runtime, origins, source, lengths):
+    slots = origins.long()
+    cap = runtime.native.cap
+    tokens = slots.clamp_min(0) // runtime.top_k
+    starts = source.new_tensor([0, *lengths[:-1]], dtype=torch.int64).cumsum(0)
+    rows = source[starts[tokens // cap] + tokens % cap]
+    return torch.where(slots[:, None] >= 0, rows, 0)
+
+
+def check_row_panel(packed, scales, rows):
+    if not len(rows):
+        return
+    expected = quantize_fp8(rows)
+    assert torch.equal(packed.view(torch.uint8), expected.data.view(torch.uint8))
+    words = scales.view(-1, rows.shape[-1] // 128, 32, 4).transpose(2, 3).reshape(-1, rows.shape[-1] // 128, 128)
+    exponents = expected.scales.view(torch.int32).reshape(-1, 128, rows.shape[-1] // 128, 4) >> 23
+    packed_sf = sum(exponents[..., j] << (8 * j) for j in range(4))
+    assert torch.equal(words, packed_sf.transpose(1, 2))
+
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
@@ -69,7 +90,7 @@ def main():
     # Independent scales across both axes, including gate/up halves. Uniform
     # random matrices otherwise tend to choose the same scale in every block.
     def block_factors(n):
-        return 2.0 ** ((torch.arange(n, device="cuda") // 128) % 3 - 1)
+        return 2.0 ** ((torch.arange(n, device="cuda") // 32) % 3 - 1)
     all_w1.mul_(block_factors(2 * i)[:, None] * block_factors(h)[None, :])
     all_w2.mul_(block_factors(h)[:, None] / block_factors(i)[None, :])
     all_x.mul_(block_factors(h))
@@ -138,20 +159,47 @@ def main():
                 torch.testing.assert_close(before, after, rtol=0, atol=0)
             print(rank, "MIXED_BF16_FP8_POOL_PASS", flush=True)
             del probe, bf16_before, bf16_after
-        # Prequantized X/dY must reproduce the same source packets. Exercise
+        # Check the supported source formats on each architecture. Exercise
         # mixed input formats across ranks, empty sources and reverse BWD order.
         qx, qdy = quantize_fp8(x.detach()), quantize_fp8(dy)
         baseline = runtime.forward_fp8(x.detach(), local_routes, gates.detach(),
                                        local_weights, weight_grad_dtype=torch.bfloat16)
-        baseline_values = (baseline.output, *runtime.backward(baseline, dy))
+        blackwell = torch.cuda.get_device_capability() == (10, 3)
+        if blackwell and runtime.nodes == 1:
+            from unittest.mock import patch
+            origins, packed, scales = baseline.state[2], baseline.state[4], baseline.state[5]
+            check_row_panel(packed, scales, routed_rows(runtime, origins, all_x, lengths))
+            rows = routed_rows(runtime, origins, all_dy, lengths)
+            # Capture routed operands to detect a silent second rounding of dY-transpose.
+            panels = []
+            allocate = runtime.native.panels
+            def capture(*args, **kwargs):
+                result = allocate(*args, **kwargs)
+                panels.append(result)
+                return result
+            with patch.object(runtime.native, "panels", capture):
+                gradients = runtime.backward(baseline, dy)
+            check_row_panel(*panels[1], rows)
+            if len(rows):
+                transposed = rows.reshape(-1, 128, h).transpose(1, 2).reshape(-1, 128).contiguous()
+                expected = quantize_fp8(transposed)
+                actual, sf = panels[3]
+                assert torch.equal(actual.view(torch.uint8).reshape(-1, 128), expected.data.view(torch.uint8))
+                words = sf.view(-1, 32, 4).transpose(1, 2).reshape(-1)
+                exponents = expected.scales.view(-1, 4).view(torch.int32) >> 23
+                assert torch.equal(words, sum(exponents[:, j] << (8 * j) for j in range(4)))
+        else:
+            gradients = runtime.backward(baseline, dy)
+        baseline_values = (baseline.output, *gradients)
         pending = []
-        for mode in ("x", "dy", "both"):
-            source = qx if mode != "dy" else x.detach()
+        for mode in (("x", "bf16") if blackwell else ("x", "dy", "both")):
+            source = qx if mode in ("x", "both") else x.detach()
             tape = runtime.forward_fp8(source, local_routes, gates.detach(), local_weights,
                                        synchronize=False, weight_grad_dtype=torch.bfloat16)
             pending.append((tape, mode))
+        upstream = dy.T.contiguous().T if blackwell else dy
         for tape, mode in reversed(pending):
-            grads = runtime.backward_async(tape, qdy if mode != "x" else dy)
+            grads = runtime.backward_async(tape, qdy if mode in ("dy", "both") else upstream)
             for value, expected_value in zip((tape.output, *grads), baseline_values):
                 torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
         runtime.drain()
@@ -159,7 +207,7 @@ def main():
         tape = runtime.forward_fp8(quantize_fp8(x.detach()) if rank % 2 else x.detach(),
                                    local_routes, gates.detach(), local_weights,
                                    synchronize=False, weight_grad_dtype=torch.bfloat16)
-        grads = runtime.backward_async(tape, quantize_fp8(dy) if rank % 2 == 0 else dy)
+        grads = runtime.backward_async(tape, quantize_fp8(dy) if not blackwell and rank % 2 == 0 else dy)
         for value, expected_value in zip((tape.output, *grads), baseline_values):
             torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
         runtime.drain()
@@ -188,12 +236,12 @@ def main():
         alignment_tape = runtime.forward_fp8(qx, local_routes, gates.detach(), local_weights)
         for entry in ((runtime, runtime.native) if len(x) else ()):
             try:
-                entry.backward(alignment_tape, bad_dy)
+                entry.backward(alignment_tape, qdy if blackwell else bad_dy)
             except (ValueError, RuntimeError) as error:
-                assert "align" in str(error), error
+                assert ("BF16" if blackwell else "align") in str(error), error
             else:
-                raise AssertionError("misaligned FP8 dY was accepted")
-        runtime.backward(alignment_tape, qdy)
+                raise AssertionError("invalid dY was accepted")
+        runtime.backward(alignment_tape, dy if blackwell else qdy)
         torch.cuda.synchronize()  # invalid views must not poison the context
         del bad_x, bad_dy, alignment_tape
         del pending, tape, baseline, baseline_values, grads, qx, qdy
@@ -251,7 +299,7 @@ def main():
         scales[..., :upper, ::2] = q.scales[..., :upper, ::2]
         if local:
             data, scales = data.chunk(world)[rank], scales.chunk(world)[rank]
-        return FP8Tensor(data, scales, tuple(data.shape), 128)
+        return FP8Tensor(data, scales, tuple(data.shape), q.block_rows)
     checkpoint = prepare_fp8_weights(imported(weights.w1, 1.125), imported(weights.w2, 0.875))
     local_checkpoint = prepare_fp8_weights(imported(weights.w1, 1.125, True),
                                           imported(weights.w2, 0.875, True))

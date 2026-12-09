@@ -268,7 +268,7 @@ def participate_idle_layers(model):
 
 @torch.no_grad()
 def _prepare_memory_budget(model):
-    """Prepare compute weights and training/decode storage before SGLang sizes KV."""
+    """Prepare compute weights and inference workspaces before SGLang sizes KV."""
     global _decode_batch, _eager_pending
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -287,11 +287,8 @@ def _prepare_memory_budget(model):
         nvfp4_parameter_map(model)
     previous_decode = _decode_batch
     try:
-        # Allocate both transport workspaces before KV/Mamba capacity is
-        # chosen. A one-token zero-gate warmup uses
-        # the same preparation path as real prefill/decode, without attention
-        # state or an extra estimate that can drift from native allocations.
-        for decode in (False, True):
+        # SM103 shares its prefill workspace with every decode bucket.
+        for decode in ((False,) if torch.cuda.get_device_capability() == (10, 3) else (False, True)):
             _decode_batch = decode
             for layer in layers:
                 device = layer.w13_weight.device
@@ -306,7 +303,7 @@ def _prepare_memory_budget(model):
         torch.cuda.empty_cache()
         logging.getLogger(__name__).info(
             "Prepared %s WeftMoE before KV sizing: %d layers; "
-            "training/decode workspaces included in available-memory measurement",
+            "inference workspaces included in available-memory measurement",
             "NVFP4" if nvfp4 else "FP8" if _use_fp8() else "BF16", len(layers),
         )
     finally:
@@ -564,10 +561,8 @@ def install(*, batch_invariant=True):
                 triton.next_power_of_2(hidden), triton.next_power_of_2(k))
         runtime = _runtime
         # Select by collective phase, never by a rank's actual token count.
-        # All captured decode buckets use the decode kernel;
-        # dynamic prefill and training retain the tuned training specialization.
         decode = capturing if _decode_batch is None else _decode_batch
-        if decode:
+        if decode and torch.cuda.get_device_capability(x.device) != (10, 3):
             if _decode_runtime is None:
                 capacity = api.workspace_tokens(decode=True)
                 if not rows_are_dp_sharded:
@@ -812,8 +807,9 @@ def suspend(model_runner, *, discard_fp8=False):
             if holder.nvfp4 is not None and isinstance(holder.nvfp4.fc1[0], torch.Tensor):
                 holder.wire_buffers = None
                 holder.move_nvfp4(torch.device("cpu"))
-    else:
+    elif _runtime is not None and torch.cuda.get_device_capability() != (10, 3):
         _release_prefill()
+    # Retained SM103 decode graphs reference the common inference workspace.
     _sglang_bf16.restore_all()
 
 

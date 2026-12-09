@@ -14,6 +14,10 @@ python -m pip install --no-build-isolation .
 
 多机要求各节点使用相同数量的 GPU，EP rank 按节点连续排列。在初始化 NCCL 进程组前配置 HCA 和 GIN。仓库的启动脚本支持本次实测的每 GPU 双 400G RoCE 拓扑。其他集群按实际 HCA 名称和 GIN 后端配置。[网络配置与端口验证](benchmarks-sm100.md#每卡双路-400g-roce)
 
+三种精度共用 NCCL GIN 传输。BF16/NVFP4 在每卡容量达到 4096 时，按容量的一半向上取整切分输入，两段各用一个缓冲区，第二段 dispatch 可与第一段专家计算重叠。FP8 使用单窗口。每个窗口按实际字节数向对端发送数据，最多分给 16 个 GIN context。
+
+前向输出、反向 dX 和 dGate 均按有效路由槽回传。源 rank 按专家顺序用 FP32 累加输出或 dX，并将 dGate 写回原槽位。三种精度的 BWD 均在调用 stream 上启动一个融合 kernel。通信 warpgroup 负责 dY dispatch，并在 dX 槽位就绪后完成 GIN 回传与源端归约，计算 warp 同时处理 dW。双窗口在同一 kernel 内合并专家行，dW 保持一次 K 归约。
+
 ## 调用
 
 假设每个进程已选好本地 GPU，创建了 NCCL 专家并行组 `ep_group`。每个 rank 提供本地 BF16 输入 `x[T,H]`、全局专家编号 `routes[T,K]`（int32）、权重 `gates[T,K]`（FP32），以及本地 BF16 专家参数 `w1[E/EP,2I,H]`、`w2[E/EP,H,I]`。下面以 Qwen35B 的专家形状为例，容量按每个 rank 的最大 token 数设置。
@@ -33,9 +37,9 @@ y = infer.inference(0, x, routes, gates, w1, w2)
 infer.close()
 ```
 
-FP8 使用 E4M3FN，激活量化块为 1×128，权重为 128×128。FWD、prefill、dGrad 和 dW 共用 CUTLASS/CuTe 双 SM GEMM。FC1 用同一套 5D TMA 描述符从普通行序权重交错取 gate 和 up，dGrad 用 MN-major 描述符读取同一份权重。反向通信 warpgroup 将 dY 的 128×128 面板拉到共享内存，一次生成 dGrad 用的行向数据和 dW 用的列向数据。训练前向在专家端保存行向 FP8 X 及其尺度。反向从这份 X 按通道读取，每 128 个 token 重新量化为 dW1 使用的 Xᵀ。通信组处理完 dY 后承担这项工作。当 2I < H 时，两个 epilogue warpgroup 在通信组拉取 dY 时分担约四分之三的 X 面板。权重在更新后准备一次。
+FP8 使用 E4M3FN，激活量化块为 1×32，权重为 32×32。FWD、prefill、dGrad 和 dW 共用 CUTLASS/CuTe 双 SM GEMM。FC1 用同一套 5D TMA 描述符从普通行序权重交错取 gate 和 up，dGrad 用 MN-major 描述符读取同一份权重。FP8 与 NVFP4 的 dY 必须以原始 BF16 传到专家端。专家通信组从同一份 dY 沿通道量化供 dGrad 使用，沿 token 独立量化供 dW2 使用。源端先做行量化会改变列量化的输入。FP8 训练时，dispatch 将行向 X 直接写入专家端的 tape，FC1 通过 TMA 从同一块显存加载。行尺度分别按 FC1 的 M tile 和反向的 128 行面板排列。反向按 32 个专家 token 在本地重量化 Xᵀ，每凑齐 128 行通知 dW1。若两倍专家中间维度小于隐藏维度，两个 epilogue warpgroup 在 dY 通信期间准备 Xᵀ；其余形状由通信 warpgroup 在拉完 dY 后准备。权重在更新后准备一次。
 
-FP8 训练前向与 prefill 共用 BF16/NVFP4 的动态 M 选型（16、32、64、128、192、240），尾块的有效行数向上对齐到 16。双 SM 合算 256 个输出通道，FC1 对应 128 对 gate/up。FP8 沿 K 每 128 个值缩放，反向使用 M128/K128。三种精度共用 16-warp 反向主循环，先预热 FC2 dGrad，再与 FC1 dGrad 交错领取。dGrad 任务领完后整卡依次领取 dW2、dW1，通信 warp 可以与 dW 重叠。自产 FP8 激活和权重的块尺度取能覆盖块内最大幅值的最小 2 的整数次幂，全零块取 1。对外的尺度张量使用 FP32，GEMM 使用 UE8M0 指数。导入 FP8 权重时，非幂次尺度向上取整到可表示的幂，并按新尺度重量化该块一次。
+FP8 训练前向和 prefill 沿用动态 M（16、32、64、128、192、240），MMA 的尾块有效行向上对齐到 16。双 SM 合算 256 个输出通道，FC1 对应 128 对 gate/up。FP8 沿 K 每 32 个值缩放，反向 GEMM 使用 M128/K128 和四级流水。三种精度共用 16-warp 反向主循环，先预热 FC2 dGrad，再与 FC1 dGrad 交错领取。dGrad 任务领完后整卡依次领取 dW2、dW1，通信 warp 可以与 dW 重叠。FP8 BWD 的 epilogue 每次重算 32 行 SwiGLU，随即列量化 U、dA、dB。dY 的两个 32 行缓冲交替用于 TMA 和量化。自产 FP8 激活和权重的块尺度取能覆盖块内最大幅值的最小 2 的整数次幂，全零块取 1。对外的尺度张量使用 FP32，GEMM 使用 UE8M0 指数。导入 FP8 权重时，非幂次尺度向上取整到可表示的幂，并按新尺度重量化该块一次。
 
 ```python
 train = TensorRuntime(**config, training=True, precision="fp8")
@@ -47,7 +51,7 @@ train.close()
 
 推理使用 `training=False, precision="fp8"` 的 runtime，调用 `forward_fp8(x, routes, gates, weights, retain_backward_state=False).output`。双 die 放置沿用 `WEFTMOE_SM103_DIE_AFFINITY=1`，在准备权重和创建 runtime 前设置。[FP8 性能](benchmarks-sm100.md#blockwise-fp8)
 
-NVFP4 训练只需改为 `precision="nvfp4"`。两次前向与四次反向 GEMM 均使用 E2M1 操作数，每 16 个值共享一个 E4M3 块尺度。训练前向在 FC1 的 TMA 将行向 X 和尺度载入共享内存后，从同一份数据按 16 个 token 重量化，直接写出 dW1 所需的 Xᵀ 和尺度。两种方向都使用 E4M3 的完整尾数。Xᵀ 的非零块使用的最小尺度为 2⁻⁹。对外的激活和专家参数梯度为 BF16，gate 梯度为 FP32。从 `weftmoe.nvfp4` 导入 `NVFP4Scales` 后，可用 `nvfp4_scales=NVFP4Scales(x=..., w1=..., intermediate=..., w2=..., dy=..., dgate_up=...)` 配置，所有 EP rank 使用相同的有限正数。NVFP4 推理可在加载层时预打包权重，跨 batch 复用，权重更新后重新打包。
+NVFP4 训练只需改为 `precision="nvfp4"`。两次前向与四次反向 GEMM 均使用 E2M1 操作数，每 16 个值共享一个 E4M3 块尺度。源端 X 由 16 个 warp 沿通道量化。训练前向的 dispatch 将行向 X 直接写入专家端保存区，FC1 从同一地址加载。反向在专家端按 16 个 token 重量化生成 dW1 所需的 Xᵀ，分工与 FP8 相同。两种方向都使用 E4M3 的完整尾数。Xᵀ 的非零块使用的最小尺度为 2⁻⁹。对外的激活和专家参数梯度为 BF16，gate 梯度为 FP32。从 `weftmoe.nvfp4` 导入 `NVFP4Scales` 后，可用 `nvfp4_scales=NVFP4Scales(x=..., w1=..., intermediate=..., w2=..., dy=..., dgate_up=...)` 配置，所有 EP rank 使用相同的有限正数。NVFP4 推理可在加载层时预打包权重，跨 batch 复用，权重更新后重新打包。
 
 ```python
 from weftmoe.nvfp4 import prepare_nvfp4_weights
@@ -100,26 +104,9 @@ export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
 
 本仓库的 B300 EP8 训练前向实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
 
-### 单机 decode
+### 单机推理
 
-在单机推理的 `TensorRuntime` 上设置 `training=False, decode_only=True` 可启用 decode。BF16 使用 `inference`，预打包的 NVFP4 使用 `inference_nvfp4`。按照每卡服务的最大 decode token 数设置 `max_tokens`。同一个 runtime 可以为多种 token 数捕获 CUDA Graph，每个 bucket 在捕获前先预热一次。
-
-decode 为一次调用预留足以容纳全部路由的本地行空间，包括所有 rank 的重复槽都发往同一专家的情况。小批次的 TMA、MMA 和 epilogue warp 根据专家计数独立遍历同一组 FC1、FC2 tiles。较大批次可使用动态任务分配。两种调度均使用 decode 的路由分发、跨卡就绪信号和分段 top-k 归约。一般推理及训练使用 training。
-
-每个源 rank 把自己的计数向量写到各 owner 的独立位置，以 release/acquire 信号发布。各 CTA 在共享内存中汇总本地专家的接收行数，供 pull、调度和清理复用。NVFP4 激活量化与路由排序共用一次 Triton launch。两次 GEMM 的 K 累加顺序、量化尺度和按专家及原始槽号排序的 top-k 归约保持相同。
-
-decode 的离线搜索有两个参数，CTA 的 M 取 16、32、64、128、192、240，任务调度取静态或动态。表项按 SM 数、EP、专家数、H、I、top-k、精度及每卡 token 数匹配。未测过的形状或长度使用负载估计。下面的命令在 8 卡 B300 上搜索一个形状，可用 `--hidden`、`--intermediate`、`--experts` 和 `--top-k` 覆盖模型尺寸。
-
-```bash
-torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_decode.py \
-  --model qwen35b --precision nvfp4 --capacity 512 --tokens 1 16 256 512 \
-  --output build/decode-profile.json
-export WEFTMOE_SM103_DECODE_PROFILE="$PWD/build/decode-profile.json"
-```
-
-搜索时每个候选都与保存反向状态的训练前向逐位比较，同输入也检查 training 推理。候选在相同路由上交错计时，再用留出的路由复测原配置和排名靠前的候选。默认要求确认阶段的 p50 延迟至少降低 1.5% 才替换原配置。环境变量指定的文件覆盖内置表中的对应行。也可在创建 decode runtime 时传入 `decode_plan={16: (32, True)}` 指定本次 runtime 的表，布尔值 `True` 表示静态调度。EP 组在分配工作区前核对配置。
-
-training 和 decode 各自用工作区中的调用序号标记跨卡 FC2 完成信号。decode 的源 rank 收到所有 owner 对本次调用的确认后，可在下一次调用中覆写输入和路由目录。这样也覆盖了空 rank、某个 owner 没有收到该源的 token，以及反复回放同一个 CUDA Graph 的情况。
+B300 的 BF16、FP8 和 NVFP4 使用同一套 prefill/decode 调度。按最大的每卡输入 token 数设置 `max_tokens`，各个 CUDA Graph bucket 在捕获前预热一次。`decode_only=True` 在 SM103 上也走普通推理路径。
 
 单机 SM103 的 BF16 和 NVFP4 推理可在模型加载或更新时准备权重，prefill 和 decode 共用同一份。
 
@@ -127,16 +114,16 @@ training 和 decode 各自用工作区中的调用序号标记跨卡 FC2 完成�
 from weftmoe.blackwell import prepare_bf16_weights
 
 w1_ready, w2_ready = prepare_bf16_weights(w1, w2)
-y_prefill = bf16_training.inference(0, x_prefill, ids_prefill, gates_prefill, w1_ready, w2_ready)
-y_decode = bf16_decode.inference(0, x_decode, ids_decode, gates_decode, w1_ready, w2_ready)
+y_prefill = bf16_runtime.inference(0, x_prefill, ids_prefill, gates_prefill, w1_ready, w2_ready)
+y_decode = bf16_runtime.inference(0, x_decode, ids_decode, gates_decode, w1_ready, w2_ready)
 ```
 
 ```python
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 
 weights = prepare_nvfp4_weights(w1, w2)
-y_prefill = nvfp4_training.inference_nvfp4(0, x_prefill, ids_prefill, gates_prefill, weights)
-y_decode = nvfp4_decode.inference_nvfp4(0, x_decode, ids_decode, gates_decode, weights)
+y_prefill = nvfp4_runtime.inference_nvfp4(0, x_prefill, ids_prefill, gates_prefill, weights)
+y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, weights)
 ```
 
 启用亲和放置时，BF16 的准备函数把每个专家的行分到两个域。NVFP4 默认跟随同一开关，在准备阶段将量化结果直接写入两个域。更新原参数后需要刷新推理快照。旧的三参数 `NVFP4Weights` 消息会在导入时将 FC1 恢复为普通行序；直接封装新行序的量化张量时传 `canonical_rows=True`。
@@ -157,7 +144,7 @@ y_decode = nvfp4_decode.inference_nvfp4(0, x_decode, ids_decode, gates_decode, w
 - **反向调度**。BF16 和 NVFP4 的 FC2/FC1 dGrad 均按输出列划分任务。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。两种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。
   自定义亲和计算 grid 必须比最大调度域的 SM 数更大。148 SM 均衡为 74/74 时要求 `compute_sms > 74`，整卡 148 和双窗口 144 均满足。
 - **BF16 权重**。dGrad 复用前向权重。FC2 沿原 K 顺序读取两个行段，FC1 依次读取 gate 和 up 各自的两个半段。双 SM tile 为 256×256×64。
-- **FP8 权重**。前反向共享两个 die 上的普通行序分片和同一组 128×128 尺度。dGrad 按输出列分工，dW 由整卡计算。
+- **FP8 权重**。前反向共享两个 die 上的普通行序分片和同一组 32×32 尺度。dGrad 按输出列分工，dW 由整卡计算。
 - **NVFP4 权重**。参数更新时同时生成 W 和 Wᵀ。Wᵀ 按 dGrad 的输出列分到两个 die，分界对齐 256 列，块 scale 与对应权重同域。JIT 按 Wᵀ 的常驻布局将 FC2、FC1 的分界列编入反向 kernel，同一布局跨 batch 复用。dGrad 用 128×256×128 双 SM tile 从对应域读取 Wᵀ。
 - **权重更新**。Megatron BF16 在绑定受支持的 staged optimizer 后，从 FP32 master 直接写双域权重。训练共用这份计算权重，对外导出时还原标准参数。SGLang 保留加载器使用的标准参数，在原有双域地址刷新推理副本。
 

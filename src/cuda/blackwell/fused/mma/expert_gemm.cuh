@@ -31,7 +31,7 @@ template <int M> CUTLASS_DEVICE int expert_output_offset(int row, int col) {
     return (col / 64 * M + row) * 64 + ((col % 64) ^ ((row % 8) * 8));
 }
 
-// Block E4M3 uses one exponent per K128 (repeated across four hardware K32 atoms).
+// A K128 stage carries four E8M0 exponents for the four K32 MMA instructions.
 // dGrad reads the original block-scaled weights through an MN-major descriptor.
 template <bool Trans, int M, class Storage>
 CUTLASS_DEVICE void issue_block_fp8(Storage &s, unsigned stage, unsigned acc, bool accumulate,
@@ -40,7 +40,7 @@ CUTLASS_DEVICE void issue_block_fp8(Storage &s, unsigned stage, unsigned acc, bo
     using F8 = cutlass::float_e4m3_t;
     using Copy = cute::SM100_UTCCP_4x32dp128bit_2cta;
     constexpr auto major = Trans ? Major::MN : Major::K;
-    constexpr unsigned sf = 2 * M;
+    constexpr unsigned sf = M == 256 ? M : 2 * M;
     if (cute::elect_one_sync()) {
         auto w = mma::sm100::make_umma_desc<major, 128, 128, 128>(s.smem_b[stage], 0, 0);
         auto a = mma::sm100::make_umma_desc<Major::K, M / 2, 128, 128>(s.smem_a[stage], 0, 0);
@@ -67,8 +67,8 @@ CUTLASS_DEVICE void issue_block_fp8(Storage &s, unsigned stage, unsigned acc, bo
 enum class ExpertFormat { BF16, NVFP4, BlockFP8 };
 
 template <ExpertFormat Format, uint32_t M, uint32_t K, uint32_t Stages, bool Backward = false,
-          class Scheduler, class Storage, class Pipeline, class OnLoad = decltype(nullptr)>
-CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipeline, OnLoad on_load = nullptr) {
+          class Scheduler, class Storage, class Pipeline>
+CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipeline) {
     using namespace cute::UMMA;
     constexpr bool FP4 = Format == ExpertFormat::NVFP4, BlockFP8 = Format == ExpertFormat::BlockFP8;
     constexpr bool TransposeWeight = Backward && !FP4;
@@ -93,6 +93,7 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
     if constexpr (Backward && !FP4 && !BlockFP8)
         dw_act = mma::sm100::make_umma_desc<Major::MN, M / 2, 64, 128>(s.smem_a[0], 0, 0);
     const uint32_t act_base = act.lo, weight_base = weight.lo;
+    constexpr int accumulators = BlockFP8 && M == 256 ? 1 : 2;
     uint32_t stage = 0, phase = 0, iteration = 0;
     typename Scheduler::task_info_t task;
     while (scheduler.get_next_task(task)) {
@@ -104,15 +105,13 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
         }
         mma::sm100::update_instr_desc_with_umma_n(instr, task.get_umma_aligned_valid_m());
         if constexpr (BlockFP8) if (!task.shape_k) continue;
-        auto acc = iteration % 2;
-        pipeline.tmem_empty_barriers[acc].wait(((iteration++ / 2) & 1) ^ 1);
+        auto acc = iteration % accumulators;
+        pipeline.tmem_empty_barriers[acc].wait(((iteration++ / accumulators) & 1) ^ 1);
         ptx::tcgen05_after_thread_sync();
         const auto blocks = task.shape_k / K;
 #pragma unroll 2
         for (uint32_t block = 0; block < blocks; ++block) {
             pipeline.full_barriers[stage].wait(phase);
-            if constexpr (!std::is_same_v<OnLoad, decltype(nullptr)>)
-                on_load(task, block, stage);
             ptx::tcgen05_after_thread_sync();
             const uint32_t a = (dw ? dw_act.lo : act_base) + stage * sizeof(s.smem_a[0]) / 16;
             const uint32_t b = weight_base + stage * sizeof(s.smem_b[0]) / 16;
@@ -183,6 +182,6 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
         }
     }
     if (iteration)
-        pipeline.tmem_empty_barriers[(iteration - 1) % 2].wait(((iteration - 1) / 2) & 1);
+        pipeline.tmem_empty_barriers[(iteration - 1) % accumulators].wait(((iteration - 1) / accumulators) & 1);
 }
 } // namespace weftmoe::sm100

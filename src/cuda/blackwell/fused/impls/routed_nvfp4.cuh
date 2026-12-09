@@ -17,7 +17,6 @@
 #include "fused/mma/expert_gemm.cuh"
 #include "fused/scheduler/mega_moe.cuh"
 #include "fused/scheduler/decode.cuh"
-#include "nvfp4_x_transpose.cuh"
 #include "fused/ptx/tcgen05.cuh"
 #include "fused/ptx/tma.cuh"
 #include "fused/ptx/utils.cuh"
@@ -84,12 +83,6 @@ routed_nvfp4(void* y,
     constexpr uint32_t kNumLocalityDomains =
         L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
         L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
-
-    // All N clusters load the same X. Assign each K block to exactly one writer.
-    constexpr int num_fc1_clusters = L1_SHAPE_N / (2 * BLOCK_N);
-    auto owns_x = [&](const task_info_t &task, unsigned kb) {
-        return task.block_phase == sched::BlockPhase::Linear1 && kb % num_fc1_clusters == task.n_cluster_idx;
-    };
 
     // Template checks
     WEFT_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
@@ -200,7 +193,6 @@ routed_nvfp4(void* y,
         float2 amax_reduction[kNumEpilogueWarps][AMAX_REDUCTION_WARP_BUFFER_SIZE];
         task_info_t task_infos[kNumScheduleStages];
         Barrier dispatch_barriers[kNumDispatchWarps];
-        Barrier x_ready[kSave ? kNumStages : 1], x_read[kSave ? kNumStages : 1];
         Barrier full_barriers[kNumStages];
         Barrier empty_barriers[kNumStages];
         Barrier tmem_full_barriers[kNumEpilogueStages];
@@ -250,10 +242,6 @@ routed_nvfp4(void* y,
                 // Arrive at 2 CTAs, A + B
                 shared_storage.full_barriers[i].init(2 * 2);
                 shared_storage.empty_barriers[i].init(1);
-                if constexpr (kSave) {
-                    shared_storage.x_ready[i].init(1);
-                    shared_storage.x_read[i].init(2);
-                }
             }
             #pragma unroll
             for (uint32_t i = 0; i < kNumEpilogueStages; ++ i) {
@@ -408,8 +396,9 @@ routed_nvfp4(void* y,
 
             const auto src_base_ptr = sym_buffer.map(
                 buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), cursor.current_rank_in_expert_idx);
-            const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr();
             const auto checkpoint_row = kSave ? checkpoint.expert_starts[cursor.current_expert_idx] + cursor.token_idx_in_expert : 0;
+            auto *dst_base_ptr = kSave ? reinterpret_cast<uint8_t *>(checkpoint.x) + size_t(checkpoint_row) * (kHidden / 2)
+                                       : reinterpret_cast<uint8_t *>(buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr());
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
                 const auto dst = math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull);
                 auto scratch = pull_buffer.get_base_ptr();
@@ -451,6 +440,8 @@ routed_nvfp4(void* y,
                 if (j < kNumSFUint32) {
                     const uint32_t sf = remote_sf_ptr[j];
                     local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = sf;
+                    if constexpr (kSave)
+                        reinterpret_cast<uint32_t *>(checkpoint.x_sf)[size_t(checkpoint_row) * kNumSFUint32 + j] = sf;
                 }
             }
             __syncwarp();
@@ -556,9 +547,6 @@ routed_nvfp4(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        // The normal empty barrier releases MMA's read. On owned FC1 blocks,
-        // both CTAs must also finish the transpose before A/SFA can be reused.
-        unsigned pending_x = 0, read_phase = 0;
         // GEMM TMA load warp for tokens with SFA
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
@@ -590,17 +578,11 @@ routed_nvfp4(void* y,
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 
-                if constexpr (kSave) {
-                    const unsigned bit = 1u << stage_idx;
-                    if (pending_x & bit) {
-                        shared_storage.x_read[stage_idx].wait((read_phase & bit) != 0);
-                        read_phase ^= bit;
-                        pending_x ^= bit;
-                    }
-                    if (owns_x(task_info, k_block_idx)) pending_x |= bit;
-                }
                 // Compute token offsets from block index
                 uint32_t m_idx = ring_block_idx * BLOCK_M;
+                if constexpr (kSave)
+                    if (task_info.block_phase == sched::BlockPhase::Linear1)
+                        m_idx = checkpoint.expert_starts[task_info.local_expert_idx] + task_info.m_block_idx * BLOCK_M;
                 uint32_t k_idx = k_block_idx * BLOCK_K;
                 const uint32_t sfa_m_idx = ring_block_idx * SF_BLOCK_M;
                 uint32_t sfa_k_idx = k_block_idx * (BLOCK_K / kSFGroupK);
@@ -686,14 +668,7 @@ routed_nvfp4(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta)
-            expert_gemm<ExpertFormat::NVFP4, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage,
-                [&](const task_info_t &task, unsigned kb, unsigned stage) {
-                    if constexpr (kSave)
-                        if (owns_x(task, kb) && cute::elect_one_sync()) {
-                            shared_storage.x_ready[stage].arrive(0u);
-                            shared_storage.x_ready[stage].arrive(1u);
-                        }
-                });
+            expert_gemm<ExpertFormat::NVFP4, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -735,27 +710,9 @@ routed_nvfp4(void* y,
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
         // Persistently schedule over blocks
-        unsigned x_phase = 0, first_stage = 0;
         uint32_t current_iter_idx = 0;
         task_info_t task_info;
         while (scheduler.get_next_task(task_info)) {
-            if constexpr (kSave) {
-                unsigned blocks = task_info.shape_k / BLOCK_K;
-                if (task_info.block_phase == sched::BlockPhase::Linear1)
-                    for (unsigned kb = task_info.n_cluster_idx; kb < blocks; kb += num_fc1_clusters) {
-                        unsigned stage = (first_stage + kb) % kNumStages;
-                        shared_storage.x_ready[stage].wait((x_phase >> stage) & 1);
-                        x_phase ^= 1u << stage;
-                        save_x_columns<kHidden, BLOCK_M, BLOCK_K, kNumEpilogueThreads>(
-                            shared_storage, checkpoint, task_info, stage, kb, epilogue_thread_idx);
-                        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                        if (epilogue_thread_idx == 0) {
-                            shared_storage.x_read[stage].arrive(0u);
-                            shared_storage.x_read[stage].arrive(1u);
-                        }
-                    }
-                first_stage = (first_stage + blocks) % kNumStages;
-            }
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;

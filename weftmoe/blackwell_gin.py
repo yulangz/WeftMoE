@@ -1,6 +1,7 @@
 """Device-initiated inter-node slices across NCCL's rail team."""
 
 import ctypes
+import weakref
 from functools import cache
 from pathlib import Path
 
@@ -9,10 +10,7 @@ import torch.distributed as dist
 
 
 @cache
-def extension():
-    from torch.utils.cpp_extension import load
-    from .jit import source_root
-
+def nccl_library():
     # Resolve the SONAME binding. PyTorch can additionally dlopen its wheel's
     # absolute filename even when a matching NCCL was preloaded by the caller.
     class DlInfo(ctypes.Structure):
@@ -31,6 +29,15 @@ def extension():
     include = lib.parent.parent / "include"
     if not (include / "nccl_device.h").exists():
         raise RuntimeError(f"Missing NCCL device headers in {include}")
+    return lib, include
+
+
+@cache
+def extension():
+    from torch.utils.cpp_extension import load
+    from .jit import source_root
+
+    lib, include = nccl_library()
     major, minor = torch.cuda.get_device_capability()
     return load(
         name=f"weftmoe_gin_{major}{minor}",
@@ -91,3 +98,64 @@ class RailWindow:
     def close(self):
         self.data = None
         self.handle.close()
+
+
+_local_groups = weakref.WeakKeyDictionary()
+
+
+def _local_team(group, lanes, node):
+    # A single local team belongs to the parent EP group and can serve many
+    # workspaces. Recreating hashed c10d subgroups after destroy can read the
+    # previous NCCL bootstrap ID from a long-lived store.
+    if group not in _local_groups:
+        ranks = dist.get_process_group_ranks(group)
+        _local_groups[group] = dist.new_group(
+            ranks[node * lanes : (node + 1) * lanes], backend="nccl", use_local_synchronization=True
+        )
+    return _local_groups[group]
+
+
+def rail_compute_sms(device):
+    # The pipelined forward leaves space for dispatch on the other window.
+    return (torch.cuda.get_device_properties(device).multi_processor_count - 4) // 4 * 4
+
+
+class NodeTransport:
+    """Node-local EP team and the GIN dispatch/return window shared by all precisions."""
+
+    def init_team(self, group, nodes):
+        lanes = group.size() // nodes
+        self.nodes, self.node = nodes, group.rank() // lanes
+        self.local_group = _local_team(group, lanes, self.node)
+
+    def init_window(self, group, capacity, row_bytes, return_bytes, *, dy_row_bytes=0):
+        self.packet_stride = (16 + capacity * row_bytes + 127) // 128 * 128
+        # Backward dispatch uses original BF16 dY even when forward sends packed X.
+        self.send_offset = self.nodes * max(self.packet_stride, capacity * dy_row_bytes)
+        self.recv_offset = self.send_offset + self.nodes * return_bytes
+        self.rail = RailWindow(group, self.recv_offset + self.nodes * return_bytes, self.nodes)
+        self.sizes = torch.empty(self.nodes, dtype=torch.int64, device=self.stream.device)
+
+    def backward_window(self, *, stage, mail, gates, keys, prefix, incoming, stride, cap, rows, experts, saved=()):
+        # Keep the launch descriptor on the host. The forward tape owns its device operands.
+        return [
+            self.rail.handle.connection, self.rail.data.data_ptr(), stage.data_ptr(), mail.data_ptr(), gates.data_ptr(),
+            keys.data_ptr(), prefix.data_ptr(), incoming.data_ptr(), self.send_offset, self.recv_offset,
+            stride, cap, rows, self.node, self.nodes, experts,
+            *([v.data_ptr() for v in saved] + [len(saved[0])] if saved else [0] * 6),
+        ]
+
+    def dispatch_packet(self):
+        self.rail.exchange(0, 0, self.packet_stride, self.sizes, broadcast=True)
+
+    def return_packet(self, stride, sizes):
+        self.rail.exchange(self.send_offset, self.recv_offset, stride, sizes, broadcast=False)
+
+    def usage(self):
+        return dict(**super().usage(), gin_bytes=self.rail.data.nbytes, gin_backend=self.rail.backend)
+
+    def retire_peer_mappings(self):
+        self.stream.synchronize()
+        self.rail.close()
+        super().retire_peer_mappings()
+        self.local_group = None

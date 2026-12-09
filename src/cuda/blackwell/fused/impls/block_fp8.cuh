@@ -1,6 +1,5 @@
 #pragma once
 #include "fused/mma/block_fp8.cuh"
-#include <cooperative_groups.h>
 
 #include "backward_wgrad.cuh"
 #include "backward_comm.cuh"
@@ -43,75 +42,88 @@ template <class T> CUTLASS_DEVICE float4 read_quad(const T *p) {
         return {lo.x, lo.y, hi.x, hi.y};
     }
 }
-// One warp quantizes four channels along the token axis, with one scale per K128.
+// Each octet of lanes reduces 32 values. Different octets quantize
+// independent channels (column layout) or channel groups (row layout).
+template <int Lanes>
+CUTLASS_DEVICE float group_scale(unsigned bits) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int offset = Lanes / 2; offset; offset /= 2)
+        bits = max(bits, __shfl_xor_sync(~0u, bits, offset, Lanes));
+    return quant_scale(bits);
+}
+
 template <int Threads, class Read>
-CUTLASS_DEVICE void store_fp8_columns(Panel out, int m, int ch, int width, Read read) {
-    int tid = threadIdx.x % Threads, lane = tid % 32, r = lane * 4;
+CUTLASS_DEVICE void store_columns32(Panel out, int m, int ch, int width, int group, Read read) {
+    int tid = threadIdx.x % Threads, r = (tid % 8) * 4;
     int64_t base = int64_t(m) * width + ch;
-    for (int col = tid / 32 * 4; col < 128; col += Threads / 8) {
+    for (int col = tid / 8 * 4; col < 128; col += Threads / 2) {
         float4 q[4];
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j < 4; ++j)
             q[j] = read(r + j, col);
         CUTLASS_PRAGMA_UNROLL
         for (int c = 0; c < 4; ++c) {
-            float x0 = reinterpret_cast<const float *>(&q[0])[c], x1 = reinterpret_cast<const float *>(&q[1])[c],
-                  x2 = reinterpret_cast<const float *>(&q[2])[c], x3 = reinterpret_cast<const float *>(&q[3])[c];
-            float sf = quant_scale(__reduce_max_sync(~0u, max4(x0, x1, x2, x3)));
-            if (!lane)
-                out.store(base, col + c, sf);
-            reinterpret_cast<uint32_t *>(out.data)[(base + col + c) * 32 + lane] = pack4(x0, x1, x2, x3, sf);
+            float v[4];
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < 4; ++j)
+                v[j] = reinterpret_cast<const float *>(&q[j])[c];
+            float sf = group_scale<8>(max4(v[0], v[1], v[2], v[3]));
+            if (!(tid % 8))
+                out.store_group(base, col + c, group, sf);
+            reinterpret_cast<uint32_t *>(out.data)[(base + col + c) * 32 + group * 8 + tid % 8] =
+                pack4(v[0], v[1], v[2], v[3], sf);
         }
     }
 }
 
-template <int Threads, int H>
-CUTLASS_DEVICE void requantize_columns(PackedRows &rows, Panel dst, int m, int ch) {
-    store_fp8_columns<Threads>(dst, m, ch, H, [&](int r, int c) {
-        auto q = read_quad(rows.tile[PackedRows::physical(r)] + c);
-        float sf = rows.scale[r];
-        return float4{q.x * sf, q.y * sf, q.z * sf, q.w * sf};
-    });
-}
-
 template <int H, int Top>
-CUTLASS_DEVICE void pack_remote_dy(auto &s, const Args &a, const Sizes &z, int m, int ch, unsigned &phase,
-                                   uint32_t *ready) {
+CUTLASS_DEVICE void pull_dy_panel(auto &s, const Args &a, const Sizes &z, int m, int ch, uint32_t *ready) {
     int tid = threadIdx.x;
-    auto &dy = s.dy;
-    load_quant_rows<128, 128>(
-        dy.tile,
-        [&](int r) {
-            r = PackedRows::logical(r);
-            int ref = a.orig[m * 128 + r], slot = max(ref, 0);
-            auto peer = a.peer[slot / int(z.cap)];
-            auto token = slot % int(z.cap) / Top;
-            dy.scale[r] =
-                ref < 0 ? 0.f
-                        : reinterpret_cast<const float *>(peer + z.sf)[int64_t(token) * (H / 128) + ch / 128];
-            return peer + int64_t(token) * H + ch;
-        },
-        tid, s.pull, phase);
-    ptx::sync_aligned(128, 3);
-    a.dy.store(int64_t(m) * H + ch, tid, dy.scale[tid] ? dy.scale[tid] : 1.f);
-    for (int j = tid; j < 128 * 8; j += 128) {
-        int r = j / 8, c = j % 8;
-        auto &block = reinterpret_cast<uint4 *>(dy.tile[PackedRows::physical(r)])[c];
-        if (!dy.scale[r])
-            block = {};
-        *reinterpret_cast<uint4 *>(a.dy.data + (int64_t(m) * 128 + r) * H + ch + c * 16) = block;
+    const int warp = tid / 32, lane = tid % 32;
+    // Pull original BF16 dY at the expert so both orientations have independent scales.
+    int64_t base = int64_t(m) * H + ch;
+    // The two 32-row TMA buffers fit inside the existing X-transpose scratch.
+    // Each barrier is used twice per panel and starts the next panel at phase zero.
+    auto start = [&](int group) {
+        if (tid < 32) {
+            int slot = max(0, a.orig[m * 128 + group * 32 + tid]);
+            auto *peer = reinterpret_cast<const BF *>(a.peer[slot / int(z.cap)]);
+            ptx::tma_load_1d(s.dy_rows[group % 2][tid], peer + int64_t(slot % z.cap / Top) * H + ch,
+                             &s.pull[group % 2], 256);
+        }
+        if (!tid)
+            s.pull[group % 2].arrive_and_expect_tx(32 * 256);
+    };
+    start(0);
+    for (int group = 0; group < 4; ++group) {
+        if (group + 1 < 4)
+            start(group + 1);
+        s.pull[group % 2].wait(group / 2);
+        auto &tile = s.dy_rows[group % 2];
+        for (int r = warp; r < 32; r += 4) {
+            int row = group * 32 + r;
+            auto *src = &tile[r][lane * 4];
+            if (a.orig[m * 128 + row] < 0)
+                *reinterpret_cast<uint2 *>(src) = {};
+            auto q = read_quad(src);
+            float sf = group_scale<8>(max4(q.x, q.y, q.z, q.w));
+            if (!(lane % 8))
+                a.dy.store_group(base, row, lane / 8, sf);
+            *reinterpret_cast<uint32_t *>(a.dy.data + int64_t(m * 128 + row) * H + ch + lane * 4) =
+                pack4(q.x, q.y, q.z, q.w, sf);
+        }
+        ptx::fence_async_global();
+        ptx::sync_aligned(128, 3);
+        if (!tid && group == 3)
+            ptx::red_add_rel(ready + m, 1u);
+        store_columns32<128>(a.dyt, m, ch, H, group, [&](int r, int c) { return read_quad(&tile[r][c]); });
+        cutlass::arch::fence_view_async_shared();
+        ptx::sync_aligned(128, 3);
     }
-    ptx::fence_async_global();
-    ptx::sync_aligned(128, 3);
-    if (!tid)
-        ptx::red_add_rel(ready + m, 1u);
-    requantize_columns<128, H>(dy, a.dyt, m, ch);
-    cutlass::arch::fence_view_async_shared();
-    ptx::sync_aligned(128, 3);
 }
 // The dispatch ring is tiled by FWD M. Training also preserves the same rows in
 // canonical K128 panels so the backward operand layout is independent of FWD M.
-template <int H, int I, int Top, int M, bool Save>
+template <int H, int Top, int M, bool Save>
 CUTLASS_DEVICE void pull_forward(auto &s, const Args &a, const Sizes &z, unsigned row, unsigned physical,
                                  unsigned sf_tile, unsigned tile_row, int orig, unsigned &phase) {
     constexpr int SF = (M + 127) / 128 * 128;
@@ -130,12 +142,13 @@ CUTLASS_DEVICE void pull_forward(auto &s, const Args &a, const Sizes &z, unsigne
         }
     }
     for (int k = lane; k < H / 128; k += 32) {
-        float sf = reinterpret_cast<float *>(peer + z.sf)[int64_t(token) * (H / 128) + k];
+        auto scales = reinterpret_cast<const float4 *>(peer + z.sf)[int64_t(token) * (H / 128) + k];
+        uint32_t word = (__float_as_uint(scales.x) >> 23) | ((__float_as_uint(scales.y) >> 23) << 8) |
+                        ((__float_as_uint(scales.z) >> 23) << 16) | ((__float_as_uint(scales.w) >> 23) << 24);
         auto ofs = (int64_t(sf_tile) * (H / 128) + k) * SF;
-        a.x.store(ofs + tile_row / 128 * 128, tile_row % 128, sf);
+        a.x.word(ofs + tile_row / 128 * 128, tile_row % 128) = word;
         if constexpr (Save)
-            a.checkpoint_sf[(int64_t(physical / 128) * (H / 128) + k) * 128 + Panel::sf_row(physical % 128)] =
-                Panel::pack(sf);
+            a.saved_x_sf[int64_t(physical / 128) * H + k * 128 + Panel::sf_row(physical % 128)] = word;
     }
     if (!lane) {
         a.orig[row] = orig;
@@ -170,13 +183,12 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
             if (row >= a.ends[e])
                 continue;
             unsigned lane = threadIdx.x % 32;
-            for (int c = lane; c < H / 16; c += 32)
-                reinterpret_cast<uint4 *>(a.x.data + int64_t(row) * H)[c] = {};
             for (int c = lane; c < 2 * I / 8; c += 32)
                 reinterpret_cast<uint4 *>(a.ab + int64_t(row) * 2 * I)[c] = {};
+            for (int c = lane; c < H / 16; c += 32)
+                reinterpret_cast<uint4 *>(a.x.data + int64_t(row) * H)[c] = {};
             for (int k = lane; k < H / 128; k += 32)
-                a.checkpoint_sf[(int64_t(row / 128) * (H / 128) + k) * 128 + Panel::sf_row(row % 128)] =
-                    Panel::pack(1.f);
+                a.saved_x_sf[int64_t(row / 128) * H + k * 128 + Panel::sf_row(row % 128)] = Panel::pack(1.f);
             if (!lane) {
                 a.orig[row] = -1;
                 a.gate[row] = 0;
@@ -194,50 +206,48 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
             while (ptx::ld_acq(empty + Pool::block(logical / M)) < target) {
             }
         }
-        pull_forward<H, I, Top, M, Save>(s, a, z, row, Save ? row : Pool::row(logical),
-                                         Pool::block(logical / M), logical % M, src * z.cap + slot, phase);
+        pull_forward<H, Top, M, Save>(s, a, z, row, Save ? row : Pool::row(logical), Pool::block(logical / M),
+                                logical % M, src * z.cap + slot, phase);
         if (threadIdx.x % 32 == 0)
             ptx::red_add_rel(ready + logical / M, 1u);
     }
 }
+
+// One CTA owns each 128-token by 128-channel panel. Only the dW1 operand
+// loader waits on these counters; dGrad and dW2 may make progress independently.
 template <int H, int Threads>
-CUTLASS_DEVICE void transpose_input(PackedRows &rows, Panel src, Panel dst, int m, int ch) {
+CUTLASS_DEVICE void prepare_x_columns(PackedRows &rows, const Args &a, int blocks, uint32_t *ready) {
     constexpr int barrier = Threads == 128 ? 3 : 4;
-    int tid = threadIdx.x % Threads;
-    if (tid < 128)
-        rows.scale[tid] = src.load(int64_t(m) * H + ch, tid);
-    for (int j = tid; j < 128 * 8; j += Threads) {
-        int r = j / 8, c = j % 8 * 16;
-        *reinterpret_cast<uint4 *>(rows.tile[PackedRows::physical(r)] + c) =
-            *reinterpret_cast<const uint4 *>(src.data + (int64_t(m) * 128 + r) * H + ch + c);
+    const int tid = threadIdx.x % Threads;
+    for (int t = blockIdx.x; t < blocks * (H / 128); t += gridDim.x) {
+        int m = t / (H / 128), ch = t % (H / 128) * 128;
+        if (tid < 128)
+            rows.scale[tid] = a.x.word(int64_t(m) * H + ch, tid);
+        for (int j = tid; j < 128 * 8; j += Threads) {
+            int r = j / 8, c = j % 8 * 16;
+            *reinterpret_cast<uint4 *>(rows.tile[PackedRows::physical(r)] + c) =
+                *reinterpret_cast<const uint4 *>(a.x.data + (int64_t(m) * 128 + r) * H + ch + c);
+        }
+        ptx::sync_aligned(Threads, barrier);
+        for (int group = 0; group < 4; ++group)
+            store_columns32<Threads>(a.xt, m, ch, H, group, [&](int r, int c) {
+                r += group * 32;
+                auto q = read_quad(rows.tile[PackedRows::physical(r)] + c);
+                float sf = __uint_as_float(((rows.scale[r] >> (c / 32 * 8)) & 255u) << 23);
+                return float4{q.x * sf, q.y * sf, q.z * sf, q.w * sf};
+            });
+        ptx::fence_async_global();
+        ptx::sync_aligned(Threads, barrier);
+        if (!tid)
+            ptx::red_add_rel(ready + m, 1u);
     }
-    ptx::sync_aligned(Threads, barrier);
-    requantize_columns<Threads, H>(rows, dst, m, ch);
-    ptx::sync_aligned(Threads, barrier);
-}
-CUTLASS_DEVICE void exchange_epi(auto &s, unsigned &phase) {
-    ptx::sync_aligned(256, 1);
-    if (threadIdx.x == 256) {
-        s.exchanged.arrive(0u);
-        s.exchanged.arrive(1u);
-    }
-    s.exchanged.wait(phase);
-    phase ^= 1;
-    ptx::sync_aligned(256, 1);
 }
 template <int I, int M>
-CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, int sf_tile, int n, int valid,
-                                 unsigned &phase) {
+CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, int sf_tile, int n, int valid) {
     int lane = threadIdx.x % 32, half = side() * 64;
-    // TMA puts 64 gate and 64 up channels in each CTA. Only the row maxima
-    // cross the cluster when forming the 1x128 activation scale.
     constexpr int SF = (M + 127) / 128 * 128;
-    float2 u[M / 8];
-#pragma unroll
-    for (int j = 0; j < M / 8; ++j) {
-        int r = int((threadIdx.x - 256) / 32) + j * 8, c = lane * 2;
-        if (r >= valid)
-            continue;
+    for (int r = (threadIdx.x - 256) / 32; r < valid; r += 8) {
+        int c = lane * 2;
         int interleaved = c / 8 * 16 + c % 8;
         auto read_pair = [&](int col) {
             return *reinterpret_cast<const __nv_bfloat162 *>(s.output + expert_output_offset<M>(r, col));
@@ -249,37 +259,23 @@ CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, 
             *reinterpret_cast<__nv_bfloat162 *>(a.ab + dst + I) = up;
         }
         float g = a.gate[row + r];
-        u[j] = swiglu(gate, up, {g, g}).weighted;
-        unsigned mx = __reduce_max_sync(~0u, __float_as_uint(fmaxf(fabsf(u[j].x), fabsf(u[j].y))));
-        if (!lane)
-            s.maxima[r] = mx;
-    }
-    exchange_epi(s, phase);
-    auto other = cooperative_groups::this_cluster().map_shared_rank(s.maxima, 1 - side());
-#pragma unroll
-    for (int j = 0; j < M / 8; ++j) {
-        int r = int((threadIdx.x - 256) / 32) + j * 8;
-        if (r >= valid)
-            continue;
-        float sf = quant_scale(max(s.maxima[r], other[r]));
-        if (!lane && !side())
-            a.mid.store((int64_t(sf_tile) * (I / 128) + n / 128) * SF + r / 128 * 128, r % 128, sf);
+        auto u = swiglu(gate, up, {g, g}).weighted;
+        float sf = group_scale<16>(__float_as_uint(fmaxf(fabsf(u.x), fabsf(u.y))));
+        if (!(lane % 16))
+            a.mid.store_group((int64_t(sf_tile) * (I / 128) + n / 128) * SF + r / 128 * 128,
+                              r % 128, (half + c) / 32, sf);
         float inv = __uint_as_float(0x7f000000 - __float_as_uint(sf));
-        auto dst = a.mid.data + (int64_t(physical) + r) * I + n + half + lane * 2;
-        *reinterpret_cast<uint16_t *>(dst) =
-            __nv_cvt_float2_to_fp8x2({u[j].x * inv, u[j].y * inv}, __NV_SATFINITE, __NV_E4M3);
+        auto mid = a.mid.data + (int64_t(physical) + r) * I + n + half + c;
+        *reinterpret_cast<uint16_t *>(mid) =
+            __nv_cvt_float2_to_fp8x2({u.x * inv, u.y * inv}, __NV_SATFINITE, __NV_E4M3);
     }
-    exchange_epi(s, phase);
 }
 
-CUTLASS_DEVICE int gate_gradient_offset(int row, int channel) {
-    // Keep the two 64-column halves of dU disjoint while reusing its shared tile for dA.
-    return (channel / 64 * 128 + row) * 64 + ((channel % 64) ^ ((row / 4 % 16) * 4));
-}
-template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m, int n) {
-
-    int lane = threadIdx.x % 32;
-    for (int r = (threadIdx.x - 256) / 32; r < 128; r += 8) {
+template <int Threads, int I>
+CUTLASS_DEVICE void produce_gate_stripe(auto &stripe, const auto &s, const Args &a, int m, int n, int group) {
+    int tid = threadIdx.x % Threads, lane = tid % 32;
+    for (int local = tid / 32; local < 32; local += Threads / 32) {
+        int r = group * 32 + local;
         int c = lane * 4;
         int64_t base = (int64_t(m) * 128 + r) * (2 * I) + n + c;
         alignas(8) BF gate[4], up[4], da[4], db[4];
@@ -307,39 +303,52 @@ template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m
         sum = warp_sum(sum);
         if (!lane)
             a.partial[(int64_t(m) * 128 + r) * (I / 128) + n / 128] = sum;
-        *reinterpret_cast<float4 *>(&s.value[r][(lane * 4) ^ ((r / 4 % 8) * 4)]) =
+        *reinterpret_cast<float4 *>(&stripe.value[local][c ^ ((local / 4 % 8) * 4)]) =
             *reinterpret_cast<float4 *>(u);
-        __syncwarp();
-        int offset = gate_gradient_offset(r, c);
-        *reinterpret_cast<uint2 *>(s.output + offset) = *reinterpret_cast<uint2 *>(da);
-        *reinterpret_cast<uint2 *>(s.db + offset) = *reinterpret_cast<uint2 *>(db);
+        int offset = c ^ ((local / 4 % 8) * 4);
+        *reinterpret_cast<uint2 *>(&stripe.da[local][offset]) = *reinterpret_cast<uint2 *>(da);
+        *reinterpret_cast<uint2 *>(&stripe.db[local][offset]) = *reinterpret_cast<uint2 *>(db);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const BF *d = j ? db : da;
-            float sf = quant_scale(__reduce_max_sync(~0u, max4(d[0], d[1], d[2], d[3])));
-            if (!lane)
-                a.mid.store(int64_t(m) * 2 * I + n + j * I, r, sf);
+            float sf = group_scale<8>(max4(d[0], d[1], d[2], d[3]));
+            if (!(lane % 8))
+                a.mid.store_group(int64_t(m) * 2 * I + n + j * I, r, lane / 8, sf);
             *reinterpret_cast<uint32_t *>(a.mid.data + base + j * I) = pack4(d[0], d[1], d[2], d[3], sf);
         }
     }
-    ptx::sync_aligned(256, 1);
-    store_fp8_columns<256>(a.ut, m, n, I,
-                           [&](int r, int c) { return read_quad(&s.value[r][c ^ ((r / 4 % 8) * 4)]); });
-    for (int which = 0; which < 2; ++which)
-        store_fp8_columns<256>(a.dat, m, n + which * I, 2 * I, [&](int r, int c) {
-            auto *p = which ? s.db : s.output;
-            return read_quad(reinterpret_cast<const BF *>(p + gate_gradient_offset(r, c)));
+}
+
+template <int Threads, int I>
+CUTLASS_DEVICE void consume_gate_stripe(const auto &stripe, const Args &a, int m, int n, int group) {
+    store_columns32<Threads>(a.ut, m, n, I, group, [&](int r, int c) {
+        return read_quad(&stripe.value[r][c ^ ((r / 4 % 8) * 4)]);
+    });
+    for (int side = 0; side < 2; ++side)
+        store_columns32<Threads>(a.dat, m, n + side * I, 2 * I, group, [&](int r, int c) {
+            return read_quad(&(side ? stripe.db : stripe.da)[r][c ^ ((r / 4 % 8) * 4)]);
         });
 }
 
+template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m, int n) {
+    for (int group = 0; group < 4; ++group) {
+        produce_gate_stripe<256, I>(s.stripe, s, a, m, n, group);
+        ptx::sync_aligned(256, 1);
+        consume_gate_stripe<256, I>(s.stripe, a, m, n, group);
+        ptx::sync_aligned(256, 1);
+    }
+}
+
 template <int H, int I, int E, int Top, int World, bool Back, bool DWFloat, bool Affinity,
-          int SMs, int Ring, int M>
+          int SMs, int Ring, int M, bool Save>
 __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
-                                                           const __grid_constant__ Maps maps) {
+                                                           const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail) {
     extern __shared__ __align__(1024) uint8_t storage[];
     using Tile = Storage<M, Back>;
     constexpr int stages = Tile::stages;
-    constexpr auto tmem_cols = utils::get_num_aligned_tmem_cols<2 * M + 4 + Tile::sf_rows / 32>();
+    // Two M256 accumulators would consume all 512 TMEM columns, leaving none for scales.
+    constexpr int accumulators = M == 256 ? 1 : 2;
+    constexpr auto tmem_cols = utils::get_num_aligned_tmem_cols<accumulators * M + 4 + Tile::sf_rows / 32>();
     static_assert(sizeof(Tile) <= 229376 && (!Back || M == 128));
     static_assert(E * World <= 2048);
     auto &s = *reinterpret_cast<Tile *>(storage);
@@ -371,10 +380,8 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         s.tmem_full_barriers[tid].init(1);
         s.tmem_empty_barriers[tid].init(512);
     }
-    if (!tid) {
-        s.exchanged.init(2);
+    if (!tid)
         s.returned.init(256);
-    }
     cutlass::arch::fence_barrier_init();
     cute::cluster_sync();
     if (warp == 8)
@@ -382,8 +389,8 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     cute::cluster_sync();
     const int blocks = z.blocks;
     auto *activated = reinterpret_cast<uint32_t *>(a.ready), *pulled = activated + blocks,
-         *columns = pulled + blocks, *x_columns = columns + blocks,
-         *counters = x_columns + (Back ? blocks : 0), *dw_cursor = counters + 4;
+         *columns = pulled + blocks,
+         *x_columns = columns + blocks, *counters = x_columns + (Back ? blocks : 0), *dw_cursor = counters + 4;
     using Pool = layout::RowPool<false, M, Ring * M>;
     constexpr bool masked = !Back && I <= 4096;
     using Dependency = sched::L2KBlockDependency<masked ? 2 * I : 256, 128, 128>;
@@ -391,7 +398,6 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     auto *first_empty = reinterpret_cast<uint32_t *>(mask) + (masked ? 2 * blocks : 0),
          *second_empty = first_empty + Ring;
     constexpr int pull_tasks = H / 128;
-    unsigned pull_phase = 0;
     BackwardIO io{};
     io.peers = reinterpret_cast<const int64_t *>(a.peer);
     io.dx = reinterpret_cast<cutlass::bfloat16_t *>(a.y);
@@ -404,49 +410,48 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     io.tokens = z.tokens;
     io.topk = Top;
     io.origins = a.orig;
-    auto pack_x = [&]<int T>(PackedRows &scratch) {
-        const int total = blocks * (H / 128);
-        // Wide SwiGLU keeps both epilogue groups busy. For narrow experts they
-        // can prepare three quarters of X while dispatch fetches dY.
-        const int cut = 2 * I >= H ? 0 : math::ceil_div(total, SMs) * 3 / 4 * SMs;
-        int end = T == 128 ? total : min(cut, total);
-        for (int t = blockIdx.x + (T == 128 ? cut : 0); t < end; t += SMs) {
-            int m = t / (H / 128);
-            transpose_input<H, T>(scratch, a.x, a.xt, m, t % (H / 128) * 128);
-            ptx::fence_async_global();
-            ptx::sync_aligned(T, T == 128 ? 3 : 4);
-            if (threadIdx.x % T == 0)
-                ptx::red_add_rel(x_columns + m, 1u);
+    if constexpr (Back) {
+        for (int j = blockIdx.x * blockDim.x + tid; j < 4 * blocks + 7; j += gridDim.x * blockDim.x)
+            a.ready[j] = 0;
+        comm::grid_sync<SMs, 1>(workspace, blockIdx.x, tid, [] { __syncthreads(); });
+        if (warp < 4) {
+            io.dy = reinterpret_cast<const cutlass::bfloat16_t *>(a.source_dy);
+            io.dy_peers = io.peers;
+            io.dy_stride = z.dy_stride;
+            io.dy_inner = z.dy_inner;
+            BackwardComm<World, SMs> comm(io, z.directory);
+            comm.template dispatch_dy<H>(rail);
         }
-    };
+    }
     if (warp < 4) {
         if constexpr (!Back) {
-            if (a.bounds)
-                dispatch<H, I, E, Top, World, SMs, Ring, M, true>(a, z, scheduler, s, sym, pulled,
-                                                                  first_empty);
-            else
-                dispatch<H, I, E, Top, World, SMs, Ring, M, false>(a, z, scheduler, s, sym, pulled,
-                                                                   first_empty);
+            dispatch<H, I, E, Top, World, SMs, Ring, M, Save>(a, z, scheduler, s, sym, pulled, first_empty);
         } else {
             for (int t = blockIdx.x; t < blocks * pull_tasks; t += gridDim.x) {
                 int m = t / pull_tasks;
-                pack_remote_dy<H, Top>(s, a, z, m, t % pull_tasks * 128, pull_phase, pulled);
+                pull_dy_panel<H, Top>(s, a, z, m, t % pull_tasks * 128, pulled);
                 ptx::fence_async_global();
                 ptx::sync_aligned(128, 3);
                 if (!tid)
                     ptx::red_add_rel(columns + m, 1u);
             }
-            pack_x.template operator()<128>(s.dy);
         }
-    } else if (warp >= 8) {
-        if constexpr (Back && 2 * I < H)
-            pack_x.template operator()<256>(s.x_rows);
+    }
+    if constexpr (Back) {
+        // Narrow SwiGLU leaves room before the first epilogue. For wide experts
+        // start that epilogue immediately and reuse the dY scratch after pull.
+        if constexpr (2 * I < H) {
+            if (warp >= 8)
+                prepare_x_columns<H, 256>(s.x_rows, a, blocks, x_columns);
+        } else if (warp < 4) {
+            prepare_x_columns<H, 128>(s.dy, a, blocks, x_columns);
+        }
     }
     auto load_task = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
         bool dw = task.is_wgrad(), producer = task.block_phase == sched::BlockPhase::Linear1;
         int begin = dw ? task.pool_block_idx / 128 : 0, m = task.pool_block_idx;
-        int sf_tile = !Back && !a.bounds ? Pool::block(m) : m;
-        int data_row = (!Back && a.bounds) ? (task.local_expert_idx ? a.ends[task.local_expert_idx - 1] : 0) +
+        int sf_tile = !Back && !Save ? Pool::block(m) : m;
+        int data_row = Save ? (task.local_expert_idx ? a.ends[task.local_expert_idx - 1] : 0) +
                                                  task.m_block_idx * M
                                            : sf_tile * M;
         Dependency dependency(mask + (masked ? m : 0), 0);
@@ -481,7 +486,6 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                 ptx::fence_async_global();
             }
         }
-        uint32_t lane_scale = 0x7f7f7f7f;
         for (unsigned b = 0; b < task.shape_k / 128; ++b) {
             int k = begin + b;
             if (dw) {
@@ -496,22 +500,8 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     ptx::fence_async_global();
                 }
             }
-            uint32_t word = 0x7f7f7f7f;
-            if constexpr (Back) {
-                if (!dw && warp == 5) {
-                    if (b % 32 == 0) {
-                        Matrix w = producer
-                                       ? Matrix{a.hi2, a.sw2, H, I, int(task.local_expert_idx), H / 2}
-                                       : Matrix{a.hi1, a.sw1, 2 * I, H, int(task.local_expert_idx), I / 2};
-                        int n = (task.n_cluster_idx * 2 + side()) * 128;
-                        int kb = min(unsigned(b + tid % 32), task.shape_k / 128 - 1) * 128;
-                        lane_scale = Panel::pack(w.sf(kb, n < w.width ? n : 0));
-                    }
-                    word = __shfl_sync(~0u, lane_scale, b % 32);
-                }
-            }
             s.empty_barriers[stage].wait(phase ^ 1);
-            load<Back, H, I>(s, maps, a, task, k, stage, warp == 5, data_row, sf_tile, word);
+            load<Back, H, I>(s, maps, a, task, k, stage, warp == 5, data_row, sf_tile);
             __syncwarp();
             if (++stage == stages) {
                 stage = 0;
@@ -525,11 +515,11 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         else
             scheduler.template mainloop<first_width, H>(a.domains);
     };
-    unsigned iter = 0, exchange = 0;
+    unsigned iter = 0;
     auto epilogue = [&](const sched::TaskInfo &task) {
         bool dw = task.is_wgrad(), producer = task.block_phase == sched::BlockPhase::Linear1;
         int m = task.pool_block_idx, e = task.local_expert_idx;
-        int row = (!Back && a.bounds) ? (e ? a.ends[e - 1] : 0) + task.m_block_idx * M : m * M;
+        int row = Save ? (e ? a.ends[e - 1] : 0) + task.m_block_idx * M : m * M;
         int n = (task.n_cluster_idx * 2 + side()) * 128;
         if (!Back && producer)
             n = task.n_cluster_idx * 128;
@@ -539,8 +529,8 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     ptx::tma_store_wait<0>();
                 ptx::sync_aligned(256, 1);
             }
-        unsigned acc = iter % 2;
-        s.tmem_full_barriers[acc].wait((iter++ / 2) & 1);
+        unsigned acc = iter % accumulators;
+        s.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
         ptx::tcgen05_after_thread_sync();
         scheduler.release_task_info();
         auto read_bf16 = [&]() {
@@ -550,9 +540,13 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             ptx::tcgen05_before_thread_sync();
         };
         if constexpr (DWFloat) {
-            if (dw)
-                read_accum(s, acc * M, task.valid_m);
-            else
+            if (dw) {
+                bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
+                int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
+                auto *dst = reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1);
+                if (n < w)
+                    store_accum(s, acc * M, task.valid_m, dst + (int64_t(e) * h + task.m_block_idx * M) * w + n, w);
+            } else
                 read_bf16();
         } else
             read_bf16();
@@ -562,14 +556,7 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
             int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
             if (n < w) {
-                if constexpr (DWFloat) {
-                    for (int j = tid - 256; j < M * 32; j += 256) {
-                        int r = j / 32, c = j % 32 * 4;
-                        auto off = (int64_t(e) * h + task.m_block_idx * M + r) * w + n + c;
-                        *reinterpret_cast<float4 *>(reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1) + off) =
-                            *reinterpret_cast<const float4 *>(&s.value[r][c]);
-                    }
-                } else if (tid == 256) {
+                if (!DWFloat && tid == 256) {
                     store_gradient_rows<M>(fc2 ? &maps.dw2 : &maps.dw1, s.output, n,
                                            e * h + task.m_block_idx * M, task.valid_m);
                 }
@@ -579,15 +566,15 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                 if (n < I)
                     backward_gate<I>(s, a, m, n);
             } else {
-                int physical = a.bounds ? m : Pool::block(m);
-                if (!a.bounds) {
+                int physical = Save ? m : Pool::block(m);
+                if constexpr (!Save) {
                     unsigned target = Pool::generation(m) * 2 * ((H + 255) / 256);
                     while (ptx::ld_acq(second_empty + physical) < target) {
                     }
                 }
-                forward_gate<I, M>(s, a, row, a.bounds ? row : physical * M, physical, n,
-                                            task.valid_m, exchange);
-                if (!a.bounds && tid == 256)
+                forward_gate<I, M>(s, a, row, Save ? row : physical * M, physical, n,
+                                            task.valid_m);
+                if (!Save && tid == 256)
                     ptx::red_add_rel(first_empty + physical, 1u);
             }
             ptx::fence_async_global();
@@ -605,7 +592,7 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                         return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
                     });
             if constexpr (!Back)
-                if (!a.bounds && tid == 256)
+                if (!Save && tid == 256)
                     ptx::red_add_rel(second_empty + Pool::block(m), 1u);
         }
         ptx::sync_aligned(256, 1);
@@ -614,9 +601,15 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         if (z.local_return) {
             BackwardComm<World, SMs>(io, z.directory).template combine<H, E * World, Back>();
         }
+#ifdef WEFT_USE_GIN
+        else if constexpr (Back) {
+            BackwardComm<World, SMs> comm(io, z.directory);
+            return_gradients<H, false>(rail, comm);
+        }
+#endif
     };
     run_expert_pipeline<ExpertFormat::BlockFP8, M, 128, stages, Back>(scheduler, s, s, load_task, reserve,
-                                                                       epilogue, combine);
+                                                                     epilogue, combine);
     if constexpr (Back && !DWFloat)
         if (tid == 256)
             ptx::tma_store_wait<0>();

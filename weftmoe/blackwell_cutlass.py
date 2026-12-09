@@ -92,54 +92,12 @@ def tile_m(ranks, experts, rows, topk):
     return next(m for m in FORWARD_TILES[2:] if blocks * m >= covered)
 
 
-DECODE_TILES = FORWARD_TILES
-
-
 def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
     return f"sm103-{sms}-ep{ranks}-e{experts}-h{hidden}-i{intermediate}-k{topk}-{precision}"
 
 
-def decode_key(sms, ranks, experts, hidden, intermediate, topk, precision, *, die_affinity=False):
-    key = sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision)
-    return key + "-die" if die_affinity else key
-
-
-def load_decode_plan(key, override=None):
-    if override is None:
-        with (source_root() / "configs/profiles/sm103_decode.json").open() as file:
-            override = json.load(file).get(key.removesuffix("-die"), {})
-        extra = os.environ.get("WEFTMOE_SM103_DECODE_PROFILE")
-        if extra:
-            with open(extra) as file:
-                entries = json.load(file)
-                override.update(entries.get(key.removesuffix("-die"), {}))
-                if key.endswith("-die"):
-                    override.update(entries.get(key, {}))
-    plan = {}
-    for rows, (m, static) in override.items():
-        if (str(int(rows)) != str(rows) or int(rows) < 1 or type(m) is not int
-                or m not in DECODE_TILES or type(static) is not bool):
-            raise ValueError(f"Invalid decode tuning for {rows} tokens: {(m, static)}")
-        plan[int(rows)] = (m, static and not key.endswith("-die"))
-    return plan
-
-
-def decode_config(ranks, experts, rows, topk):
-    return tile_m(ranks, experts, rows, topk), rows * ranks * topk <= 24 * experts
-
-
-def max_decode_tile(ranks, experts, capacity, topk, plan):
-    # tile_m may decrease when an additional block becomes necessary.
-    largest = max((m for n, (m, _) in plan.items() if n <= capacity), default=0)
-    for rows in range(1, capacity + 1):
-        largest = max(largest, tile_m(ranks, experts, rows, topk))
-        if largest == DECODE_TILES[-1]:
-            break
-    return largest
-
-
 @cache
-def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, decode_capacity, single_cta, static_raster, forward_wave_blocks=0, die_affinity=False):
+def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0, die_affinity=False):
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
     store = 8 if m == 16 else 16 if m <= 64 else 32 if m <= 192 else 24 if fp4 else 40
     store2 = 8 if fp4 and m == 240 else store
@@ -159,8 +117,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     # One pipeline stage holds half the A tile, one B tile, and the full/empty barriers.
     stage = align_smem(m // 2 * k // 2 if fp4 else m * k) + (128 * k // 2 if fp4 else 256 * k) + 16
     if fp4:
-        stage += (sf + 128) * (k // 16) + (16 if save else 0)
-        fixed += 0 if save else 16
+        stage += (sf + 128) * (k // 16)
     stages = (232448 - fixed) // stage
     if stages < 2:
         raise ValueError("Insufficient shared memory for the requested MoE shape")
@@ -187,7 +144,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     args.append(int(save))
     if fp4:
         args.append(int(exact))
-    args.extend([decode_capacity, int(single_cta), int(static_raster), forward_wave_blocks, int(die_affinity)])
+    args.extend([0, 0, 0, forward_wave_blocks, int(die_affinity)])
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -195,9 +152,18 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     return _compile(code, device, smem, sms), k, store
 
 
-def _compile(code, device, smem, sms):
+def _compile(code, device, smem, sms, *, gin=False):
     src, cuda, include, version = _toolchain()
     arch = "".join(map(str, torch.cuda.get_device_capability(device))) + "a"
+    gin_flags = []
+    if gin:
+        from .blackwell_gin import nccl_library
+        _, headers = nccl_library()
+        digest = hashlib.sha256()
+        for header in sorted(headers.rglob("*.h")):
+            digest.update(header.read_bytes())
+        code = "#define WEFT_USE_GIN 1\n// " + digest.hexdigest() + "\n" + code
+        gin_flags = ["-I", str(headers)]
     directory = cache_root() / "blackwell" / version / arch
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / (hashlib.sha256(code.encode()).hexdigest() + ".cubin")
@@ -222,6 +188,7 @@ def _compile(code, device, smem, sms):
                             include,
                             "-I",
                             src,
+                            *gin_flags,
                             cu,
                             "-o",
                             binary,
@@ -233,7 +200,7 @@ def _compile(code, device, smem, sms):
 
 
 @cache
-def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left):
+def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False):
     m, k = (128, 128) if fp4 else (256, 64)
     stage_bytes = (m // 2 + 128) * (k // 2 if fp4 else 2 * k) + (16 * k if fp4 else 8) + 16
     fixed = 2048 + m * 128 * 2
@@ -247,11 +214,11 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
         f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left}>; }}\n"
     )
-    return _compile(code, device, fixed + stages * stage_bytes, sms), m, k
+    return _compile(code, device, fixed + stages * stage_bytes, sms, gin=gin), m, k
 
 
-def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=None):
-    """Run the owner backward. With pre-staged dY, GIN consumes the returned source slots."""
+def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=()):
+    """Dispatch dY, compute expert gradients and combine source slots in one launch."""
     b = rt.buffer
     rows, h = len(x), b.hidden
     i, cap, topk = b.intermediate_hidden, b.num_max_tokens_per_rank, b.num_topk
@@ -269,10 +236,8 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
     left = (i, h)
     scales = (1.0,) * 6
     if b.fp4:
-        from .nvfp4 import saved_x_panels
-
         scales = rt.scales
-        x_t = saved_x_panels(x, h)
+        x_t = pack(h)
         dyr, dy_t, u_t, dab_t = pack(h), pack(h), pack(i), pack(2 * i)
         dr, sr = pack(2 * i)
         operands = ptrs((*dyr, *dy_t, *u_t, *dab_t))
@@ -292,9 +257,9 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
     dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
     partial = gates.new_empty((rows, i // 128))
-    counters = torch.empty(5 + 2 * (rows // 128) + int(b.fp4), device=device, dtype=torch.int32)
-    dx = dy.new_empty(dy.shape) if dy is not None else None
-    dg = gates.new_empty(routes.shape) if routes is not None else None
+    counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128) + int(b.fp4), device=device, dtype=torch.int32)
+    dx = dy.new_empty(dy.shape)
+    dg = gates.new_empty((len(dy), topk))
     base = b.buffer.data_ptr()
     offset = b.buffer.nbytes - cap * topk * h * 2
     io = ptrs(
@@ -321,8 +286,9 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
         *(dy.stride() if dy is not None else (0, 0)),
     ]
     with torch.cuda.device(device):
+        sms = torch.cuda.get_device_properties(device).multi_processor_count if windows else b.sms
         kernel, m, k = _backward_kernel(
-            device.index, b.fp4, experts, h, i, b.sms, b.group.size(), b.die_affinity, *left
+            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows)
         )
         kernel.backward(
             b.fp4,
@@ -338,7 +304,7 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
             ends.data_ptr(),
             counters.data_ptr(),
             torch.cuda.current_stream(device).cuda_stream,
-            len(dy) if dy is not None else -1,
+            len(dy),
             io,
             ptrs((*grad2, dw2)),
             ptrs((*grad1, dw1)),
@@ -347,6 +313,7 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy=None, routes=N
             high,
             left,
             b.domains.data_ptr() if b.die_affinity else 0,
+            windows,
         )
     return dx, dg, dw1, dw2
 
@@ -363,8 +330,6 @@ class ExpertWorkspace:
         *,
         fp4=False,
         compute_sms=None,
-        decode_only=False,
-        decode_plan=None,
     ):
         import torch.distributed._symmetric_memory as symm
 
@@ -381,34 +346,26 @@ class ExpertWorkspace:
         largest_domain_sms = 2 * ((device_sms // 2 + 1) // 2)
         if self.die_affinity and self.sms <= largest_domain_sms:
             raise ValueError(f"Die affinity requires compute_sms > {largest_domain_sms} to cover both domains")
-        self.decode_capacity = capacity if decode_only else 0
-        self.decode_tuning = decode_plan or {}
-        self.max_decode_m = 0
-        if decode_only:
-            # All ranks allocate the same single-window layout. Each owner can
-            # select a smaller M on replay, even when the source lengths differ.
-            self.max_decode_m = max_decode_tile(group.size(), experts, capacity, topk, self.decode_tuning)
         layout = self.layout = native().Workspace(
-            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, self.max_decode_m
+            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0
         )
         cap = self.num_max_tokens_per_rank = layout.capacity
         self.forward_tuning = {}
         self.forward_wave_blocks = None
-        if not decode_only:
-            width = os.environ.get("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS")
-            if width is not None:
-                self.forward_wave_blocks = int(width)
-                if self.forward_wave_blocks < 0:
-                    raise ValueError("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS must be nonnegative")
-            elif profile := os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE"):
-                with open(profile) as file:
-                    entries = json.load(file)
-                for save in (False, True):
-                    key = self.forward_profile_key(save)
-                    for rows, wave in entries.get(key, {}).items():
-                        if type(wave) is not int or wave < 0:
-                            raise ValueError(f"Invalid forward wave width for {key}: {wave}")
-                        self.forward_tuning[save, int(rows)] = wave
+        width = os.environ.get("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS")
+        if width is not None:
+            self.forward_wave_blocks = int(width)
+            if self.forward_wave_blocks < 0:
+                raise ValueError("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS must be nonnegative")
+        elif profile := os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE"):
+            with open(profile) as file:
+                entries = json.load(file)
+            for save in (False, True):
+                key = self.forward_profile_key(save)
+                for rows, wave in entries.get(key, {}).items():
+                    if type(wave) is not int or wave < 0:
+                        raise ValueError(f"Invalid forward wave width for {key}: {wave}")
+                    self.forward_tuning[save, int(rows)] = wave
         allocator = torch if group.size() == 1 else symm
         self.buffer = allocator.empty(layout.bytes, dtype=torch.int8, device=self.device)
         self.handle = (
@@ -451,21 +408,13 @@ class ExpertWorkspace:
 def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0)):
     b = workspace
     rows = y.size(0)
-    if b.decode_capacity:
-        config = b.decode_tuning.get(rows) or decode_config(b.group.size(), b.num_experts, rows, b.num_topk)
-        m, static_raster = config
-        if m > b.max_decode_m:
-            raise ValueError(f"Decode tile {m} exceeds the allocated workspace bound {b.max_decode_m}")
-    else:
-        m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
-        static_raster = False
+    m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
     wave = b.forward_wave(rows, bool(saved))
     local = None
     if b.die_affinity:
         data = (first[0], second[0]) if b.fp4 else (first, second)
         local = [w.halves for w in data]
-        # Both forward and the specialized decode kernel use domain queues.
-        static_raster, wave = False, 0
+        wave = 0
     kernel, k, store = _kernel(
         b.device,
         b.fp4,
@@ -481,9 +430,6 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         m,
         bool(saved),
         b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
-        b.decode_capacity,
-        bool(b.decode_capacity and rows * b.num_topk <= 128),
-        static_raster,
         min(wave, b.layout.ring // m) if wave else 0, b.die_affinity,
     )
     extra = [0, 0]
@@ -514,4 +460,5 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         b.domains.data_ptr(),
         tensor_scales,
         torch.cuda.current_stream(b.device).cuda_stream,
+        len(saved[3]) if saved else 0,
     )

@@ -167,9 +167,9 @@ class MasterWeights:
             from .blackwell_locality import enabled
             if enabled():
                 return tuple(LocalFP8Weight.allocate(shape, i == 0, self.device) for i, shape in enumerate(shapes))
-        row = [_storage(shape, 128, self.device) for shape in shapes]
         if torch.cuda.get_device_capability(self.device) == (10, 3):
-            return tuple(row)
+            return tuple(_storage(shape, 32, self.device) for shape in shapes)
+        row = [_storage(shape, 128, self.device) for shape in shapes]
         col = [_storage((e, k, n), 128, self.device) for e, n, k in shapes]
         return (*row, *col)
 

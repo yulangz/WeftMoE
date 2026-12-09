@@ -3,62 +3,12 @@
 import weakref
 
 import torch
-import triton
-import triton.language as tl
 
 from .blackwell import BlackwellRuntime
 from .blackwell_backward import Tape
+from .blackwell_gin import rail_compute_sms
 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
-from .nvfp4 import forward_weights, saved_x_panels
-
-
-@triton.jit
-def _merge_checkpoint(
-    X, XS,
-    AB,
-    G,
-    Origin,
-    End,
-    OtherEnd,
-    MX, MXS,
-    MAB,
-    MG,
-    MO,
-    H: tl.constexpr,
-    I: tl.constexpr,
-    E: tl.constexpr,
-    BE: tl.constexpr,
-    BH: tl.constexpr,
-    BI: tl.constexpr,
-    SECOND: tl.constexpr,
-    ORIGIN_OFFSET: tl.constexpr,
-):
-    row = tl.program_id(0)
-    experts = tl.arange(0, BE)
-    ends = tl.load(End + experts, experts < E, 0)
-    expert = tl.sum(((row >= ends) & (experts < E)).to(tl.int32), 0)
-    if SECOND:
-        dest = row + tl.load(OtherEnd + expert)
-    else:
-        dest = row + tl.load(OtherEnd + expert - 1, expert > 0, 0)
-    # Window/expert boundaries align to 128 rows. Copy whole dW1 panels verbatim.
-    if XS is not None:
-        sc = tl.arange(0, BH // 8)
-        tl.store(MXS + dest.to(tl.int64) * (H // 8) + sc,
-                 tl.load(XS + row.to(tl.int64) * (H // 8) + sc, sc < H // 8, 0), sc < H // 8)
-    cols = tl.arange(0, BH)
-    tl.store(
-        MX + dest.to(tl.int64) * H + cols, tl.load(X + row.to(tl.int64) * H + cols, cols < H, 0), cols < H
-    )
-    ab_cols = tl.arange(0, BI)
-    tl.store(
-        MAB + dest.to(tl.int64) * 2 * I + ab_cols,
-        tl.load(AB + row.to(tl.int64) * 2 * I + ab_cols, ab_cols < 2 * I, 0),
-        ab_cols < 2 * I,
-    )
-    tl.store(MG + dest, tl.load(G + row))
-    orig = tl.load(Origin + row)
-    tl.store(MO + dest, tl.where(orig >= 0, orig + ORIGIN_OFFSET, -1))
+from .nvfp4 import forward_weights
 
 
 class PipelinedMultiNodeRuntime(BlackwellRuntime):
@@ -77,6 +27,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
         nvfp4=False,
     ):
         self.training, self.max_saved = training, max_saved
+        self.strided_dy = training
         self.tapes = weakref.WeakSet()
         self.stream = (
             torch.cuda.Stream(device=stream.device)
@@ -84,9 +35,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
             else stream
         )
         self.compute = torch.cuda.Stream(device=stream.device)
-        compute_sms = (
-            (torch.cuda.get_device_properties(stream.device).multi_processor_count - 4) // 4 * 4
-        )
+        compute_sms = rail_compute_sms(stream.device)
         self.split = (capacity + 1) // 2
         self.nvfp4 = nvfp4
         child_type = NVFP4MultiNodeRuntime if nvfp4 else MultiNodeRuntime
@@ -141,11 +90,11 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
             )
         first, second = self.windows
         sections = (slice(None, self.split), slice(self.split, None))
-        owners, outputs, saved = [], [], []
+        keys, outputs, saved = [], [], []
         for child, rows in zip(self.windows, sections):
             child.stream.wait_stream(caller)
             with torch.cuda.stream(child.stream):
-                owners.append(child.stage_packet(x[rows], routes[rows], gates[rows], scales[0]))
+                keys.append(child.stage_packet(x[rows], routes[rows], gates[rows], scales[0]))
         with torch.cuda.stream(first.stream):
             first.dispatch_packet()
 
@@ -156,7 +105,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
             with torch.cuda.stream(second.stream):
                 second.dispatch_packet()
 
-        for child, rows, owner in zip(self.windows, sections, owners):
+        for child, rows, ordered_keys in zip(self.windows, sections, keys):
             with torch.cuda.stream(child.stream):
                 result = child._run(
                     x[rows],
@@ -165,7 +114,7 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
                     w1,
                     w2,
                     save=save,
-                    owner=owner,
+                    keys=ordered_keys,
                     prepared=prepared,
                     scales=scales,
                     on_launch=dispatch_second if child is first else None,
@@ -191,65 +140,25 @@ class PipelinedMultiNodeRuntime(BlackwellRuntime):
 
         if dy.shape != tape.output.shape or dy.dtype != torch.bfloat16 or dy.device != self.stream.device:
             raise ValueError("Backward requires BF16 dY matching the forward output")
-        caller = torch.cuda.current_stream()
-        states = [saved.state for saved in tape.state]
-        pieces = (dy[: self.split], dy[self.split :])
-        for child, piece in zip(self.windows, pieces):
-            child.stream.wait_stream(caller)
-            with torch.cuda.stream(child.stream):
-                piece.record_stream(child.stream)
-                child._stage_dy(piece)
-        # Reassemble packed expert ranges once. Retain aligned zero padding
-        # between windows, so all dW K reductions finish in a single GEMM.
-        b = self.buffer
-        alignment = self.windows[0].alignment
-        ends = [((state[7] + alignment - 1) // alignment) * alignment for state in states]
-        total = sum(len(state[3]) for state in states)
-        merged = [t.new_empty((total, *t.shape[1:])) for t in states[0][3:7]]
-        h, i = b.hidden, b.intermediate_hidden
-        mx, ms = saved_x_panels(merged[0], h) if self.nvfp4 else (merged[0], None)
-        for index, state in enumerate(states):
-            rows = len(state[3])
-            if rows:
-                x, sf = saved_x_panels(state[3], h) if self.nvfp4 else (state[3], None)
-                _merge_checkpoint[(rows,)](
-                    x, sf, *state[4:7],
-                    ends[index],
-                    ends[1 - index],
-                    mx, ms, *merged[1:],
-                    x.shape[1],
-                    i,
-                    len(ends[index]),
-                    triton.next_power_of_2(len(ends[index])),
-                    triton.next_power_of_2(x.shape[1]),
-                    triton.next_power_of_2(2 * i),
-                    bool(index),
-                    index * b.group.size() * b.num_max_tokens_per_rank * b.num_topk,
-                )
-        for child in self.windows:
-            caller.wait_stream(child.stream)
-        _, _, dw1, dw2 = fused_backward(
-            self, *states[0][1:3], *merged, ends[0] + ends[1]
-        )
-        outputs = []
-        for child, state, piece in zip(self.windows, states, pieces):
-            child.stream.wait_stream(caller)
-            with torch.cuda.stream(child.stream):
-                local = child.buffer
-                mailbox = local.buffer[-local.num_max_tokens_per_rank * local.num_topk * h * 2 :].view(
-                    torch.bfloat16
-                )
-                outputs.append(child._return_gradients(state[0], state[8], state[9], mailbox, piece))
-        for child, saved, result in zip(self.windows, tape.state, outputs):
-            caller.wait_stream(child.stream)
-            for tensor in result:
-                tensor.record_stream(caller)
-            saved.state = None
-            child.tapes.discard(saved)
+        first, second = (part.state for part in tape.state)
+        n = min(len(dy), self.split)
+        windows = [
+            child.gradient_window(state, rows, merge=True)
+            for child, state, rows in zip(self.windows, (first, second), (n, len(dy) - n))
+        ]
+        total = len(first[3]) + len(second[3])
+        merged = [t.new_empty((total, *t.shape[1:])) for t in first[3:7]]
+        ends = torch.empty_like(first[7])
+        result = fused_backward(self, *first[1:3], *merged, ends, dy=dy, windows=windows)
+        for child, part in zip(self.windows, tape.state):
+            # These tensors were allocated on the forward window stream; backward reads them on the caller.
+            for tensor in (part.state[0], *part.state[3:]):
+                tensor.record_stream(self.stream)
+            part.state = None
+            child.tapes.discard(part)
         tape.state = None
         self.tapes.discard(tape)
-        dx, dgate = zip(*outputs)
-        return torch.cat(dx), torch.cat(dgate), dw1, dw2
+        return result
 
     def usage(self):
         return dict(

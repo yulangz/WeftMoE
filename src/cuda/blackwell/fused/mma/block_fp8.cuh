@@ -13,24 +13,26 @@ using Args = Arguments<BF>;
 
 struct alignas(16) PackedRows {
     F8 tile[128][144];
-    float scale[128];
+    uint32_t scale[128];
 
     // Transpose the 32-by-4 row index so a lane can read four adjacent channels
     // from each of four logical rows without serializing a whole shared bank.
     CUTLASS_DEVICE static int physical(int row) { return (row % 4) * 32 + row / 4; }
-    CUTLASS_DEVICE static int logical(int row) { return (row % 32) * 4 + row / 32; }
 };
 
 template <int M, bool Back> struct EpilogueTile {
     alignas(1024) cutlass::bfloat16_t output[M * 128];
 };
 template <int M> struct EpilogueTile<M, true> {
-    // X columns are produced before these warps consume any dGrad accumulator.
+    struct Stripe {
+        float value[32][128];
+        BF da[32][128], db[32][128];
+    };
     union alignas(1024) {
-        float value[M][128];
+        Stripe stripe;
         PackedRows x_rows;
     };
-    alignas(1024) cutlass::bfloat16_t output[M * 128], db[M * 128];
+    alignas(1024) cutlass::bfloat16_t output[M * 128];
 };
 
 template <int M, bool Back>
@@ -39,17 +41,18 @@ struct alignas(1024) Storage : EpilogueTile<M, Back> {
     // Reserve shared storage for dispatch and the epilogue before sizing the K pipeline.
     static constexpr int stage_bytes = (M / 2 + 128) * 128 + (sf_rows + 128) * 4 + 16;
     static constexpr int stages =
-        Back ? 3 : math::constexpr_min(8, (229376 - 24 * 1024 - M * 128 * 2) / stage_bytes);
+        Back ? 4 : math::constexpr_min(8, (229376 - 24 * 1024 - M * 128 * 2) / stage_bytes);
     alignas(1024) uint8_t smem_a[stages][M / 2 * 128], smem_b[stages][128 * 128];
     alignas(16) uint32_t smem_sfa[stages][sf_rows], smem_sfb[stages][128];
     Barrier full_barriers[stages], empty_barriers[stages], tmem_full_barriers[2], tmem_empty_barriers[2];
-    Barrier pull[4], tasks_full[2], tasks_empty[2], exchanged, returned;
+    Barrier pull[4], tasks_full[2], tasks_empty[2], returned;
     sched::TaskInfo tasks[2];
-    uint32_t tmem, maxima[M];
+    uint32_t tmem;
     union alignas(16) {
         unsigned counts[2048];
         uint8_t dispatch_rows[4 * 4096];
         PackedRows dy;
+        BF dy_rows[Back ? 2 : 1][32][136];
     };
 };
 
@@ -62,13 +65,13 @@ struct Matrix {
     const float *scale;
     int height, width, expert, span;
     CUTLASS_DEVICE float sf(int row, int col) const {
-        return scale[(int64_t(expert) * (height / 128) + row / 128) * (width / 128) + col / 128];
+        return scale[(int64_t(expert) * (height / 32) + row / 32) * (width / 32) + col / 32];
     }
 };
 
 template <bool Back, int H, int I>
 CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::TaskInfo &t, int k, int stage,
-                         bool weight, int data_row, int sf_block, uint32_t weight_scale = 0x7f7f7f7f) {
+                         bool weight, int data_row, int sf_block) {
     using Tile = std::remove_reference_t<decltype(s)>;
     constexpr int M = Tile::rows, SF = Tile::sf_rows;
     bool first = t.block_phase == sched::BlockPhase::Linear1,
@@ -86,10 +89,23 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
     if (weight) {
         auto *wm = dw ? (dw2 ? &maps.ut : &maps.xt) : fc1 ? maps.w1 : maps.w2;
         if (!dw) {
-            uint32_t scale = weight_scale;
-            if constexpr (!Back)
-                scale = Panel::pack(w.sf(n + (pair && (lane & 8) ? I : 0), k * 128));
-            *reinterpret_cast<uint4 *>(s.smem_sfb[stage] + lane * 4) = {scale, scale, scale, scale};
+            // A logical 128x128 tile has sixteen E8M0 exponents. Each quad
+            // packs a word for one output group, then the warp fans out those
+            // words in UTCCP row order. FC1 interleaves gate/up in groups of 8.
+            int group = (lane / 4) % 4;
+            int channel = pair ? n + peer * 64 + (group % 2) * 32 + (group / 2) * I : n + group * 32;
+            int kc = k * 128 + (lane % 4) * 32;
+            float sf = Back ? w.sf(kc, channel) : w.sf(channel, kc);
+            uint32_t word = (__float_as_uint(sf) >> 23) << (8 * (lane % 4));
+            word |= __shfl_xor_sync(~0u, word, 1);
+            word |= __shfl_xor_sync(~0u, word, 2);
+            uint4 words;
+            CUTLASS_PRAGMA_UNROLL
+            for (int q = 0; q < 4; ++q) {
+                int g = pair ? q / 2 + ((lane & 8) ? 2 : 0) : q;
+                reinterpret_cast<uint32_t *>(&words)[q] = __shfl_sync(~0u, word, g * 4);
+            }
+            *reinterpret_cast<uint4 *>(s.smem_sfb[stage] + lane * 4) = words;
             cutlass::arch::fence_view_async_shared();
         }
         __syncwarp();
@@ -153,7 +169,7 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
     }
 }
 
-CUTLASS_DEVICE void read_accum(auto &s, int offset, int valid_rows) {
+CUTLASS_DEVICE void store_accum(auto &s, int offset, int valid_rows, float *dst, int stride) {
     int warp = (threadIdx.x - 256) / 32, lane = threadIdx.x % 32, c = warp % 4 * 32 + lane;
     for (int row = warp / 4 * 8; row < valid_rows; row += 16) {
         uint32_t x[8];
@@ -162,7 +178,7 @@ CUTLASS_DEVICE void read_accum(auto &s, int offset, int valid_rows) {
         cutlass::arch::fence_view_async_tmem_load();
         CUTLASS_PRAGMA_UNROLL
         for (int j = 0; j < 8; ++j)
-            s.value[row + j][c] = __uint_as_float(x[j]);
+            dst[int64_t(row + j) * stride + c] = __uint_as_float(x[j]);
     }
     ptx::tcgen05_before_thread_sync();
 }

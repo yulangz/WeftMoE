@@ -1,5 +1,9 @@
 #pragma once
 #include "dgrad_swiglu.cuh"
+#include "fused/layout/backward_rail.h"
+#ifdef WEFT_USE_GIN
+#include "fused/comm/backward_rail.cuh"
+#endif
 #include "fused/comm/barrier.cuh"
 
 namespace weftmoe::sm100 {
@@ -13,7 +17,6 @@ struct BackwardIO {
     const int64_t *routes64;
     const int32_t *routes32;
     int64_t x_offset, dx_offset, dg_offset;
-    // Negative tokens means GIN already staged dY and will combine the returned slots.
     int rank, rows, tokens, capacity, topk;
     int64_t dy_stride, dy_inner;
 };
@@ -34,11 +37,13 @@ template <int Ranks, int SMs> struct BackwardComm {
         comm::nvlink_barrier<Ranks, SMs, 128, 0, Tag>(workspace, sym, blockIdx.x, tid,
                                                       [] { ptx::sync_aligned(128, 3); });
     }
-    template <int H> CUTLASS_DEVICE void stage_dy() {
-        auto *staging = reinterpret_cast<uint4 *>(io.dy_peers[io.rank] + io.x_offset);
-        for (int64_t j = blockIdx.x * 128 + tid; j < int64_t(io.tokens) * H / 8; j += SMs * 128) {
+    CUTLASS_DEVICE void grid_sync() {
+        comm::grid_sync<SMs, 0>(workspace, blockIdx.x, tid, [] { ptx::sync_aligned(128, 3); });
+    }
+    template <int H> CUTLASS_DEVICE void copy_dy(uint4 *staging, int rows, int offset) {
+        for (int64_t j = blockIdx.x * 128 + tid; j < int64_t(rows) * H / 8; j += SMs * 128) {
             int row = j / (H / 8), col = j % (H / 8);
-            auto *src = io.dy + int64_t(row) * io.dy_stride + col * 8 * io.dy_inner;
+            auto *src = io.dy + int64_t(row + offset) * io.dy_stride + col * 8 * io.dy_inner;
             if (io.dy_inner == 1 && (reinterpret_cast<uintptr_t>(src) % 16) == 0)
                 staging[j] = *reinterpret_cast<const uint4 *>(src);
             else {
@@ -48,7 +53,18 @@ template <int Ranks, int SMs> struct BackwardComm {
                 staging[j] = *reinterpret_cast<uint4 *>(v);
             }
         }
+    }
+    // Do not quantize dY on the source rank. dGrad and dW2 require independent
+    // row and column scales computed from the same original BF16 values.
+    template <int H> CUTLASS_DEVICE void dispatch_dy(const BackwardRail &rail) {
+#ifdef WEFT_USE_GIN
+        dispatch_gradient<SMs>(rail, H * sizeof(BackwardIO::BF), *this, [&](const BackwardWindow &w, uint8_t *dst, int offset) {
+            copy_dy<H>(reinterpret_cast<uint4 *>(dst), w.rows, offset);
+        });
+#else
+        copy_dy<H>(reinterpret_cast<uint4 *>(io.dy_peers[io.rank] + io.x_offset), io.tokens, 0);
         sync<61>();
+#endif
     }
     template <int H> CUTLASS_DEVICE const __nv_bfloat16 *dy_source(int row) const {
         const int orig = io.origins[row], span = io.capacity * io.topk;

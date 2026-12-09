@@ -274,10 +274,10 @@ def framework_scales():
 def stage_nvfp4(buffer, x, routes, gates, scale):
     n, k = x.shape
     if n:
-        _stage_nvfp4[(n, triton.cdiv(k, 512))](
+        _stage_nvfp4[(n, triton.cdiv(k, 2048))](
             x, buffer.x, buffer.x_sf.view(torch.uint8), routes, gates,
             buffer.topk_idx, buffer.topk_weights, scale, k, buffer.num_experts,
-            buffer.num_topk, triton.next_power_of_2(buffer.num_topk), 512,
+            buffer.num_topk, triton.next_power_of_2(buffer.num_topk), 2048, num_warps=16,
         )
 
 
@@ -313,7 +313,7 @@ def validate_prepared(b, device, x, routes, gates, weights, x_scale, intermediat
 
 
 def saved_x_panels(storage, hidden):
-    """The tape owns contiguous dW1 data and scale arrays in 128-row panels."""
+    """Split the routed row-major X codes and block scales saved by dispatch."""
     rows = len(storage)
     data, scales = storage.view(-1).split([rows * (hidden // 2), rows * (hidden // 16)])
     return data.view(rows, hidden // 2), scales.view(rows, hidden // 16)
@@ -323,10 +323,10 @@ class NVFP4Runtime(BlackwellRuntime):
     """Persistent NVLink expert kernel on one Blackwell node."""
 
     def __init__(
-        self, group, experts, top_k, hidden, intermediate, capacity, stream, training=False, max_saved=1, *, compute_sms=None, decode_only=False, decode_plan=None,
+        self, group, experts, top_k, hidden, intermediate, capacity, stream, training=False, max_saved=1, *, compute_sms=None,
     ):
         super().__init__(
-            group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, fp4=True, compute_sms=compute_sms, decode_only=decode_only, decode_plan=decode_plan,
+            group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, fp4=True, compute_sms=compute_sms,
         )
         self.scales = NVFP4Scales()
         if training:

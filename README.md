@@ -20,7 +20,7 @@ Hopper 单机采用 CUDA IPC/NVLink，跨机采用 NCCL GIN/GDAKI。多机协议
 
 ## 数值一致性与稳定性
 
-B300 上 BF16、NVFP4 和 blockwise FP8 的训练前向与 prefill 共用动态 M 选型。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
+B300 上 BF16、NVFP4 和 FP8 prefill 使用动态 M 选型；FP8 保存反向状态时按 128 或 256 行分块。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
 
 ### Hopper / SM90 数值约定
 
@@ -36,9 +36,11 @@ B300 上 BF16、NVFP4 和 blockwise FP8 的训练前向与 prefill 共用动态 
 
 ### Blackwell / SM103
 
-单机 decode 专用内核支持 BF16 和 NVFP4，blockwise FP8 的图回放复用前向内核。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [FP8 性能](docs/benchmarks-sm100.md#blockwise-fp8)
+B300 的 BF16、blockwise FP8 和 NVFP4 在 prefill、decode 及 CUDA Graph 回放中共用前向调度。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [FP8 性能](docs/benchmarks-sm100.md#blockwise-fp8)
 
 每节点 8 张 B300，机内 NVLink，跨机每卡双 400 Gb/s RoCE。下表的 BF16/NVFP4 使用 CUDA 13.0、PyTorch 2.13.0+cu130、NCCL 2.29.7。FP8 单机测试使用 CUDA 13.4、Triton 3.7.1 和 NCCL 2.31.2。
+
+TODO：在两台物理 B300 节点上对比 GIN 单窗口和双窗口的 FWD、BWD 及整步耗时。
 
 以下为单机 EP8 单层 routed MoE 的最慢 rank 延迟 p50。三个模型均为 256 experts，Qwen top-k=8，Flash top-k=6。
 

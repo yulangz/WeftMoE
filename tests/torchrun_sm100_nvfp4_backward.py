@@ -138,10 +138,12 @@ def main():
         counters = PhysicalCounters()
     dist.barrier()
     torch.cuda.synchronize()
-    for tape in (tape2, tape1):
+    # Exercise both source-packing loads with identical upstream gradients.
+    strided_dy = dy.T.contiguous().T
+    for tape, upstream in ((tape2, strided_dy), (tape1, dy)):
         if counters is not None and tape is tape2:
             before = counters.read()
-        gs.append(rt.backward(tape, dy))
+        gs.append(rt.backward(tape, upstream))
         if counters is not None and tape is tape2:
             after = counters.read()
             print(
@@ -186,15 +188,12 @@ def main():
         gate = torch.zeros_like(eg)
         gate[live] = all_g[tokens, slots]
         row_x = round_nvfp4_blocks(xx, sx)
-        xt = row_x.view(-1, 128, h).transpose(1, 2).contiguous()
-        sf = scales.view(-1, h // 128, 2, 32, 4, 4).permute(0, 1, 4, 3, 2, 5).reshape(-1, h, 8)
-        sf = sf.view(torch.float8_e4m3fn).float()
-        assert torch.equal(sf, round_nvfp4_blocks(xt, 1., return_scale=True, min_scale=2.**-9))
-        packed = data.view(-1, h, 64)
-        code = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(-1, h, 8, 16)
+        sf = scales.view(torch.float8_e4m3fn).float()
+        assert torch.equal(sf, round_nvfp4_blocks(xx, sx, return_scale=True))
+        code = torch.stack((data & 15, data >> 4), dim=-1).reshape(len(ids), h // 16, 16)
         lut = row_x.new_tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
         represented = torch.where(code >= 8, -1., 1.) * lut[(code & 7).long()] * sf.unsqueeze(-1)
-        assert torch.equal(represented.flatten(-2), round_nvfp4_blocks(xt, 1., min_scale=2.**-9))
+        assert torch.equal(represented.flatten(-2), row_x)
         assert torch.equal(gate, eg)
         aa = reference_gemm(xx, w1[j], sx, s1).bfloat16()
         check(ab, aa, "ab")

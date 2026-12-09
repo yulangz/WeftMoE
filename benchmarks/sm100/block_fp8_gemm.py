@@ -97,13 +97,13 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
     for key, value in zip(("NUM_E", "NUM_P", "NUM_H", "NUM_I"), (experts, panels, hidden, intermediate)):
         code = code.replace(key, str(value))
     kernel = _compile(code, a.device.index, 229376, sms)
-    ptrs = [0] * 36
+    ptrs = [0] * 37
     for idx, tensor in ((0, a), (1, sa), (2, b), (4, sb), (9, out)):
         ptrs[idx] = tensor.data_ptr()
 
     def run():
-        kernel.block_fp8(ptrs, [0] * 10 + [128, len(a) // 128, 0], hidden, intermediate, experts, len(a), False,
-                         torch.cuda.current_stream(a.device).cuda_stream)
+        kernel.block_fp8(ptrs, [0] * 10 + [128, len(a) // 128, 0, 0, 0], hidden, intermediate, experts, len(a), False,
+                         torch.cuda.current_stream(a.device).cuda_stream, [])
         return out
     return run
 
@@ -137,14 +137,14 @@ def main():
     # between implementations.
     x = torch.randint(-8, 9, (rows, hidden), device="cuda", dtype=torch.int8)
     w = torch.randint(-8, 9, (experts, 2 * intermediate, hidden), device="cuda", dtype=torch.int8)
-    groups = hidden // 128
+    groups = hidden // 32
     ax = torch.randint(-1, 2, (128, groups), device="cuda", dtype=torch.int32)
-    aw = torch.randint(-1, 2, (experts, 2 * intermediate // 128, groups), device="cuda", dtype=torch.int32)
+    aw = torch.randint(-1, 2, (experts, 2 * intermediate // 32, groups), device="cuda", dtype=torch.int32)
     sw = torch.exp2(aw.float())
     xb = x.bfloat16()
-    xb.view(-1, 128, groups, 128).mul_(torch.exp2(ax.float()).bfloat16()[None, :, :, None])
+    xb.view(-1, 128, groups, 32).mul_(torch.exp2(ax.float()).bfloat16()[None, :, :, None])
     wb = w.bfloat16()
-    wb.view(experts, -1, 128, groups, 128).mul_(sw.bfloat16()[:, :, None, :, None])
+    wb.view(experts, -1, 32, groups, 32).mul_(sw.bfloat16()[:, :, None, :, None])
     out = torch.empty((rows, 2 * intermediate), device="cuda", dtype=torch.bfloat16)
     ends = torch.arange(1, experts + 1, device="cuda", dtype=torch.int32) * (panels * 128)
     probes = []
@@ -162,14 +162,12 @@ def main():
         fp8 = label in ("Weft FP8", "PyTorch grouped MXFP8")
         a, b = (x.to(torch.float8_e4m3fn), w.to(torch.float8_e4m3fn)) if fp8 else (xb, wb)
         if label == "PyTorch grouped MXFP8":
-            # Native MXFP8 consumes a 32x4x4 swizzle within each M128/K128
-            # scale tile. Repeat the logical K128 exponent across four K32s.
             def pack(exps):
-                tile = (exps + 127).to(torch.uint8).reshape(-1, 4, 32, groups)
-                return tile.permute(0, 3, 2, 1).unsqueeze(-1).expand(-1, -1, -1, -1, 4).contiguous()
+                tile = (exps + 127).to(torch.uint8).reshape(-1, 4, 32, groups // 4, 4)
+                return tile.permute(0, 3, 2, 1, 4).contiguous()
 
-            sa = pack(ax).repeat(rows // 128 + experts, 1, 1, 1, 1).view(-1, hidden // 32)
-            sb = pack(aw.repeat_interleave(128, dim=1)).view(experts, -1)
+            sa = pack(ax).repeat(rows // 128 + experts, 1, 1, 1, 1).view(-1, groups)
+            sb = pack(aw.repeat_interleave(32, dim=1)).view(experts, -1)
             sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
 
             def run():
@@ -178,8 +176,8 @@ def main():
             def run():
                 return torch._grouped_mm(a, b.mT, offs=ends, out_dtype=torch.bfloat16)
         elif label == "Weft FP8":
-            sf = (ax.T.contiguous().reshape(groups, 4, 32).transpose(1, 2) + 127) * 0x01010101
-            packed_sx = sf.contiguous().repeat(rows // 128, 1, 1)
+            sf = (ax + 127).to(torch.uint8).reshape(4, 32, groups // 4, 4)
+            packed_sx = sf.permute(2, 1, 0, 3).contiguous().view(torch.int32).repeat(rows // 128, 1, 1, 1)
             run = _fp8_fc1(a, b, packed_sx, sw, out, experts, panels, hidden, intermediate, sms)
         else:
             a_map, b_map = descriptor(a), descriptor(b)

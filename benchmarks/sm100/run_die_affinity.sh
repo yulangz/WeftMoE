@@ -27,12 +27,6 @@ for model in qwen35b v41flash; do
           "${shape[@]}" --precision "$precision" --samples 9 --warmups 4 \
           >"$out/$model-$precision-$affinity-$mode.log" 2>&1
       done
-      if [[ $mode == decode ]]; then
-        sleep "${COOLDOWN_SECONDS:-5}"
-        WEFTMOE_SM103_DIE_AFFINITY=0 bash "$here/run.sh" "${args[@]}" --dynamic-decode \
-          "${shape[@]}" --precision "$precision" --samples 9 --warmups 4 \
-          >"$out/$model-$precision-dynamic-decode.log" 2>&1
-      fi
     done
   done
 done

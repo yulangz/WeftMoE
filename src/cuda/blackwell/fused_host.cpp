@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include "fused/layout/block_fp8.h"
+#include "fused/layout/backward_rail.h"
 #include <cuda.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -28,6 +29,15 @@ static void check(CUresult status) {
         cuGetErrorString(status, &msg);
         throw std::runtime_error(msg ? msg : "CUDA driver error");
     }
+}
+
+using WindowWords = std::array<Ptr, sizeof(BackwardWindow) / sizeof(Ptr)>;
+static BackwardRail backward_rail(const std::vector<WindowWords> &windows) {
+    WEFT_HOST_ASSERT(windows.size() <= 2);
+    BackwardRail rail{};
+    for (size_t i = 0; i < windows.size(); ++i)
+        std::memcpy(&rail.windows[i], windows[i].data(), sizeof(BackwardWindow));
+    return rail;
 }
 
 static int align_up(int n, int a) { return (n + a - 1) / a * a; }
@@ -144,7 +154,15 @@ struct Kernel {
             if (count != 1)
                 throw std::runtime_error("Expected one routed kernel per specialization");
             check(cuModuleEnumerateFunctions(&fn, 1, module));
-            check(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem));
+            if (smem == 0) {
+                // Read the compiled scratch size once, when loading the specialization.
+                CUdeviceptr symbol;
+                size_t bytes;
+                check(cuModuleGetGlobal(&symbol, &bytes, module, "weft_shared_bytes"));
+                WEFT_HOST_ASSERT(bytes == sizeof(this->smem));
+                check(cuMemcpyDtoH(&this->smem, symbol, bytes));
+            }
+            check(cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, this->smem));
         } catch (...) {
             cuModuleUnload(module);
             throw;
@@ -161,7 +179,7 @@ struct Kernel {
 
     void run(const Workspace &b, const std::vector<int64_t> &peers, int rank, int rows, int m, int k, int store_m,
              Ptr output, std::array<Ptr, 4> weights, std::array<Ptr, 2> high, std::array<Ptr, 2> sf_strides, std::array<Ptr, 8> saved,
-             Ptr domains, std::array<float, 3> scales, Ptr stream) const {
+             Ptr domains, std::array<float, 3> scales, Ptr stream, int saved_rows) const {
         ScopedContext guard(context.value);
         using U = cuuint64_t;
         using B = cuuint32_t;
@@ -187,7 +205,8 @@ struct Kernel {
                               {block, B(k / 64)}, 0);
         };
         const U n1 = high[0] ? i : 2 * i, n2 = high[1] ? h / 2 : h;
-        auto a1 = acts(4, h, tile, load, swizzle);
+        auto a1 = fp4 && saved_rows ? tensor_map(saved[3], type, {h / 2, U(saved_rows)}, {h / 2}, {tile, load}, swizzle)
+                                    : acts(4, h, tile, load, swizzle);
         auto w1 = weight(weights[0], n1, h, true);
         auto mid = acts(6, i, B(64 / pack), sm, int(64 / pack * size));
         auto a2 = acts(6, i, tile, load, swizzle);
@@ -235,6 +254,7 @@ struct Kernel {
     };
     struct Quant {
         std::array<Ptr, 8> inputs{};
+        std::array<Ptr, 2> xt{};
         std::array<float, 6> scales{};
     };
     static CUtensorMap gradient_output(Ptr ptr, int width, uint64_t rows) {
@@ -312,9 +332,9 @@ struct Kernel {
                   int source_tokens, const std::array<Ptr, 18> &io_args, const std::array<Ptr, 5> &grad2,
                   const std::array<Ptr, 5> &grad1, const std::array<Ptr, 8> &operands,
                   const std::array<float, 6> &scales, const std::array<Ptr, 4> &high, const std::array<int, 2> &left,
-                  Ptr domains) const {
+                  Ptr domains, const std::vector<WindowWords> &windows) const {
         ScopedContext guard(context.value);
-        Quant q{operands, scales};
+        Quant q{operands, {grad1[1], grad1[3]}, scales};
         UpperWeights upper{};
         auto first = dgrad_maps(fp4, domains != 0, rows, experts, h, i, m, k, fc2, high[0], high[1], upper.w2,
                                 upper.sf2, left[0]);
@@ -330,12 +350,13 @@ struct Kernel {
                       int64_t(io_args[16]), int64_t(io_args[17])};
         auto dw2 = wgrad_maps(fp4, rows, experts, h, i, m, k, grad2);
         auto dw1 = wgrad_maps(fp4, rows, experts, 2 * i, h, m, k, grad1);
-        std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains};
+        auto rail = backward_rail(windows);
+        std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains, &rail};
         launch(args, stream);
     }
 
-    void block_fp8(const std::array<Ptr, 36> &pointers, const std::array<int64_t, 13> &sizes, int h, int i, int e,
-                   int rows, bool back, Ptr stream) const {
+    void block_fp8(const std::array<Ptr, 37> &pointers, const std::array<int64_t, 15> &sizes, int h, int i, int e,
+                   int rows, bool back, Ptr stream, const std::vector<WindowWords> &windows) const {
         ScopedContext guard(context.value);
         block_fp8::Sizes z;
         std::memcpy(&z, sizes.data(), sizeof(z));
@@ -385,7 +406,8 @@ struct Kernel {
             maps.dw1 = gradient_output(Ptr(p.dw1), h, uint64_t(e) * 2 * i);
             maps.dw2 = gradient_output(Ptr(p.dw2), i, uint64_t(e) * h);
         }
-        std::vector<void *> args{&p, const_cast<int64_t *>(sizes.data()), &maps};
+        auto rail = backward_rail(windows);
+        std::vector<void *> args{&p, const_cast<int64_t *>(sizes.data()), &maps, &rail};
         launch(args, stream);
     }
 
@@ -409,6 +431,7 @@ struct Kernel {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     using namespace weftmoe::sm100;
+
     mod.def("live_pool_blocks", &sched::get_num_max_live_pool_blocks);
     mod.attr("dispatch_signal_bytes") = offsetof(layout::MegaMoESignals, l1_full_count);
     mod.attr("signal_bytes") = sizeof(layout::MegaMoESignals);

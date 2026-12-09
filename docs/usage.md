@@ -2,7 +2,7 @@
 
 ## B300 / Blackwell
 
-B300 的安装、BF16/NVFP4 训练及推理示例、动态 M 和实测延迟见 [B300 使用与性能](blackwell.md)。
+B300 的安装、BF16、FP8 和 NVFP4 训练及推理示例、动态 M 和实测延迟见 [B300 使用与性能](blackwell.md)。
 
 ## Hopper 安装与自动编译
 
@@ -116,8 +116,8 @@ BF16 原地更新完成后可直接继续推理，无需重排或刷新副本；
 SM90 training 路径支持 E4M3FN 前向、输入梯度和权重梯度；单机 decode 支持 FP8 推理前向。
 权重采用每个专家独立的
 `128×128` block scale；激活和反向梯度在线采用 `1×128` scale。每个 K128
-片段的 FP8 WGMMA 结果乘对应 scale 后累加到 FP32。单机及多机 GIN 的 N256
-路径都在源端独立量化 X/dY，Dispatch 搬运 FP8 数据及 FP32 scale；Return、输出
+片段的 FP8 WGMMA 结果乘对应 scale 后累加到 FP32。Hopper 单机及多机 GIN 的 N256
+路径在源端独立量化 X/dY，Dispatch 搬运 FP8 数据及 FP32 scale；Return、输出
 和 dX 仍为 BF16，路由梯度为 FP32。训练保存目的端 row FP8 X 和 FP8 AB，
 不分配或写回 BF16 X/AB checkpoint。Wgrad 的 X/dR 从已有行向
 FP8 和 scale 重数量化为列向 FP8，Z/dAB 则在 SwiGLU 反向产生时直接从 BF16
@@ -165,7 +165,7 @@ runtime.drain()  # 仅在需要等待或释放 runtime 时调用。
 # 若只需 BF16 dW，可在 forward_fp8 中指定 weight_grad_dtype=torch.bfloat16。
 ```
 
-`prepare_fp8_weights` 也接受外部预量化的 `FP8Tensor`。SM103 在导入时将非幂次的块尺度和对应 FP8 数据转换一次，SM90 直接复制外部数据与尺度。布局为 contiguous `data[E,M,K]`、`scales[E,M/128,K/128]`，dtype
+`prepare_fp8_weights` 也接受外部预量化的 `FP8Tensor`。SM103 在导入时将非幂次的块尺度和对应 FP8 数据转换一次，SM90 直接复制外部数据与尺度。权重块边长 B 在 SM90 为 128，在 SM103 为 32（也可导入 128 的 checkpoint）。布局为 contiguous `data[E,M,K]`、`scales[E,M/B,K/B]`，dtype
 分别为 `torch.float8_e4m3fn` 和 `torch.float32`；scale 为正、有限的反量化乘数，
 不要求是 2 的幂。例如 `FP8Tensor(qw1, scale1, tuple(qw1.shape), block_rows=128)`。
 W1 仍使用 `[gate, up]` 规范行序，禁止先交错 gate/up 再划量化块。外部 checkpoint
@@ -173,22 +173,24 @@ W1 仍使用 `[gate, up]` 规范行序，禁止先交错 gate/up 再划量化块
 2 的幂；全零块 scale 为 1，尾部补零且不跨专家。
 
 预量化激活使用 rowwise `FP8Tensor`：`data[tokens,H]` 为 E4M3FN，
-`scales[tokens,H/128]` 为 FP32 正有限 2 的幂，`block_rows=1`，data 指针须 16 字节对齐。
+SM90 的 `scales[tokens,H/128]` 和 SM103 的 `scales[tokens,H/32]` 为 FP32 正有限 2 的幂，`block_rows=1`，data 指针须 16 字节对齐。
 布局和对齐会在入口检查；scale 内容是外部生产者的契约，热路径不做需要设备同步的
 逐值检查。违反该契约可能产生非有限输出或反向列转换的额外舍入误差。
 推荐使用 `quantize_fp8` 生成正常有限输入的表示；非有限输入通过 NaN scale 传播。
-training/decode 的 `forward_fp8` 均接受此格式；FP8 tape 的 `backward` 和
+training/decode 的 `forward_fp8` 均接受此格式；Hopper FP8 tape 的 `backward` 和
 `backward_async` 也接受相同格式的 dY。源端直接复制数据和 scale 到通信 packet，
 跳过 amax 和重新量化；量化器及输入准备耗时由调用者决定是否计入端到端测量。
 
 ```python
 from weftmoe.fp8 import quantize_fp8
 
-qx, qdy = quantize_fp8(x), quantize_fp8(dy)
+qx = quantize_fp8(x)
 tape = runtime.forward_fp8(qx, routes, gates, prepared,
                            weight_grad_dtype=torch.bfloat16)
-dx, dgates, dw1, dw2 = runtime.backward(tape, qdy)
+dx, dgates, dw1, dw2 = runtime.backward(tape, dy)
 ```
+
+B300 上 X 支持源端量化，反向传入原始 BF16 dY，由专家端独立量化行向和列向操作数。
 
 纯推理使用 `training=False` 的 runtime 和
 `prepare_fp8_weights(..., training=False)`。Eager 调用

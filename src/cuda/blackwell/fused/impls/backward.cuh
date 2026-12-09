@@ -13,15 +13,54 @@ struct DgradMaps {
 struct UpperWeights {
     cute::TmaDescriptor w2, sf2, w1, sf1;
 };
+#ifdef WEFT_USE_GIN
+// Both windows contribute to one expert K reduction. Copy aligned panels before the scheduler reads them.
+template <bool FP4, int H, int I, int E, int Ranks>
+CUTLASS_DEVICE void merge_windows(const BackwardRail &rail, const BackwardIO &io, const DgradState &g, int *ends) {
+    if (!rail.windows[1].connection) return;
+    const int warp = blockIdx.x * 16 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int stride = gridDim.x * 16;
+    for (int e = warp; e < E; e += stride)
+        if (!lane) ends[e] = rail.windows[0].ends[e] + rail.windows[1].ends[e];
+    for (int win = 0; win < 2; ++win) {
+        const auto &w = rail.windows[win];
+        const auto *other = rail.windows[1 - win].ends;
+        for (int r = warp; r < w.saved_rows; r += stride) {
+            int lo = 0, hi = E - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                if (r < w.ends[mid]) hi = mid; else lo = mid + 1;
+            }
+            int d = r + (win ? other[lo] : (lo ? other[lo - 1] : 0));
+            auto copy = [&](void *dst, const void *src, int width) {
+                auto *out = static_cast<uint4 *>(dst) + int64_t(d) * (width / 16);
+                auto *in = static_cast<const uint4 *>(src) + int64_t(r) * (width / 16);
+                for (int c = lane; c < width / 16; c += 32) out[c] = in[c];
+            };
+            auto *x = reinterpret_cast<uint8_t *>(const_cast<cutlass::bfloat16_t *>(io.x));
+            copy(x, w.saved_x, FP4 ? H / 2 : H * 2);
+            if constexpr (FP4)
+                copy(x + int64_t(io.rows) * (H / 2), w.saved_x + w.saved_rows * (H / 2), H / 16);
+            copy(const_cast<cutlass::bfloat16_t *>(g.ab), w.saved_ab, I * 4);
+            if (!lane) {
+                const_cast<float *>(g.gate)[d] = w.saved_gates[r];
+                int orig = w.saved_origins[r];
+                const_cast<int *>(io.origins)[d] = orig < 0 ? -1 : orig + win * io.capacity * io.topk * Ranks;
+            }
+        }
+    }
+}
+#endif
 template <bool FP4, int N, int I, int Experts, int SMs, int M, int K, int Stages, int Ranks, bool Affinity,
           int FC2Left, int FC1Left>
 CUTLASS_GLOBAL
-__launch_bounds__(512, 1) void backward(const int *ends, uint32_t *counters, const __grid_constant__ DgradMaps first,
+__launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __grid_constant__ DgradMaps first,
                                         const __grid_constant__ DgradMaps second, const __grid_constant__ DgradState g,
                                         const __grid_constant__ BackwardIO io, const __grid_constant__ DgradMaps dw2,
                                         const __grid_constant__ DgradMaps dw1,
                                         const __grid_constant__ BackwardQuant quant,
-                                        const __grid_constant__ UpperWeights upper, const uint8_t *sm_domains) {
+                                        const __grid_constant__ UpperWeights upper, const uint8_t *sm_domains,
+                                        const __grid_constant__ BackwardRail rail) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -84,33 +123,40 @@ __launch_bounds__(512, 1) void backward(const int *ends, uint32_t *counters, con
     if (warp == epi_warp)
         Allocator().allocate(tmem_cols, &s.tmem);
     cute::cluster_sync();
-    // Four scheduler counters, followed by per-row readiness, a dW ticket,
-    // and (NVFP4 only) the grid-wide dY completion counter.
+    // Publish row dY as soon as dGrad can read it. dW waits for the column operands separately.
     const int blocks = io.rows / 128;
     auto *activation_ready = counters + 4;
     auto *dy_ready = activation_ready + blocks;
     auto *dw_ticket = dy_ready + blocks;
 
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + 2 * blocks + int(FP4); j += gridDim.x * blockDim.x)
+    auto *dyt_ready = FP4 ? dw_ticket + 2 : nullptr;
+    auto *x_ready = FP4 ? dyt_ready + blocks : nullptr;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + (FP4 ? 4 : 2) * blocks + int(FP4); j += gridDim.x * blockDim.x)
         counters[j] = 0;
     layout::Workspace workspace{};
     workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(io.peers[io.rank]);
+#ifdef WEFT_USE_GIN
+    merge_windows<FP4, N, I, Experts, Ranks>(rail, io, g, ends);
+#endif
     comm::grid_sync<SMs, 1>(workspace, blockIdx.x, threadIdx.x, [] { __syncthreads(); });
     if (warp < compute_warp) {
         BackwardComm<Ranks, SMs> comm(io);
-        comm.template stage_dy<N>();
+        comm.template dispatch_dy<N>(rail);
         if constexpr (FP4) {
             pack_backward_input<N>(
                 reinterpret_cast<void *>(io.dy_peers[io.rank] + io.x_offset), quant.dy_t, io.rows, quant.sdy,
                 s.gather_scratch, quant.dy, [&](int row) { return comm.template dy_source<N>(row); }, s.gather_barriers,
-                dy_ready);
-            ptx::fence_async_global();
-            ptx::sync_aligned(128, 3);
+                dy_ready, dyt_ready);
             if (!threadIdx.x)
                 ptx::red_add_rel(dw_ticket + 1, 1u);
+            if constexpr (2 * I >= N)
+                prepare_fp4_x<N, 128, 3>(io, quant.x_t, reinterpret_cast<FP4XRow *>(s.gather_scratch), x_ready);
         } else {
             comm.template gather_bf16<N>(dy_ready, s.gather_scratch, s.gather_barriers);
         }
+    } else if constexpr (FP4 && 2 * I < N) {
+        if (warp >= epi_warp)
+            prepare_fp4_x<N, epilogue_threads, 4>(io, quant.x_t, reinterpret_cast<FP4XRow *>(s.output), x_ready);
     }
     ptx::fence_async_global();
 
@@ -159,8 +205,11 @@ __launch_bounds__(512, 1) void backward(const int *ends, uint32_t *counters, con
 
             if (k % 128 == 0) {
                 auto block = (task.pool_block_idx + k) / 128;
+                if constexpr (FP4)
+                    if (dw && !dw_fc2 && loader == 1)
+                        wait_ready(x_ready + block, dy_count);
                 if (dw_fc2 && loader == 0 && !all_dy_ready)
-                    wait_ready(dy_ready + block, dy_count);
+                    wait_ready((FP4 ? dyt_ready : dy_ready) + block, dy_count);
                 if (dw && loader == int(dw_fc2) && !all_activation_ready)
                     wait_ready(activation_ready + block, fc2_ready_count);
             }
@@ -273,10 +322,11 @@ __launch_bounds__(512, 1) void backward(const int *ends, uint32_t *counters, con
     };
     auto combine = [&]() {
         BackwardComm<Ranks, SMs> comm(io);
-        if (io.tokens >= 0)
-            comm.template combine<N, Experts * Ranks>();
-        else
-            comm.template sync<63>(); // GIN consumes the returned slots.
+#ifdef WEFT_USE_GIN
+        return_gradients<N, true>(rail, comm);
+#else
+        comm.template combine<N, Experts * Ranks>();
+#endif
     };
     constexpr auto format = FP4 ? ExpertFormat::NVFP4 : ExpertFormat::BF16;
     run_expert_pipeline<format, M, K, Stages, true>(scheduler, s, s.pipe, load, reserve, epilogue, combine);

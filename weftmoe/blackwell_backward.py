@@ -37,18 +37,10 @@ def _clear_padding(X, XS, AB, Gates, Origins, Ends, Counts, H: tl.constexpr, I2:
         tl.store(Gates + start + row, 0, row < rows)
         tl.store(Origins + start + row, -1, row < rows)
     if XS is not None:
-        # The FC1 writer handles the partial group. Clear only whole unused groups,
-        # including the reduction panel allocated to an expert with no tokens.
-        groups = rows // 16
-        for base in range(worker * BLOCK, groups * H, tl.num_programs(1) * BLOCK):
-            ix = base + tl.arange(0, BLOCK)
-            token = end - (ix // H + 1) * 16
-            c = ix % H
-            panel = token // 128 * (H // 128) + c // 128
-            g = token % 128 // 16
-            tl.store(X.to(tl.pointer_type(tl.uint64)) + panel * 1024 + c % 128 * 8 + g, 0, ix < groups * H)
-            sf = (g // 4 * 128 + c % 32 * 4 + c % 128 // 32) * 4 + g % 4
-            tl.store(XS + panel * 1024 + sf, 0, ix < groups * H)
+        for block in range(worker * BLOCK, rows * (H // 2), tl.num_programs(1) * BLOCK):
+            j = block + tl.arange(0, BLOCK)
+            tl.store(X + start * (H // 2) + j, 0, j < rows * (H // 2))
+            tl.store(XS + start * (H // 16) + j, 0, j < rows * (H // 16))
     width: tl.constexpr = max(H, I2) if XS is None else I2
     for block in range(worker * BLOCK, rows * width, tl.num_programs(1) * BLOCK):
         offset = block + tl.arange(0, BLOCK)

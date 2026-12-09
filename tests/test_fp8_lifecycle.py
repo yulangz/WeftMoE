@@ -176,7 +176,8 @@ def test_sglang_offload_preserves_or_requires_full_update(
     from weftmoe.fp8 import _storage, _seal_weights
 
     device = torch.device("cuda", torch.cuda.current_device())
-    row = [_storage((1, 128, 128), 128, device) for _ in range(2)]
+    block = 32 if torch.cuda.get_device_capability(device) == (10, 3) else 128
+    row = [_storage((1, 128, 128), block, device) for _ in range(2)]
     for w in row:
         w.data.fill_(2)
         w.scales.fill_(1)

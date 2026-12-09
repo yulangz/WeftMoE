@@ -35,11 +35,13 @@ def main(*, blackwell=False):
                             help="Pin the WeftMoE forward arithmetic across token counts and EP sizes")
         parser.add_argument("--backend", choices=("megatron", "weft"), default="megatron")
         parser.add_argument("--precision", choices=("bf16", "fp4", "fp8"), default="bf16")
+        parser.add_argument("--resident-nvfp4-weights", action="store_true",
+                            help="Publish both NVFP4 training weight layouts before timing")
     else:
         parser.add_argument("--backend", choices=("training", "megatron"), required=True)
         parser.set_defaults(precision="bf16")
     training_parser.add_argument("--prequantized-inputs", action="store_true",
-                           help="Supply rowwise FP8 X/dY; prepare before timing, include packet copy")
+                           help="Supply rowwise FP8 X (and dY on Hopper); prepare before timing, include packet copy")
     training_parser.add_argument("--fp8", action="store_true",
                            help="training block-wise FP8; prepare fixed weights outside timing")
     parser.add_argument("--dispatcher", choices=("alltoall", "flex"),
@@ -67,6 +69,8 @@ def main(*, blackwell=False):
                         help="Time training forward with saved X/GU, tape release and synchronize, without backward")
     mode.add_argument("--backward-only", action="store_true",
                       help="Time backward on a fresh, synchronized Forward tape; Forward is untimed")
+    parser.add_argument("--sync-forward", action="store_true",
+                        help="Synchronize at the FWD/BWD boundary for separate device-complete phase timings")
     training_parser.add_argument("--weight-grad-dtype", choices=("bf16", "float32"),
                            help="FP8 dW output type; default float32. Use bf16 to match BF16 baseline output.")
     training_parser.add_argument("--prepared-weights", action="store_true",
@@ -103,6 +107,8 @@ def main(*, blackwell=False):
     training_defaults = training_parser.parse_args([]) if blackwell else None
     args = parser.parse_args(namespace=training_defaults)
     resolve_model(args)
+    if blackwell and args.resident_nvfp4_weights and (args.backend != "weft" or args.precision != "fp4"):
+        parser.error("--resident-nvfp4-weights requires --backend weft --precision fp4")
     if blackwell and args.precision == "fp8":
         args.fp8 = True
         args.weight_grad_dtype = "bf16"
@@ -271,7 +277,7 @@ def main(*, blackwell=False):
                     return dx, dg, main_dw1, main_dw2
 
                 runtime.backward = accumulate
-        resident = getattr(runtime, "die_affinity", False)
+        resident = getattr(runtime, "die_affinity", False) or (blackwell and args.resident_nvfp4_weights)
         forward_weights = (runtime.prepare_training_weights(w1, w2) if resident and not args.fp8
                            else (w1, w2))
         if args.verify:
@@ -323,7 +329,7 @@ def main(*, blackwell=False):
         stage_profiles = []
         checkpoint_layout = "routed BF16 X + BF16 FC1 gate/up"
         if blackwell and args.precision == "fp4" and args.backend == "weft":
-            checkpoint_layout = "token-axis NVFP4 X + block scales + BF16 FC1 gate/up"
+            checkpoint_layout = "rowwise NVFP4 X + block scales + BF16 FC1 gate/up"
         if args.precision == "fp4" and args.backend == "megatron":
             checkpoint_layout = "Megatron TE NVFP4 grouped experts"
         measurement_intervals_ns = []
@@ -348,7 +354,9 @@ def main(*, blackwell=False):
             x, dy = rand(routes.shape[0], args.hidden), rand(routes.shape[0], args.hidden)
             if args.prequantized_inputs:
                 from weftmoe.fp8 import quantize_fp8
-                x, dy = quantize_fp8(x), quantize_fp8(dy)
+                x = quantize_fp8(x)
+                if torch.cuda.get_device_capability(x.data.device) != (10, 3):
+                    dy = quantize_fp8(dy)
             dist.barrier()
             torch.cuda.synchronize()
             if args.backward_only:
@@ -372,11 +380,13 @@ def main(*, blackwell=False):
                     tape = runtime.native.forward(x, routes, gates, w1, w2, layer=0)
                 else:
                     tape = runtime.forward(x, routes, gates, *forward_weights)
+                if args.sync_forward:
+                    torch.cuda.synchronize()
                 forward_end = time.perf_counter_ns()
             # Backward consumes the native Forward handle. Inspect checkpoint
             # storage while the tape is still live, including BWD-only runs.
             if iteration == 0 and args.fp8 and getattr(tape, "saved_x_bytes", None) == 0:
-                checkpoint_layout = ("row FP8 X + BF16 FC1 gate/up" if blackwell else
+                checkpoint_layout = ("rowwise FP8 X + row scales + BF16 FC1 gate/up" if blackwell else
                                      "row FP8 X + row FP8 FC1 gate/up; BWD column conversion once"
                                      if hasattr(tape, "tensor_bytes")
                                      else "column FP8 X + BF16 FC1 gate/up (legacy)")
@@ -571,7 +581,8 @@ def main(*, blackwell=False):
                                    "eager training forward+release+device synchronize; input preparation excluded"
                                    if args.forward_only else
                                    "eager forward+backward+release+device synchronize; input preparation excluded"),
-                forward_timing_scope="host API boundary (not synchronized CUDA phase timing)",
+                forward_timing_scope=("eager training forward + device synchronize" if args.sync_forward else
+                                      "host API boundary (not synchronized CUDA phase timing)"),
                 checkpoint=checkpoint_layout + "; recompute gated SwiGLU in backward",
                 implementation=getattr(runtime, "metadata", {}),
                 gpu=torch.cuda.get_device_name(),

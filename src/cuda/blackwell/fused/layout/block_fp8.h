@@ -10,9 +10,9 @@ struct Panel {
 #if defined(__CUDACC__)
     __device__ static int sf_row(int r) { return (r % 32) * 4 + r / 32; }
     __device__ static uint32_t pack(float sf) { return (__float_as_uint(sf) >> 23) * 0x01010101u; }
-    __device__ void store(int64_t base, int row, float v) const { scale[base + sf_row(row)] = pack(v); }
-    __device__ float load(int64_t base, int row) const {
-        return __uint_as_float((scale[base + sf_row(row)] & 255u) << 23);
+    __device__ uint32_t &word(int64_t base, int row) const { return scale[base + sf_row(row)]; }
+    __device__ void store_group(int64_t base, int row, int group, float sf) const {
+        reinterpret_cast<uint8_t *>(&word(base, row))[group] = __float_as_uint(sf) >> 23;
     }
 #endif
 };
@@ -37,11 +37,12 @@ template <class BFloat> struct Arguments {
     BFloat *y;
     float *dg;
     int *bounds;
-    uint32_t *checkpoint_sf;
+    const BFloat *source_dy;
+    uint32_t *saved_x_sf;
 };
 struct Sizes {
     int64_t cap, out, dg, sf, gate, local_return, tokens, blocks, rank, directory, tile_m, sf_blocks,
-        dw_float;
+        dw_float, dy_stride, dy_inner;
 };
 template <class Map> struct TensorMaps {
     Map first, second, w1[2], w2[2], xt, dyt, ut, dat;

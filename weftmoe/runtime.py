@@ -64,6 +64,9 @@ class TensorRuntime:
         self.experts, self.top_k = experts, top_k
         self.hidden, self.intermediate = hidden, intermediate
         self.training = training
+        capability = torch.cuda.get_device_capability()
+        if capability == (10, 3):
+            decode_only, decode_plan = False, None
         self.decode_only = decode_only
         self.fp8_workspace = fp8_workspace
         self.precision = precision or ("fp8" if fp8_workspace else "bf16")
@@ -84,26 +87,19 @@ class TensorRuntime:
         # Agree before compilation or native collectives. A bad shape/build on
         # one node must report a collective error, not strand peers in bootstrap.
         requests = [None] * self.world
-        capability = torch.cuda.get_device_capability()
         self.single_node_sm103_inference = not training and self.nodes == 1 and capability == (10, 3)
-        use_decode = decode_only and self.single_node_sm103_inference
         build_error = None
         die_affinity = False
         if capability[0] == 10:
             try:
                 from . import blackwell_locality as locality
-                from .blackwell_cutlass import decode_key, load_decode_plan, native
+                from .blackwell_cutlass import native
                 die_affinity = locality.enabled()
                 if die_affinity:
                     if capability != (10, 3):
                         raise ValueError("Die affinity requires SM103")
                     device = torch.cuda.current_device()
                     locality.mapping(device)
-                if use_decode and self.precision != "fp8":
-                    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-                    profile_key = decode_key(sms, self.world, experts, hidden, intermediate, top_k, self.precision,
-                                             die_affinity=die_affinity)
-                    decode_plan = load_decode_plan(profile_key, decode_plan)
                 if self.precision != "fp8":
                     native()
             except Exception as exc:
@@ -123,10 +119,8 @@ class TensorRuntime:
         for _, error in requests:
             if error is not None:
                 raise ValueError(f"Blackwell preparation failed: {error}")
-        if decode_plan is not None and use_decode and self.precision == "fp8":
-            raise ValueError("SM103 block FP8 uses the common forward tile schedule")
-        if decode_plan is not None and not use_decode:
-            raise ValueError("decode_plan requires single-node SM103 decode inference")
+        if decode_plan is not None:
+            raise ValueError("decode_plan is unsupported on this device")
         if nvfp4_scales is not None and self.precision != "nvfp4":
             raise ValueError("nvfp4_scales requires NVFP4 precision")
         if capability[0] == 10:
@@ -173,7 +167,7 @@ class TensorRuntime:
                 from .blackwell import BlackwellRuntime
                 from .nvfp4 import NVFP4Runtime
                 backend = NVFP4Runtime if nvfp4 else BlackwellRuntime
-                self.native = backend(*args, decode_only=use_decode, decode_plan=decode_plan)
+                self.native = backend(*args)
             elif max_tokens >= 4096:
                 from .blackwell_pipeline import PipelinedMultiNodeRuntime
                 self.native = PipelinedMultiNodeRuntime(*args, nodes=self.nodes, nvfp4=nvfp4)
@@ -354,7 +348,7 @@ class TensorRuntime:
 
         if isinstance(value, FP8Tensor):
             if value.block_rows != 1 or len(value.shape) != 2:
-                raise ValueError("FP8 source requires rowwise 1x128 quantization")
+                raise ValueError("FP8 source requires rowwise quantization")
             data = value.data
             if data.data_ptr() % 16:
                 raise ValueError("FP8 source data must be 16-byte aligned")
@@ -425,14 +419,16 @@ class TensorRuntime:
     def _backward_input(self, dy):
         if torch.cuda.current_stream() != self.stream:
             raise RuntimeError("Backward must use the preparation stream")
-        strided = self.nodes == 1 and getattr(self.native, "strided_dy", False) and isinstance(dy, torch.Tensor)
+        if not isinstance(dy, torch.Tensor) and torch.cuda.get_device_capability(self.stream.device) == (10, 3):
+            raise ValueError("B300 backward requires original BF16 dY for expert-side quantization")
+        strided = getattr(self.native, "strided_dy", False) and isinstance(dy, torch.Tensor)
         if isinstance(dy, torch.Tensor) and not strided:
             dy = dy.contiguous()
         self._source_input(dy, allow_strided=strided)
         return dy
 
     def backward(self, tape, dy):
-        """Consume BF16 dY, or a rowwise FP8Tensor for an FP8 tape."""
+        """Consume BF16 dY. Hopper FP8 also accepts a rowwise FP8Tensor."""
         return self.native.backward(tape, self._backward_input(dy))
 
     def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True):

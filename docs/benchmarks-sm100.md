@@ -96,6 +96,8 @@ torchrun --standalone --nproc-per-node=8 benchmarks/sm100/torchrun_flash_die_aff
 
 ## 单机 EP8 decode 专用 kernel
 
+以下为专用调度的历史测量。当前 B300 的三种精度统一使用普通前向调度。
+
 ### 跨卡完成信号
 
 单机 8 张 B300，服务容量 512 tokens/rank。每格为 **decode / training kernel 推理** 的 p50 延迟，单位 µs。预热 5 次，采样 20 次，每个样本回放 CUDA Graph 50 次，先取最慢 rank，再取样本中位数。[逐样本延迟及路由摘要](../benchmarks/sm100/decode-pipeline-results.csv)
@@ -111,21 +113,20 @@ torchrun --standalone --nproc-per-node=8 benchmarks/sm100/torchrun_flash_die_aff
 
 上一版使用的 `%gridid` 会在同一图节点的连续回放中重复。另用 Qwen35B BF16、64 tokens/rank，在两个专家 owner 间逐次切换路由，每次与训练前向比较。上一版 training 和 decode 各在 64 次中错了 63 次；新版两条路径各为 0/64。上一版的计时验证在相同输入连续回放 50 次后才比对输出，漏掉了这个错误。当前实现给工作区的每次集体调用分配序号，源 rank 等所有 owner 完成 FC2 后再复用输入。上一版的延迟仅供历史比较。
 
-从仓库根目录对比当前 decode 和 training：
+当前短序列走公共前向调度，可按相同容量和 token 数测量：
 
 ```bash
 for model in qwen35b qwen122b flash; do
   for precision in bf16 fp4; do
     benchmarks/sm100/run.sh weft --model "$model" --precision "$precision" \
-      --mode decode --tokens 1 16 256 512 --decode-capacity 512 \
-      --compare-training
+      --mode decode --tokens 1 16 256 512 --decode-capacity 512
   done
 done
 ```
 
 ### 上一版 decode 与 training 的历史测量
 
-以下为 B300（SM103）同机配对实测。每格为 **decode / training** 的 MoE 前向 p50 延迟，单位 µs。列为每卡输入 token 数。两端都通过公开推理接口执行输入准备、路由分发、专家计算和结果归并。固定最大容量为 512 tokens/rank，以覆盖同一服务容量下的四种 batch 大小。
+此表记录已停用的 SM103 专用 decode 调度。每格为 **decode / training** 的 MoE 前向 p50 延迟，单位 µs。列为每卡输入 token 数。两端都通过公开推理接口执行输入准备、路由分发、专家计算和结果归并。固定最大容量为 512 tokens/rank，以覆盖同一服务容量下的四种 batch 大小。
 
 | 模型 | 精度 | 1 | 16 | 256 | 512 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -398,18 +399,50 @@ Flash 8K 完整 BWD 相对整卡的配对变化 95% bootstrap 区间为 [−2.45
 
 两种槽位策略都保存 X、gate/up、路由权重和来源。源端准备以 CUDA Graph 测量，取最慢 rank。目录写入用 GPU 计时器包围同一写入循环，取各 rank 的 CTA 中位数再取 rank 中位数。端到端测 24 批不同路由，正反顺序各跑一轮，每次取最慢 rank，再按路由计算配对差值。仅切换槽位分配的配对差值 95% bootstrap 区间分别为 [−0.004, 0.063] 和 [−0.265, 0.443] ms。32K 消除重复计数的端到端变化也在波动范围内。原子领取仅用于诊断，训练采用稳定编号。[逐样本数据](../benchmarks/sm100/flash-bf16-slot-assignment.csv)
 
-## NVFP4 训练前向直写 Xᵀ
+## NVFP4 训练的 X 与 dY 量化
 
-单机 B300 EP8，每卡 8,192 tokens、top-8、关闭双 die 亲和，权重常驻。两条路径使用相同的 20 批路由和 E4M3 块尺度。分拆路径在前向主核结束后单独生成 Xᵀ，FC1 直写路径复用已载入共享内存的 X。每批取最慢 rank，表中为中位数，单位 ms。
+单机 B300 EP8，每卡 8,192 tokens，top-8，关闭双 die 亲和，权重常驻。每组使用相同的 20 批热点路由（偏置标准差 0.5），预热 4 步。每批取最慢 rank，再取中位数，单位 ms。整步单独计时。
 
-| 模型 | 分拆 FWD | FC1 直写 FWD | 分拆 FWD+BWD | FC1 直写 FWD+BWD |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B | 2.255 | 1.842 | 4.113 | 3.794 |
-| GLM-5.3-Flash | 3.494 | 3.456 | 8.499 | 8.409 |
+| 模型 | Xᵀ 在何时生成 | dY 传输精度 | FWD | BWD | 整步 |
+| --- | --- | --- | ---: | ---: | ---: |
+| GLM-5.3-Flash | FWD | BF16 | 3.401 | 5.076 | 8.537 |
+| GLM-5.3-Flash | BWD | NVFP4 | 2.521 | 6.291 | 8.843 |
+| GLM-5.3-Flash | BWD | BF16 | 2.396 | 6.200 | 8.578 |
+| Qwen3.5-35B-A3B | FWD | BF16 | 1.758 | 1.915 | 3.718 |
+| Qwen3.5-35B-A3B | BWD | NVFP4 | 1.693 | 2.152 | 3.828 |
+| Qwen3.5-35B-A3B | BWD | BF16 | 1.725 | 2.156 | 3.859 |
+
+表中 dY 以 NVFP4 传输的实验用 16 个 warp 在源端量化 X 和 dY，FWD 保存行向 X，BWD 在专家端生成 Xᵀ 和 dYᵀ。表中的时间包含这些改动的共同影响。
+
+生产路径传输原始 BF16 dY，在专家端独立量化两个方向。EP2 数值对照中，从行向 FP4 dY 重量化得到的 dW2，与按相同顺序量化的独立参考逐位一致。若参考改为从 BF16 dY 独立沿 token 量化，dW2 的相对 L2 差异为 14.69%（H1024，默认尺度）和 14.64%（H512，非默认尺度）。两组均为 I256、每卡 36 tokens 的算子测试。
 
 ## Blockwise FP8
 
+### 单机 EP8 三种精度训练对照
+
+B300、CUDA 13.4、PyTorch 2.13.0+cu130、NCCL 2.31.2。每卡 8,192 tokens，top-8，开启 batch-invariant，关闭 die 亲和。BF16 X 和 dY 在需要时在线量化，权重常驻，dW 输出 BF16。基线 FP8 使用 1×128 激活、128×128 权重和两级 BWD。当前 FP8 使用 1×32 激活、32×32 权重和四级 BWD，单份 32 行 SwiGLU 缓冲，每 CTA 占用 183 KiB 共享内存。
+
+每个模型使用相同的 20 批路由，FWD、BWD 均等到 GPU 完成。正序、逆序各跑一轮，表中为两轮最慢 rank P50 的均值，单位 ms。整层单独计时。[分轮结果](../benchmarks/sm100/training-block32-comparison.csv)
+
+| 模型（H/I/E） | 精度 | FWD 基线 → 当前 | BWD 基线 → 当前 | 整层基线 → 当前 | 整层耗时变化 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GLM-5.3-Flash（4096/2048/288） | BF16 | 3.931 → 3.710 | 6.114 → 6.069 | 10.061 → 9.784 | -2.8% |
+| GLM-5.3-Flash（4096/2048/288） | FP8 | 3.717 → 3.596 | 7.884 → 7.355 | 11.449 → 10.973 | -4.2% |
+| GLM-5.3-Flash（4096/2048/288） | NVFP4 | 2.466 → 2.512 | 6.331 → 6.318 | 8.822 → 8.731 | -1.0% |
+| Qwen3.5-35B-A3B（2048/512/256） | BF16 | 1.873 → 1.870 | 1.969 → 1.968 | 3.822 → 3.824 | +0.1% |
+| Qwen3.5-35B-A3B（2048/512/256） | FP8 | 2.226 → 2.256 | 2.478 → 2.675 | 4.698 → 4.917 | +4.7% |
+| Qwen3.5-35B-A3B（2048/512/256） | NVFP4 | 1.700 → 1.708 | 2.142 → 2.149 | 3.859 → 3.866 | +0.2% |
+
+### 1×128 激活与 128×128 权重
+
 8 张 B300，EP8、NVLink，CUDA Toolkit 13.4、PyTorch 2.13.0+cu130、NCCL 2.31.2、Triton 3.7.1。输入为 BF16，FP8 激活在线按 1×128 量化，128×128 块量化权重常驻。FWD 保存反向状态，BWD 从预先生成的 tape 开始并输出 BF16 权重梯度。BF16 前向和 prefill 使用此前保存的同路由样本，两种精度的 BWD 均在本轮测量。预热 4 次、采样 9 次，取每批最慢 rank 同步耗时的中位数，单位 ms。[逐样本耗时与路由摘要](../benchmarks/sm100/block-fp8-results.csv)
+
+另用上节的 20 批 EP8 热点路由复测 dY 量化位置，保持 X 在源端量化、Xᵀ 在 BWD 生成。下表为完整 BWD 的最慢 rank 中位数（ms），当前实现使用专家端量化。
+
+| 模型 | dY 源端行量化 | dY 专家端独立量化两个方向 |
+| --- | ---: | ---: |
+| GLM-5.3-Flash | 6.381 | 7.589 |
+| Qwen3.5-35B-A3B | 1.989 | 2.519 |
 
 | 模型 | tokens/rank | 双 die 亲和 | BF16 FWD | FP8 FWD | BF16 BWD | FP8 BWD |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |

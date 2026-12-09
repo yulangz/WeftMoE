@@ -33,24 +33,34 @@ class FP8Tensor:
     """K-contiguous E4M3 tensor with an explicit logical (unpadded) shape.
 
     The last dimension of data is padded to 128. scales is contiguous FP32,
-    with one value per [block_rows, 128] block in each logical matrix.
+    with one value per [block_rows, block_cols] block in each logical matrix.
     """
     data: torch.Tensor
     scales: torch.Tensor
     shape: tuple[int, ...]
     block_rows: int = 1
 
+    @property
+    def block_cols(self):
+        if self.block_rows != 1:
+            return self.block_rows
+        if (torch.cuda.get_device_capability(self.data.device) == (10, 3)
+                and self.scales.shape[-1] == (self.shape[-1] + 31) // 32):
+            return 32
+        return 128
+
     def __post_init__(self):
         _check_tensor(self.data, dtypes=(torch.float8_e4m3fn,))
         _check_tensor(self.scales, dtypes=(torch.float32,))
-        if (self.block_rows not in (1, 128) or len(self.shape) not in (2, 3)
+        if (self.block_rows not in (1, 32, 128) or len(self.shape) not in (2, 3)
                 or any(not isinstance(n, int) or n < 0 for n in self.shape)):
             raise ValueError("Invalid FP8 logical shape or block_rows")
         m, k = self.shape[-2:]
         prefix = self.shape[:-2]
         if (self.data.shape != (*prefix, m, (k + 127) // 128 * 128)
                 or self.scales.shape != (*prefix, (m + self.block_rows - 1) // self.block_rows,
-                                         (k + 127) // 128)
+                                         (k + self.block_cols - 1) // self.block_cols)
+                or (self.block_cols == 32 and torch.cuda.get_device_capability(self.data.device) != (10, 3))
                 or self.scales.device != self.data.device):
             raise ValueError("FP8 storage/scales do not match the logical matrix")
 
@@ -64,15 +74,16 @@ class FP8Tensor:
 
     def dequantize(self) -> torch.Tensor:
         """Diagnostic/reference operation; compute kernels never call this."""
-        scale = self.scales.repeat_interleave(self.block_rows, -2).repeat_interleave(128, -1)
-        return (self.data.float() * scale[..., :self.shape[-2], :])[..., :self.shape[-1]]
+        scale = self.scales.repeat_interleave(self.block_rows, -2).repeat_interleave(self.block_cols, -1)
+        return self.data[..., :self.shape[-1]].float() * scale[..., :self.shape[-2], :self.shape[-1]]
 
 
 def _storage(shape, block_rows, device):
     m, k = shape[-2:]
     q = torch.empty((*shape[:-2], m, (k + 127) // 128 * 128),
                     dtype=torch.float8_e4m3fn, device=device)
-    s = torch.empty((*shape[:-2], (m + block_rows - 1) // block_rows, (k + 127) // 128),
+    cols = block_rows if block_rows != 1 else (32 if torch.cuda.get_device_capability(device) == (10, 3) else 128)
+    s = torch.empty((*shape[:-2], (m + block_rows - 1) // block_rows, (k + cols - 1) // cols),
                     dtype=torch.float32, device=device)
     return FP8Tensor(q, s, tuple(shape), block_rows)
 
@@ -81,13 +92,13 @@ def quantize_fp8(tensor: torch.Tensor, *, block_rows: int = 1,
                  transpose: bool = False) -> FP8Tensor:
     """Quantize directly from BF16/FP32, optionally along original columns.
 
-    transpose=True computes amax on 128 original rows per channel, then
+    transpose=True computes amax along original rows per channel, then
     writes K-contiguous transposed data. It never requantizes a rowwise FP8
     tensor. Batch boundaries (experts) are independent quantization domains.
     """
     _check_tensor(tensor, dtypes=(torch.bfloat16, torch.float32))
-    if block_rows not in (1, 128):
-        raise ValueError("block_rows must be 1 or 128")
+    if block_rows not in (1, 32, 128):
+        raise ValueError("block_rows must be 1, 32 or 128")
     shape = tuple(tensor.shape)
     if transpose:
         shape = (*shape[:-2], shape[-1], shape[-2])
@@ -108,7 +119,7 @@ def _quantize_fp8_weight_pair(tensor: torch.Tensor) -> tuple[FP8Tensor, FP8Tenso
     """Explicitly produce both orientations. The SM90 training path fuses these writes."""
     _check_tensor(tensor, dtypes=(torch.bfloat16, torch.float32))
     if torch.cuda.get_device_capability(tensor.device) == (10, 3):
-        row = quantize_fp8(tensor, block_rows=128)
+        row = quantize_fp8(tensor, block_rows=32)
         return row, transpose_fp8_weight(row)
     shape = tuple(tensor.shape)
     with torch.cuda.device(tensor.device):
@@ -122,12 +133,12 @@ def _quantize_fp8_weight_pair(tensor: torch.Tensor) -> tuple[FP8Tensor, FP8Tenso
 
 
 def transpose_fp8_weight(weight: FP8Tensor) -> FP8Tensor:
-    """Transpose 128x128 weight blocks and their scales, preserving bits."""
-    if weight.block_rows != 128:
+    """Transpose square weight blocks and their scales, preserving bits."""
+    if weight.block_rows not in (32, 128):
         raise ValueError("Rowwise activations require a new columnwise quantization")
     shape = (*weight.shape[:-2], weight.shape[-1], weight.shape[-2])
     with torch.cuda.device(weight.data.device):
-        result = _storage(shape, 128, weight.data.device)
+        result = _storage(shape, weight.block_rows, weight.data.device)
         stream = torch.cuda.current_stream()
         if torch.cuda.get_device_capability(weight.data.device) == (10, 3):
             result.data.zero_()
@@ -143,7 +154,7 @@ def transpose_fp8_weight(weight: FP8Tensor) -> FP8Tensor:
 
 def fp8_gemm(a: FP8Tensor, b: FP8Tensor | LocalFP8Weight, *, dtype=torch.bfloat16,
              out: torch.Tensor | None = None, accumulate: bool = False) -> torch.Tensor:
-    """Reference/diagnostic A @ B.T using FP8 Tensor Cores and K128 FP32 sums.
+    """Reference/diagnostic A @ B.T using FP8 Tensor Cores and block-scaled FP32 sums.
 
     This standalone kernel is not pipelined; use training/decode for production MoE.
     """
@@ -181,14 +192,18 @@ class LocalFP8Weight:
     scales: torch.Tensor
     shape: tuple[int, ...]
     gate: bool
-    block_rows: int = 128
+    block_rows: int = 32
+
+    @property
+    def block_cols(self):
+        return self.block_rows
 
     @classmethod
     def allocate(cls, shape, gate, device):
         from .blackwell_locality import LocalRows
         halves = LocalRows.allocate(shape, torch.float8_e4m3fn, device).halves
         e, n, k = shape
-        scales = torch.empty((e, n // 128, k // 128), device=device, dtype=torch.float32)
+        scales = torch.empty((e, n // 32, k // 32), device=device, dtype=torch.float32)
         return cls(halves, scales, shape, gate)
 
     def tensors(self):
@@ -202,7 +217,7 @@ class LocalFP8Weight:
         groups = 2 if self.gate else 1
         parts = [v.unflatten(-2, (groups, -1)) for v in self.halves]
         data = torch.cat(parts, dim=-2).reshape(self.shape)
-        return FP8Tensor(data, self.scales, self.shape, 128)
+        return FP8Tensor(data, self.scales, self.shape, self.block_rows)
 
     def dequantize(self):
         return self.canonical().dequantize()
@@ -304,6 +319,7 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
             or w1.shape[2] % 128 or w2.shape[2] % 128):
         raise ValueError("Expected W1 [E,2I,H], W2 [E,H,I], H/I multiples of 128")
     blackwell = device.type == "cuda" and torch.cuda.get_device_capability(device) == (10, 3)
+    block_size = 32 if blackwell else 128
     localized = False
     if blackwell:
         from .blackwell_locality import enabled
@@ -314,10 +330,14 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
             imported = isinstance(w, FP8Tensor)
             wt = None
             if imported:
-                if w.block_rows != 128:
-                    raise ValueError("Expert weights require 128x128 quantization")
+                if w.block_rows not in (block_size, 128):
+                    raise ValueError("Expert weights require supported square quantization blocks")
                 valid.extend(((torch.isfinite(w.scales) & (w.scales > 0)).all(),
                               ((w.data.view(torch.uint8) & 0x7f) != 0x7f).all()))
+                scales = w.scales
+                if w.block_rows != block_size:
+                    repeat = w.block_rows // block_size
+                    scales = scales.repeat_interleave(repeat, -2).repeat_interleave(repeat, -1)
             else:
                 _check_tensor(w, dtypes=(torch.bfloat16, torch.float32), ndim=(3,))
             if localized:
@@ -325,17 +345,17 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
                 row = LocalFP8Weight.allocate(tuple(w.shape), kind == 0, device)
                 if imported:
                     row.copy_bytes(w.data)
-                    row.scales.copy_(w.scales)
+                    row.scales.copy_(scales)
                 else:
                     quantize_into(w, row)
             elif imported:
-                row = FP8Tensor(w.data.clone(), w.scales.clone(), w.shape, 128)
+                row = FP8Tensor(w.data.clone(), scales.clone(), w.shape, block_size)
                 if training and not blackwell:
                     wt = transpose_fp8_weight(row)
             elif training and not blackwell:
                 row, wt = _quantize_fp8_weight_pair(w)
             else:
-                row = quantize_fp8(w, block_rows=128)
+                row = quantize_fp8(w, block_rows=block_size)
             if imported and blackwell:
                 from .blackwell_fp8 import normalize_imported_weight
                 normalize_imported_weight(row)
