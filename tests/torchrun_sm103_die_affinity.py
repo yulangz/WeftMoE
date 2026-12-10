@@ -8,6 +8,7 @@ import torch.distributed as dist
 from torchrun_sm100_training_invariance import batch, different_bits, forward
 from weftmoe.blackwell import prepare_bf16_weights
 from weftmoe.blackwell_locality import _native, mapping
+from weftmoe.fp8 import prepare_fp8_weights
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime, moe
 
@@ -147,6 +148,10 @@ def main():
                     else:
                         raise AssertionError("Raw parameters accepted with affinity enabled")
                 ready = rt.prepare_training_weights(*weights) if rt.training else packed
+                if affinity and rt.training and precision == "nvfp4":
+                    for matrix in ready:
+                        for domain, pair in enumerate((matrix.transposed, matrix.transposed_high)):
+                            assert all(t is not None and _native().ordinal(t.data_ptr()) == domain for t in pair)
                 result = forward(rt, data, weights, ready)
                 if rt.training:
                     counts = torch.bincount(data[1][data[1] >= 0].long(), minlength=e)
@@ -158,7 +163,15 @@ def main():
                     starts = torch.nn.functional.pad(ends[:-1], (1, 0))
                     tail = row >= (starts + local)[expert]
                     assert torch.equal(origins < 0, tail)
-                    for saved in (sx, ab, gates):
+                    if precision == "nvfp4":
+                        from weftmoe.nvfp4 import saved_x_panels
+
+                        codes, scales = saved_x_panels(sx, h)
+                        assert torch.count_nonzero(codes[tail]) == 0
+                        assert torch.count_nonzero(scales[tail]) == 0
+                    else:
+                        assert torch.count_nonzero(sx[tail]) == 0
+                    for saved in (ab, gates):
                         assert torch.count_nonzero(saved[tail]) == 0
                 tensors = (
                     (result.output, *rt.backward(result, data[3]))
@@ -183,6 +196,33 @@ def main():
                 f"{precision}: FWD, prefill, decode and all four gradients match with affinity on/off",
                 flush=True,
             )
+    # An odd number of cluster tiles exercises both a straddling weight read
+    # and the unused scheduler ticket. dGrad must reuse the two forward halves.
+    outputs = {}
+    for affinity in (0, 1):
+        os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = str(affinity)
+        for training in (False, True):
+            rt = TensorRuntime(group=world, experts=e, top_k=k, hidden=h, intermediate=i,
+                               max_tokens=n, max_rows=n * k * world.size(), training=training,
+                               precision="fp8")
+            packed = prepare_fp8_weights(*weights, training=training)
+            assert packed.w1_t is None and packed.w2_t is None
+            if affinity:
+                for w in (packed.w1, packed.w2):
+                    assert [_native().ordinal(t.data_ptr()) for t in w.halves] == [0, 1]
+            result = forward(rt, data, weights, packed)
+            got = result.output if training else result
+            if affinity:
+                assert not different_bits(got, outputs[training]).item()
+            else:
+                outputs[training] = got.clone()
+            if training:
+                grads = rt.backward(result, data[3])
+                replay = rt.backward(forward(rt, data, weights, packed), data[3])
+                assert all(not different_bits(a, b).item() for a, b in zip(grads, replay, strict=True))
+            rt.close()
+    if not world.rank():
+        print("fp8: odd-width training/prefill match with affinity on/off; backward replay matches", flush=True)
     check_refresh(weights)
     dist.destroy_process_group()
 

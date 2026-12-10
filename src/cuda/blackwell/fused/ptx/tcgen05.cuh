@@ -86,6 +86,18 @@ struct SM100_MMA_MXF8F6F4_2x1SM_SS {
     }
 };
 
+// The caller elects the issuing lane once for a full K128 block.
+struct SM100_MMA_MXF8_2x1SM_SS {
+    CUTLASS_DEVICE static void fma(uint64_t a, uint64_t b, uint32_t acc, bool accumulate,
+                                   uint64_t instr, uint32_t sfa, uint32_t sfb) {
+        asm volatile(
+            "{ .reg .pred p; setp.ne.b32 p, %4, 0;\n\t"
+            "tcgen05.mma.cta_group::2.kind::mxf8f6f4.block_scale [%0], %1, %2, %3, [%5], [%6], p; }"
+            :: "r"(acc), "l"(a), "l"(b), "r"(uint32_t(instr >> 32)), "r"(int(accumulate)),
+               "r"(sfa), "r"(sfb));
+    }
+};
+
 struct SM100_MMA_NVF4_2x1SM_SS {
     CUTLASS_DEVICE static void
     fma(uint64_t const& desc_a,

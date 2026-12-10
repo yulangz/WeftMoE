@@ -15,7 +15,8 @@ def reference(x, routes, gates, weights):
         rows, slots = torch.where(routes == e)
         if not rows.numel(): continue
         ab = fp8_gemm(quantize_fp8(x[rows].contiguous()), weights.w1.matrix(e))
-        a, b = quantize_fp8(ab).dequantize().chunk(2, -1)
+        represented = ab.float() if torch.cuda.get_device_capability() == (10, 3) else quantize_fp8(ab).dequantize()
+        a, b = represented.chunk(2, -1)
         s = (torch.nn.functional.silu(a) * b * gates[rows, slots, None]).bfloat16()
         parts[rows, slots] = fp8_gemm(quantize_fp8(s), weights.w2.matrix(e))
     order = routes.argsort(dim=1, stable=True)

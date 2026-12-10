@@ -7,7 +7,8 @@ import torch
 import torch.distributed as dist
 
 from torchrun_sm100_nvfp4 import reference, reference_gemm, round_nvfp4_blocks
-from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights
+from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights, saved_x_panels
+from weftmoe.nvfp4_backward import quantize
 from weftmoe.runtime import TensorRuntime, moe
 
 
@@ -27,8 +28,6 @@ def gather(t):
 
 
 def check_scale_midpoint():
-    from weftmoe.nvfp4_backward import quantize
-
     # FP32 6 * 0.015 puts this maximum just above the E4M3 midpoint 3.125.
     peak = torch.full((1, 16), 0.28125, device="cuda", dtype=torch.bfloat16)
     assert (round_nvfp4_blocks(peak, 0.015) == 6 * 3.25).all()
@@ -67,9 +66,10 @@ def checkpoint_view(runtime, tape, n, k):
         global_slot = torch.where(
             origins >= 0, (src_rank * n + token) * k + addr % k, -1
         )
+        data, scales = saved_x_panels(saved_x, w.buffer.hidden)
         start = 0
         for parts, end in zip(expert_parts, ends.tolist()):
-            parts.append(tuple(t[start:end] for t in (saved_x, ab, gates, global_slot)))
+            parts.append(tuple(t[start:end] for t in (data, scales, ab, gates, global_slot)))
             start = end
     return [tuple(torch.cat(v) for v in zip(*parts)) for parts in expert_parts]
 
@@ -109,6 +109,9 @@ def main():
     r[0] = 3
     r[1] = -1
     g[2] = 0
+    x[:, :16] = 0
+    x[:, 0] = 6 * (args.scales[0] if args.scales else NVFP4Scales().x) * 2**-9
+    x[:, 1] = x[:, 0] / 12
     if rank == 1:
         r.fill_(-1)
     runtime_options = dict(
@@ -135,10 +138,12 @@ def main():
         counters = PhysicalCounters()
     dist.barrier()
     torch.cuda.synchronize()
-    for tape in (tape2, tape1):
+    # Exercise both source-packing loads with identical upstream gradients.
+    strided_dy = dy.T.contiguous().T
+    for tape, upstream in ((tape2, strided_dy), (tape1, dy)):
         if counters is not None and tape is tape2:
             before = counters.read()
-        gs.append(rt.backward(tape, dy))
+        gs.append(rt.backward(tape, upstream))
         if counters is not None and tape is tape2:
             after = counters.read()
             print(
@@ -165,7 +170,7 @@ def main():
     dx_slots = torch.zeros((n * world, k, h), device=x.device, dtype=x.dtype)
     dg_slots = torch.zeros((n * world, k), device=x.device)
     ew1, ew2 = torch.zeros_like(w1), torch.zeros_like(w2)
-    for j, (saved_x, ab, eg, ids) in enumerate(expert_parts):
+    for j, (data, scales, ab, eg, ids) in enumerate(expert_parts):
         expert = rank * (e // world) + j
         live = ids >= 0
         live_ids = ids[live]
@@ -176,13 +181,20 @@ def main():
         assert (all_r[tokens, slots] == expert).all() and len(tokens) == (
             all_r == expert
         ).sum()
-        xx = torch.zeros_like(saved_x)
+        xx = x.new_zeros((len(ids), h))
         xx[live] = all_x[tokens]
         yy = torch.zeros_like(xx)
         yy[live] = all_dy[tokens]
         gate = torch.zeros_like(eg)
         gate[live] = all_g[tokens, slots]
-        assert torch.equal(xx, saved_x) and torch.equal(gate, eg)
+        row_x = round_nvfp4_blocks(xx, sx)
+        sf = scales.view(torch.float8_e4m3fn).float()
+        assert torch.equal(sf, round_nvfp4_blocks(xx, sx, return_scale=True))
+        code = torch.stack((data & 15, data >> 4), dim=-1).reshape(len(ids), h // 16, 16)
+        lut = row_x.new_tensor([0., .5, 1., 1.5, 2., 3., 4., 6.])
+        represented = torch.where(code >= 8, -1., 1.) * lut[(code & 7).long()] * sf.unsqueeze(-1)
+        assert torch.equal(represented.flatten(-2), row_x)
+        assert torch.equal(gate, eg)
         aa = reference_gemm(xx, w1[j], sx, s1).bfloat16()
         check(ab, aa, "ab")
         a, b = aa.float().chunk(2, 1)
@@ -200,7 +212,8 @@ def main():
         dxx = reference_gemm(dab, w1[j].T.contiguous(), sdab, s1).bfloat16()
         dx_slots[tokens, slots] = dxx[live]
         dg_slots[tokens, slots] = (du * silu * b).sum(1)[live]
-        ew1[j] = reference_gemm(dab.T.contiguous(), xx.T.contiguous(), sdab, sx)
+        ew1[j] = (round_nvfp4_blocks(dab.T.contiguous(), sdab) @
+                  round_nvfp4_blocks(row_x.T.contiguous(), 1., min_scale=2.**-9).T) * (sdab * sx)
         ew2[j] = reference_gemm(yy.T.contiguous(), u.T.contiguous(), sdy, su)
     dist.all_reduce(dx_slots)
     dist.all_reduce(dg_slots)

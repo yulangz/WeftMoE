@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline MoE tuning on Hopper using reproducible route traces.
+"""Offline MoE tuning using reproducible route traces.
 
 One config describes workload, topology, search and measurement. CLI options
 override it. Multi-node runs use SSH and a shared repository/cache path.
@@ -388,7 +388,7 @@ def parse_args(argv=None):
     spec = spec | overrides | {"workload": spec.get("workload", {}) | overrides.get("workload", {})}
     add_model_arguments(parser, default=spec.get("workload", {}).get("model", "qwen35b"))
     parser.add_argument("--arch", choices=("auto", "sm90", "sm100"), default="auto")
-    parser.add_argument("--precision", choices=("bf16", "nvfp4"), default="bf16")
+    parser.add_argument("--precision", choices=("bf16", "nvfp4", "fp8"), default="bf16")
     parser.add_argument("--tokens", type=int, nargs="+", default=[8192, 20480])
     parser.add_argument("--gpus-per-node", type=int, default=8)
     parser.add_argument("--remotes", nargs="*", default=[])
@@ -402,7 +402,7 @@ def parse_args(argv=None):
     parser.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction,
                         default=spec.get("batch_invariant", True))
     parser.add_argument("--fp8", action="store_true", help="FP8 training (dW BF16)")
-    parser.add_argument("--table", type=Path, default=default_table())
+    parser.add_argument("--table", type=Path)
     parser.add_argument("--token-buckets", type=int, nargs="+", default=spec.get("token_buckets", [8192, 20480, 65536]))
     for section in ("workload", "system", "run"):
         values = dict(spec.get(section, {}))
@@ -414,6 +414,7 @@ def parse_args(argv=None):
                 values[name] = path if path.is_absolute() else config_args.config.resolve().parent / path
         parser.set_defaults(**values)
     args = parser.parse_args(argv)
+    args.fp8 = args.fp8 or args.precision == "fp8"
     spec["batch_invariant"] = args.batch_invariant
     if args.fp8 and args.mode == "decode":
         spec["decode"] = {"axes": {"v4.decode_fp8_stages": [1, 2, 3], "v4.decode_fp8_ctas": [0, 32, 64, 96, 132]}}
@@ -551,12 +552,27 @@ def main(argv=None):
             require(args.dry_run, "CUDA device required for autotune")
             args.arch = "sm90"
     require(args.arch == "sm100" or args.precision != "nvfp4", "NVFP4 requires --arch sm100")
-    require(args.arch == "sm90" or not args.fp8, "Blackwell supports --precision bf16 or nvfp4")
+    require(not (args.fp8 and args.precision == "nvfp4"), "select one precision")
     require(args.tokens and min(args.tokens) > 0 and len(set(args.tokens)) == len(args.tokens),
             "tokens must be distinct positive integers")
     if args.arch == "sm100":
-        print("Blackwell selects M dynamically at launch. For optional SM103 decode tuning, run tools/autotune_sm103_decode.py under torchrun.")
+        if args.fp8:
+            require(args.mode == "training" and not args.remotes, "SM103 FP8 tuning supports single-node training")
+            command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+                       f"--nproc-per-node={args.gpus_per_node}", str(ROOT / "tools/autotune_sm103_fp8.py"),
+                       "--model", args.model, "--hidden", str(args.hidden), "--intermediate", str(args.intermediate),
+                       "--experts", str(args.experts), "--top-k", str(args.top_k), "--tokens", *map(str, args.tokens),
+                       "--output", str(args.output)]
+            if args.table:
+                command.extend(["--table", str(args.table)])
+            if args.dry_run:
+                print(shlex.join(command))
+            else:
+                subprocess.run(command, check=True)
+            return
+        print("Blackwell selects M dynamically at launch.")
         return
+    args.table = args.table or default_table()
     groups = {}
     for tokens in args.tokens:
         interval = tuple(length_bucket(tokens, args.token_buckets))

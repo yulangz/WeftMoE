@@ -7,7 +7,7 @@ from types import MethodType
 
 import torch
 
-from .fp8 import _seal_weights, _storage
+from .fp8 import LocalFP8Weight, _seal_weights, _storage
 from .runtime import _extension
 
 
@@ -163,6 +163,12 @@ class MasterWeights:
         if self.die_local:
             from .blackwell_locality import LocalRows
             return tuple(LocalRows.allocate(shape, torch.bfloat16, self.device.index) for shape in shapes)
+        if self.adapter.fp8 and torch.cuda.get_device_capability(self.device) == (10, 3):
+            from .blackwell_locality import enabled
+            if enabled():
+                return tuple(LocalFP8Weight.allocate(shape, i == 0, self.device) for i, shape in enumerate(shapes))
+        if torch.cuda.get_device_capability(self.device) == (10, 3):
+            return tuple(_storage(shape, 32, self.device) for shape in shapes)
         row = [_storage(shape, 128, self.device) for shape in shapes]
         col = [_storage((e, k, n), 128, self.device) for e, n, k in shapes]
         return (*row, *col)
@@ -208,8 +214,14 @@ class MasterWeights:
             del parameter._weftmoe_fp8_storage
 
     def primary(self, parameter):
+        """Read one expert for export. Fetch again after each weight update.
+
+        Die-local bytes are assembled on demand and scales alias live storage.
+        Keep the returned tensors alive until the transfer completes.
+        """
         layer, kind, expert, _ = self.bindings[id(parameter)]
-        return self.weights[layer][kind].matrix(expert)
+        weight = self.weights[layer][kind].matrix(expert)
+        return weight.canonical() if isinstance(weight, LocalFP8Weight) else weight
 
     @torch.no_grad()
     def write(self, parameter, master):
@@ -222,10 +234,15 @@ class MasterWeights:
         stream = torch.cuda.current_stream(self.device)
         if not self.die_local:
             row = self.weights[layer][kind].matrix(expert)
-            col = self.weights[layer][kind + 2].matrix(expert)
-            torch.autograd.graph.increment_version((row.data, row.scales, col.data, col.scales))
-            _extension().fp8_quantize_weight(master.view(parameter.shape), row.data, row.scales,
-                                             col.data, col.scales, stream.cuda_stream)
+            if len(self.weights[layer]) == 2:
+                from .blackwell_fp8 import quantize_into
+                torch.autograd.graph.increment_version(row.tensors())
+                quantize_into(master.view(parameter.shape), row)
+            else:
+                col = self.weights[layer][kind + 2].matrix(expert)
+                torch.autograd.graph.increment_version((row.data, row.scales, col.data, col.scales))
+                _extension().fp8_quantize_weight(master.view(parameter.shape), row.data, row.scales,
+                                                 col.data, col.scales, stream.cuda_stream)
         else:
             self.weights[layer][kind].write(master, gate=kind == 0, expert=expert)
         master.record_stream(stream)
@@ -241,7 +258,8 @@ class MasterWeights:
         if not self.die_local:
             self.adapter.fp8_weights = {
                 layer: (tuple(p._version for p in self.adapter._parameters(layer)),
-                        _seal_weights(weights, self.adapter.weight_version, cache_key=id(layer)))
+                        _seal_weights(weights if len(weights) == 4 else (*weights, None, None),
+                                      self.adapter.weight_version, cache_key=id(layer)))
                 for layer, weights in self.weights.items()
             }
         self.dirty = False
@@ -251,7 +269,7 @@ class MasterWeights:
         if self.offloaded:
             return
         torch.cuda.synchronize(self.device)
-        if self.die_local:
+        if self.die_local or any(isinstance(w[0], LocalFP8Weight) for w in self.weights.values()):
             from .blackwell_locality import release_pools
             self.weights.clear()
             release_pools(self.device)
@@ -276,7 +294,7 @@ class MasterWeights:
             for weight in weights:
                 for tensor in (weight.data, weight.scales):
                     tensor.data = torch.empty_like(tensor, device=self.device)
-        if self.die_local:
+        if not self.weights:
             self.weights = {layer: self._allocate(layer) for layer in self.adapter.layers}
         self.offloaded = False
         self._rebuild()

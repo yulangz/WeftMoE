@@ -6,6 +6,8 @@ RL 启动、调度、权重同步及共卡生命周期 hook 归 AReaL，不需�
 
 多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
 
+SM103 的跨机 FP8 GIN 路径仍待物理多机验证。试验时在所有 EP rank 设置 `WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1`，默认关闭。
+
 ## Megatron
 
 ```python
@@ -42,7 +44,7 @@ Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑�
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
 router/shared experts 保持原实现。
 
-**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 NVFP4 权重。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
+**SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 FP8/NVFP4 权重。SM103 的 FP8 前反向共用一份权重和 32×32 block scale。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
 
 对 BF16，若本 rank 某层的 routed expert 参数共 `W` 字节，该层有 `m` 个前向已完成、反向尚未完成的 micro-batch，则双域副本额外占 `m × W` 字节，加上原参数共 `(m + 1) × W` 字节。PP 1F1B 按本 stage 各层实际在途数累加；整层重算的首次 `no_grad` 前向不保留副本。生产训练建议用 `bind_fp32_masters`（支持的 AReaL GPU-staged AdamW/Muon）或 `bind_optimizer`（原生 PyTorch AdamW），让同一次参数更新内的 micro-batch 共用每层一份双域权重。
 
@@ -50,7 +52,7 @@ AReaL 的 GPU-staged AdamW/Muon 接入需要配套的
 [AReaL 接入改动](https://github.com/areal-project/AReaL/pull/1890)，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
 当前支持 expert DP=1、ETP=1：routed expert 的 BF16 GPU storage 释放，不保留 CPU BF16 副本；
 Parameter 对象、DDP hooks 和 FP32 梯度 buffer 保留。每次更新直接在 optimizer compute stream
-将 FP32 master 量化为 W/Wᵀ，跳过 BF16 写回，所有 micro-batch 和重算复用。
+从 FP32 master 生成计算权重，跳过 BF16 写回，所有 micro-batch 和重算复用。SM90 FP8 保存 W 和 Wᵀ，SM103 FP8 共用 W，并为前反向分别打包尺度。
 AdamW 要求开启 distributed optimizer 和 precision-aware optimizer。其 staging 分块保持
 专家矩阵完整，单个矩阵必须能装入一个 staging slot；量化直接消费更新后的 GPU master，
 不会再搬运一次 CPU master。仅含本地专家的 DDP 参数 buffer 整块释放，并跳过 expert DP=1
@@ -90,7 +92,7 @@ from weftmoe.sglang import install
 install(batch_invariant=True)
 ```
 
-Megatron 和 SGLang adapter 都默认传入 `batch_invariant=True`。在 B300 上保留默认值即可使用动态 M，所有 EP worker 使用相同设置。
+Megatron 和 SGLang adapter 都默认传入 `batch_invariant=True`。在 B300 上，BF16、NVFP4 和 blockwise FP8 的训练前向与 prefill 使用相同规则动态选择 M。所有 EP worker 使用相同设置。
 
 只在启动父进程调用不足以覆盖 spawn 出来的 worker。当前接入的是 BF16 权重的 `FusedMoE`，
 要求 `ep_size == tp_size`、expert TP=1，不直接接收 SGLang 的量化 checkpoint。
@@ -105,7 +107,7 @@ python tools/launch_sglang.py \
   --disable-shared-experts-fusion --language-only
 ```
 
-B300 在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`，actor 和 rollout 使用同一值，默认 `0`。开启时，Megatron 按上文的优化器绑定方式准备计算权重。SGLang 在 KV/Mamba 预算前分配 BF16 或 NVFP4 计算权重，prefill 和 decode 共用地址。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。
+B300 在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`，actor 和 rollout 使用同一值，默认 `0`。开启时，Megatron 按上文的优化器绑定方式准备计算权重。SGLang 在 KV/Mamba 预算前分配 BF16 或 NVFP4 计算权重，prefill 和 decode 共用地址。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。双 die FP8 使用临时规范行序的接收区，提交时将字节写入两侧常驻分片。
 
 SGLang 将连续写入的 bucket 合并，在下次 eager 推理或 CUDA Graph 回放前刷新常驻权重。显式使用 `canonical_weights()` 时在外层上下文退出时发布，挂起期间的更新在恢复时发布。加载分片失败时，可修复对应分片后继续。
 
@@ -131,36 +133,36 @@ with canonical_weights(recover=True):
     model.load_state_dict(last_good_state, strict=True)
 ```
 
-SGLang 在计算 KV/Mamba 容量前也预热 training/decode workspace。FP8 在同一阶段完成量化、释放 BF16 专家 storage，并将持久显存计入 KV 预算。
+SGLang 在计算 KV/Mamba 容量前预热推理工作区。B300 的 prefill 和 decode 共用一份工作区。FP8 在同一阶段完成量化、释放 BF16 专家 storage，并将持久显存计入 KV 预算。
 
 FP8 rollout 在初次加载后量化并释放该层 BF16 GPU storage。后续 AWEX 更新直接接收训练侧
 FP8 权重字节（uint8 view）和 FP32 block scale，不恢复 BF16，不重新量化。
+直传要求两端使用相同的 scale 网格。对形状为 `[E, N, K]` 的专家权重，SM103 接收 `[E, N/32, K/32]`，SM90 接收 `[E, N/128, K/128]`。AReaL 生成每个专家的 AWEX 元数据时应读取 `weight.scales.shape[-2:]`。SM90 actor 到 SM103 rollout 的原样直传不受支持。导入 128×128 block 的 checkpoint 时，使用 `prepare_fp8_weights` 展开 scale。
+训练侧每次导出时调用 `master_weights.primary(parameter)` 读取已发布版本。双 die 布局会临时拼出该专家的连续 FP8 字节，scale 仍引用常驻存储。发送端按版本重新取值，只读使用，传输期间保持张量存活。AReaL 的 legacy colocate IPC 若枚举常驻存储，需遍历 `weight.tensors()`，其中包含两个分片和 scale。
 AWEX 确定下一次完整覆盖权重时调用 `suspend(..., discard_fp8=True)`，只保留张量元数据，
 不拷贝旧 FP8 到 CPU；接收时分配 GPU 空间，`commit_fp8_weights()` 后才允许推理。
 普通 suspend/resume 需要继续使用旧权重，默认仍保存 CPU 副本，恢复时保留原版本号。
 启用 TMS 时，初始专家 BF16 分配使用临时普通 CUDA pool，避免其释放后仍由 TMS 持久池
-保留并在 onload 时重新占用显存。此兼容路径使用 PyTorch 2.9 / 当前 TMS 的内部接口，
-只在触发该 pool 兼容路径时检查 PyTorch 2.9.x 和所需接口；其它版本会明确报错。
+保留并在 onload 时重新占用显存。PyTorch 2.13 与分池版 TMS 使用其公开的 `disable()` 接口；PyTorch 2.9 使用兼容的分配池接口。
 升级依赖时需重跑包含 TMS、权重更新和图重捕获的 8 卡生命周期测试。
 重新捕获前重置 decode 的 dummy request、KV 和 Mamba 输入，避免使用上一批请求的索引。
 
-`WEFTMOE_FP8=1` 可从 BF16 模型权重准备 FP8 专家缓存，`training` 和 `decode` 两个内核都使用
-FP8。suspend 会释放权重和 workspace 地址，因此即使 KV-only 恢复也必须重新捕获图；
+`WEFTMOE_FP8=1` 可从 BF16 模型权重准备 FP8 专家缓存。SM103 的 prefill 和图回放共用 FP8 前向内核。suspend 会释放权重和 workspace 地址，因此即使 KV-only 恢复也必须重新捕获图；
 完整更新走上面的 discard 路径，普通恢复保留原权重。日志单独输出
 `WeftMoE decode graph recapture wall time`，不把它混入权重传输耗时。
 AWEX 包和协议不变，兼容代码位于 AReaL 的 adapter 层。
 
-- 各 EP rank 按同一执行阶段选择内核。Prefill 使用 `training`，decode 图回放使用 `decode`。
+- B300 上各 EP rank 的 prefill 和 decode 图回放共用前向调度。Hopper 按执行阶段选择内核。
 - TP attention 输入先按行分片，结果按模型原有 TP 布局合并。
 - DP attention 保持 DP-local 输入/输出，避免额外的 MoE all-gather/reduce-scatter；
   Qwen3.5 shared expert 在推理侧复制，AWEX 的 sharding 元数据必须与之匹配。
 
-decode 是机内协议，因此 rollout EP group 应留在单节点；训练 EP16 不要求 rollout 也使用跨机 EP16。
+Hopper 的专用 decode 是机内协议，因此 rollout EP group 应留在单节点；训练 EP16 不要求 rollout 也使用跨机 EP16。
 不能只设置 `AREAL_USE_WEFTMOE=1` 就让原版 `python -m sglang.launch_server` 自动安装 hook；
 可使用下面已接入的 AReaL worker，或在自己的 worker 入口显式调用 `install()`。
 
 BF16 共卡切换由 `suspend(model_runner)` / `resume(model_runner)` 管理：默认保留 decode 图，
-释放 prefill runtime。恢复时原址刷新双域 BF16 权重，保留的 decode 图可直接回放。
+B300 同时保留图引用的公共工作区。Hopper 释放独立的 prefill runtime。恢复时原址刷新双域 BF16 权重，保留的 decode 图可直接回放。
 显存紧张可设 `WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS=0`，代价是释放后需要重新准备图。
 模型权重地址改变时不能继续回放旧图。最终退出使用 `close(model_runner)`。
 

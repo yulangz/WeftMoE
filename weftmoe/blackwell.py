@@ -33,6 +33,17 @@ def _sorted_route_keys(ids, slots, experts: tl.constexpr, block: tl.constexpr):
 
 
 @triton.jit
+def _stage_routes(R, G, SR, SG, E: tl.constexpr, K: tl.constexpr, BK: tl.constexpr):
+    row = tl.program_id(0)
+    slot = tl.arange(0, BK)
+    ids = tl.load(R + row * K + slot, slot < K, -1)
+    gates = tl.load(G + row * K + slot, slot < K, 0.0)
+    keys = _sorted_route_keys(ids, slot, E, BK)
+    tl.store(SR + row * K + slot, tl.where(keys // BK < E, keys // BK, -1), slot < K)
+    tl.store(SG + row * K + slot, tl.gather(gates, keys % BK, 0), slot < K)
+
+
+@triton.jit
 def _stage_inputs(
     X,
     Routes,
@@ -71,7 +82,7 @@ class BlackwellRuntime:
     """One symmetric workspace, serialized on the supplied CUDA stream."""
 
     def __init__(
-        self, group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, *, fp4=False, compute_sms=None, decode_only=False, decode_plan=None,
+        self, group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, *, fp4=False, compute_sms=None,
     ):
         from .blackwell_cutlass import ExpertWorkspace, launch
 
@@ -92,7 +103,7 @@ class BlackwellRuntime:
             top_k,
             hidden,
             intermediate,
-            fp4=fp4, compute_sms=compute_sms, decode_only=decode_only, decode_plan=decode_plan,
+            fp4=fp4, compute_sms=compute_sms,
         )
         self.strided_dy = training
 

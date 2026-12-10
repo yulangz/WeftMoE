@@ -5,7 +5,7 @@ Input preparation is untimed. This exercises changing communication sizes, not
 a full training step: expert weights are fixed and there is no optimizer.
 Forward-only retains X/GU until device completion and reports both cache-ready
 and release-inclusive wall time. Default training timing includes weight packing.
-FP8 prepares fixed weights (fused quantization plus W/W.T output) before timing;
+FP8 prepares fixed quantized weights before timing;
 source activation quantization remains inside the measured FWD/BWD calls.
 Backward-only prepares and synchronizes a fresh Forward tape outside timing;
 its cache-ready measurement ends with gradients live, before external release.
@@ -34,12 +34,16 @@ def main(*, blackwell=False):
         parser.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=True,
                             help="Pin the WeftMoE forward arithmetic across token counts and EP sizes")
         parser.add_argument("--backend", choices=("megatron", "weft"), default="megatron")
-        parser.add_argument("--precision", choices=("bf16", "fp4"), default="bf16")
+        parser.add_argument("--precision", choices=("bf16", "fp4", "fp8"), default="bf16")
+        parser.add_argument("--numbered-domain-map", action="store_true",
+                            help="Place weights on both dies but assign TPCs by number (single-node affinity control)")
+        parser.add_argument("--resident-nvfp4-weights", action="store_true",
+                            help="Publish both NVFP4 training weight layouts before timing")
     else:
         parser.add_argument("--backend", choices=("training", "megatron"), required=True)
         parser.set_defaults(precision="bf16")
     training_parser.add_argument("--prequantized-inputs", action="store_true",
-                           help="Supply rowwise FP8 X/dY; prepare before timing, include packet copy")
+                           help="Supply rowwise FP8 X (and dY on Hopper); prepare before timing, include packet copy")
     training_parser.add_argument("--fp8", action="store_true",
                            help="training block-wise FP8; prepare fixed weights outside timing")
     parser.add_argument("--dispatcher", choices=("alltoall", "flex"),
@@ -67,6 +71,8 @@ def main(*, blackwell=False):
                         help="Time training forward with saved X/GU, tape release and synchronize, without backward")
     mode.add_argument("--backward-only", action="store_true",
                       help="Time backward on a fresh, synchronized Forward tape; Forward is untimed")
+    parser.add_argument("--sync-forward", action="store_true",
+                        help="Synchronize at the FWD/BWD boundary for separate device-complete phase timings")
     training_parser.add_argument("--weight-grad-dtype", choices=("bf16", "float32"),
                            help="FP8 dW output type; default float32. Use bf16 to match BF16 baseline output.")
     training_parser.add_argument("--prepared-weights", action="store_true",
@@ -81,8 +87,8 @@ def main(*, blackwell=False):
                            help="Collect cached-FWD stage counters from the diagnostic tensor adapter")
     training_parser.add_argument("--trace-stage-kernels", action="store_true",
                            help="Separate CUPTI diagnostic run for notify/repack/main GPU durations")
-    training_parser.add_argument("--cuda-trace-dir", type=Path,
-                           help="Export CUPTI CPU/CUDA traces with FWD/BWD ranges after warmup; diagnostic only")
+    parser.add_argument("--cuda-trace-dir", type=Path,
+                        help="Export CUPTI CPU/CUDA traces with FWD/BWD ranges after warmup; diagnostic only")
     parser.add_argument("--ncu-range", action="store_true",
                         help="Bracket one measured iteration with cudaProfilerStart/Stop for NCU app-range replay")
     training_parser.add_argument("--report-window-padding", action="store_true",
@@ -103,13 +109,22 @@ def main(*, blackwell=False):
     training_defaults = training_parser.parse_args([]) if blackwell else None
     args = parser.parse_args(namespace=training_defaults)
     resolve_model(args)
+    if blackwell and args.numbered_domain_map and (args.backend != "weft" or
+            os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") != "1" or
+            os.environ.get("WORLD_SIZE") != os.environ.get("LOCAL_WORLD_SIZE")):
+        parser.error("--numbered-domain-map requires single-node WeftMoE with die affinity enabled")
+    if blackwell and args.resident_nvfp4_weights and (args.backend != "weft" or args.precision != "fp4"):
+        parser.error("--resident-nvfp4-weights requires --backend weft --precision fp4")
+    if blackwell and args.precision == "fp8":
+        args.fp8 = True
+        args.weight_grad_dtype = "bf16"
     if args.precision == "fp4" and args.verify:
         parser.error("--verify uses strict BF16 parity thresholds")
     if args.prequantized_inputs and not args.fp8:
         parser.error("--prequantized-inputs requires --fp8")
     if args.weight_grad_dtype is not None and not args.fp8:
         parser.error("--weight-grad-dtype is an FP8 option; BF16 already returns BF16 dW")
-    if args.fp8 and (args.backend != "training" or args.prepared_weights):
+    if args.fp8 and (args.backend not in ("training", "weft") or args.prepared_weights):
         parser.error("--fp8 requires training without --prepared-weights")
     if args.backward_identity and (args.backend != "training" or not args.verify):
         parser.error("--backward-identity requires training --verify and an identity diagnostic build")
@@ -123,8 +138,8 @@ def main(*, blackwell=False):
         parser.error("--profile-stages requires --backend training --forward-only")
     if args.trace_stage_kernels and (args.backend != "training" or not args.forward_only):
         parser.error("--trace-stage-kernels requires --backend training --forward-only")
-    if args.cuda_trace_dir and (args.backend != "training" or args.verify or args.trace_stage_kernels):
-        parser.error("--cuda-trace-dir requires training timing without --verify/--trace-stage-kernels")
+    if args.cuda_trace_dir and (args.backend == "megatron" or args.verify or args.trace_stage_kernels):
+        parser.error("--cuda-trace-dir requires a WeftMoE timing run without --verify/--trace-stage-kernels")
     if args.cuda_trace_dir and args.prepared_weights:
         parser.error("--cuda-trace-dir does not support the direct --prepared-weights inference entrypoint")
     if args.ncu_range and (args.samples != 1 or args.verify or args.cuda_trace_dir or args.trace_stage_kernels):
@@ -239,9 +254,13 @@ def main(*, blackwell=False):
                 group=dist.group.WORLD, experts=args.experts, top_k=args.top_k,
                 hidden=args.hidden, intermediate=args.intermediate, max_tokens=max_tokens,
                 max_rows=max_rows, training=True, max_saved=2,
-                precision="nvfp4" if args.precision == "fp4" else None,
+                precision=("nvfp4" if args.precision == "fp4" else "fp8" if blackwell and args.fp8 else None),
                 batch_invariant=args.batch_invariant if blackwell else True,
                 fp8_workspace=args.fp8 and os.environ.get("TEST_FP8_COMPACT", "1") == "1")
+            if blackwell and args.numbered_domain_map:
+                owner = runtime.native if args.fp8 else runtime.native.buffer
+                sm = torch.arange(owner.domains.numel(), device=owner.domains.device)
+                owner.domains = ((sm // 2) % 2).to(torch.uint8)
             if args.stream_ordered:
                 runtime.forward = runtime.forward_async
                 runtime.backward = runtime.backward_async
@@ -268,8 +287,8 @@ def main(*, blackwell=False):
                     return dx, dg, main_dw1, main_dw2
 
                 runtime.backward = accumulate
-        resident = getattr(runtime, "die_affinity", False)
-        forward_weights = (runtime.prepare_training_weights(w1, w2) if resident
+        resident = getattr(runtime, "die_affinity", False) or (blackwell and args.resident_nvfp4_weights)
+        forward_weights = (runtime.prepare_training_weights(w1, w2) if resident and not args.fp8
                            else (w1, w2))
         if args.verify:
             from benchmarks.training_reference import verify_step
@@ -319,6 +338,8 @@ def main(*, blackwell=False):
         backward_ready_samples = []
         stage_profiles = []
         checkpoint_layout = "routed BF16 X + BF16 FC1 gate/up"
+        if blackwell and args.precision == "fp4" and args.backend == "weft":
+            checkpoint_layout = "rowwise NVFP4 X + block scales + BF16 FC1 gate/up"
         if args.precision == "fp4" and args.backend == "megatron":
             checkpoint_layout = "Megatron TE NVFP4 grouped experts"
         measurement_intervals_ns = []
@@ -343,7 +364,9 @@ def main(*, blackwell=False):
             x, dy = rand(routes.shape[0], args.hidden), rand(routes.shape[0], args.hidden)
             if args.prequantized_inputs:
                 from weftmoe.fp8 import quantize_fp8
-                x, dy = quantize_fp8(x), quantize_fp8(dy)
+                x = quantize_fp8(x)
+                if torch.cuda.get_device_capability(x.data.device) != (10, 3):
+                    dy = quantize_fp8(dy)
             dist.barrier()
             torch.cuda.synchronize()
             if args.backward_only:
@@ -367,11 +390,14 @@ def main(*, blackwell=False):
                     tape = runtime.native.forward(x, routes, gates, w1, w2, layer=0)
                 else:
                     tape = runtime.forward(x, routes, gates, *forward_weights)
+                if args.sync_forward:
+                    torch.cuda.synchronize()
                 forward_end = time.perf_counter_ns()
             # Backward consumes the native Forward handle. Inspect checkpoint
             # storage while the tape is still live, including BWD-only runs.
             if iteration == 0 and args.fp8 and getattr(tape, "saved_x_bytes", None) == 0:
-                checkpoint_layout = ("row FP8 X + row FP8 FC1 gate/up; BWD column conversion once"
+                checkpoint_layout = ("rowwise FP8 X + row scales + BF16 FC1 gate/up" if blackwell else
+                                     "row FP8 X + row FP8 FC1 gate/up; BWD column conversion once"
                                      if hasattr(tape, "tensor_bytes")
                                      else "column FP8 X + BF16 FC1 gate/up (legacy)")
             if args.forward_only:
@@ -493,6 +519,18 @@ def main(*, blackwell=False):
             slowest = [max(row[i] for row in per_rank) for i in range(args.samples)]
             measured_tokens = [workload["tokens"][args.warmups:] for workload in workloads]
             flat_tokens = [count for counts in measured_tokens for count in counts]
+            impl = dict(getattr(runtime, "metadata", {}))
+            if blackwell and args.backend == "weft":
+                impl["weights_die_local"] = runtime.die_affinity
+                impl["domain_map"] = "physical" if runtime.die_affinity and not args.numbered_domain_map else "numbered"
+            if blackwell and args.backend == "weft" and args.fp8 and min(flat_tokens) == max(flat_tokens) and runtime.native.local_return:
+                from weftmoe.blackwell_fp8 import TrainingTile
+                rows = flat_tokens[0]
+                default = TrainingTile(m=runtime.native.tile_m(rows))
+                cfg = runtime.native.training_profile.get(rows, default)
+                if args.weight_grad_dtype != "bf16":
+                    cfg = cfg._replace(backward_k=default.backward_k, backward_stages=default.backward_stages)
+                impl["training_tile"] = cfg._asdict()
             print("TRAINING_CYCLE_JSON " + json.dumps(dict(
                 schema_version=3, workload=("captured_routes" if args.route_trace else
                                            f"variable_tokens_{args.route_distribution}_routes"),
@@ -530,7 +568,7 @@ def main(*, blackwell=False):
                 weight_preparation_in_timing=(False if resident or args.fp8 or args.prepared_weights else
                                               True if args.precision == "fp4" and not args.backward_only
                                               else None),
-                fp8_weight_preparation=("fused_quantize_transpose" if args.fp8 else None),
+                fp8_weight_preparation=(("block_quantize" if blackwell else "fused_quantize_transpose") if args.fp8 else None),
                 cuda_trace_dir=str(args.cuda_trace_dir) if args.cuda_trace_dir else None,
                 stream_ordered=args.stream_ordered,
                 accumulate_main_grad=args.accumulate_main_grad,
@@ -565,9 +603,10 @@ def main(*, blackwell=False):
                                    "eager training forward+release+device synchronize; input preparation excluded"
                                    if args.forward_only else
                                    "eager forward+backward+release+device synchronize; input preparation excluded"),
-                forward_timing_scope="host API boundary (not synchronized CUDA phase timing)",
+                forward_timing_scope=("eager training forward + device synchronize" if args.sync_forward else
+                                      "host API boundary (not synchronized CUDA phase timing)"),
                 checkpoint=checkpoint_layout + "; recompute gated SwiGLU in backward",
-                implementation=getattr(runtime, "metadata", {}),
+                implementation=impl,
                 gpu=torch.cuda.get_device_name(),
                 compute_capability=torch.cuda.get_device_capability(),
                 per_rank_workspace=workspace,

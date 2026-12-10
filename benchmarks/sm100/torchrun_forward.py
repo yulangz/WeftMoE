@@ -75,21 +75,10 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
         max_tokens=cap,
         max_rows=cap * world * args.top_k,
         training=False,
-        precision="nvfp4" if nvfp4 else "bf16",
+        precision="nvfp4" if nvfp4 else args.precision,
         batch_invariant=args.batch_invariant,
     )
-    use_decode = decode and group.size() == int(os.environ["LOCAL_WORLD_SIZE"]) and torch.cuda.get_device_capability() == (10, 3)
-    if args.compare_training and not use_decode:
-        raise ValueError("decode/training comparison requires single-node SM103 decode")
-    if args.dynamic_decode and not use_decode:
-        raise ValueError("--dynamic-decode requires single-node SM103 decode")
-    rt = TensorRuntime(**config, decode_only=use_decode)
-    if args.dynamic_decode:
-        from weftmoe.blackwell_cutlass import decode_config
-        tuning = rt.native.buffer.decode_tuning
-        m, _ = tuning.get(n) or decode_config(world, args.experts, n, args.top_k)
-        tuning[n] = (m, False)
-    training = TensorRuntime(**config) if args.compare_training else None
+    rt = TensorRuntime(**config)
     ref = (
         dg.SymmBuffer(
             group,
@@ -133,7 +122,10 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
         return count
 
     weft_packed = packed
-    if locality.enabled():
+    if args.precision == "fp8":
+        from weftmoe.fp8 import prepare_fp8_weights
+        weft_packed = prepare_fp8_weights(w1, w2, training=False)
+    elif locality.enabled():
         if nvfp4:
             from weftmoe.nvfp4 import prepare_nvfp4_weights
 
@@ -142,6 +134,11 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
             w1, w2 = locality.place_rows((w1, w2))
 
     def run_weft(count, runtime=rt):
+        if args.precision == "fp8":
+            if decode:
+                return runtime.inference_fp8(0, x[:count], routes[:count], weights[:count], weft_packed)
+            return runtime.forward_fp8(x[:count], routes[:count], weights[:count], weft_packed,
+                                       synchronize=False, retain_backward_state=False).output
         if nvfp4:
             return runtime.inference_nvfp4(0, x[:count], routes[:count], weights[:count], weft_packed)
         return runtime.inference(0, x[:count], routes[:count], weights[:count], w1, w2)
@@ -170,9 +167,6 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
     names = ["weft"]
     if ref is not None:
         names.append("mega_mxfp8_mxfp4" if mixed_weights else "nvfp4_prestaged" if nvfp4 else "mega_prestaged")
-    if training is not None:
-        runners.append(lambda count: run_weft(count, training))
-        names.append("training")
     count = prepare(*trace[0])
     for runner in runners:
         runner(count)
@@ -219,8 +213,6 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
         valid = torch.isfinite(outputs[0]).all()
         if ref is not None:
             valid &= torch.isfinite(outputs[1]).all() if mixed_weights else (outputs[0] == outputs[1]).all()
-        if training is not None:
-            valid &= (outputs[0].view(torch.int16) == outputs[names.index("training")].view(torch.int16)).all()
         valid = valid.int()
         dist.all_reduce(valid, op=dist.ReduceOp.MIN)
         if not valid.item():
@@ -246,11 +238,11 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
             model=args.model,
             mode=args.mode,
             batch_invariant=args.batch_invariant,
-            weft_kernel="decode" if use_decode else "training",
+            weft_kernel="block_fp8" if args.precision == "fp8" else "forward",
             tokens_per_rank=n,
             capacity_per_rank=cap,
             ep=world,
-            dtype="nvfp4" if nvfp4 else "bf16",
+            dtype="nvfp4" if nvfp4 else args.precision,
             samples=args.samples,
             warmups=args.warmups,
             replays=args.replays if decode else 1,
@@ -262,8 +254,6 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
             result[name + "_p50_us"] = statistics.median(samples)
         print("BLACKWELL_FORWARD_JSON " + json.dumps(result), flush=True)
     rt.close()
-    if training is not None:
-        training.close()
     if ref is not None:
         ref.destroy()
 
@@ -274,15 +264,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     add_model_arguments(p)
     p.add_argument("--mode", choices=("decode", "prefill"), required=True)
-    p.add_argument("--precision", choices=("bf16", "fp4"), default="bf16")
+    p.add_argument("--precision", choices=("bf16", "fp4", "fp8"), default="bf16")
     p.add_argument("--batch-invariant", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--tokens", type=int, nargs="+")
-    p.add_argument("--dynamic-decode", action="store_true", help="Keep the selected M and force dynamic decode scheduling")
     p.add_argument("--decode-capacity", type=int, help="Prepare a fixed capacity shared by all decode buckets")
     p.add_argument("--samples", type=int)
     p.add_argument("--warmups", type=int)
     p.add_argument("--replays", type=int, default=50)
-    p.add_argument("--compare-training", action="store_true", help="Compare decode with the training kernel on the same inputs and require bitwise parity")
     p.add_argument("--compare-mega", action="store_true", help="Also time the optional single-node DeepGEMM baseline")
     p.add_argument(
         "--mega-mixed", action="store_true", help="Compare NVFP4 latency to pre-staged upstream MXFP8 x MXFP4"
@@ -292,11 +280,9 @@ def main():
     p.add_argument("--route-bias-std", type=float, default=0.5)
     p.add_argument("--token-std-fraction", type=float, default=0.1)
     args = p.parse_args()
-    if args.compare_training and (
-        args.mode != "decode" or os.environ["WORLD_SIZE"] != os.environ["LOCAL_WORLD_SIZE"]
-    ):
-        p.error("--compare-training requires single-node decode")
     args.compare_mega |= args.mega_mixed
+    if args.precision == "fp8" and args.compare_mega:
+        p.error("Block FP8 uses a shared training/inference kernel and has no matching MegaMoE baseline")
     if args.compare_mega:
         import deep_gemm as dg
     resolve_model(args)

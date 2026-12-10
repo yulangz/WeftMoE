@@ -70,10 +70,8 @@ routed_bf16(void* y,
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    // Use one domain when clusters cannot split evenly across device locality domains
-    constexpr uint32_t kNumLocalityDomains =
-        L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
-        L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
+    static_assert(BLOCK_N == 128);
+    constexpr sched::ScheduleColumns columns(L1_SHAPE_N, L2_SHAPE_N, kDieAffinity);
 
     // Template checks
     WEFT_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
@@ -240,11 +238,11 @@ routed_bf16(void* y,
         uint64_t(kDecodeCapacity) * kNumRanks * kNumTopk + kNumExpertsPerRank * (BLOCK_M - 1));
     auto scheduler = sched::MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
-        L1_SHAPE_N, L1_SHAPE_K,
-        L2_SHAPE_N, L2_SHAPE_K,
+        columns.first, L1_SHAPE_K,
+        columns.second, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
+        kNumRingBlocks, columns.domains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -366,18 +364,11 @@ routed_bf16(void* y,
             const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr();
             const auto checkpoint_row = kSave ? checkpoint.expert_starts[cursor.current_expert_idx] + cursor.token_idx_in_expert : 0;
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
-                ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
-                ptx::tma_store_1d(
-                    math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull),
-                    pull_buffer.get_base_ptr(), kNumBytesPerPull
-                );
-                if constexpr (kSave) {
-                    auto saved_x = checkpoint.x + static_cast<size_t>(checkpoint_row) * kHidden;
-                    ptx::tma_store_1d(math::advance_ptr(saved_x, i * kNumBytesPerPull),
-                                      pull_buffer.get_base_ptr(), kNumBytesPerPull);
-                }
-                cute::tma_store_arrive();
-                ptx::tma_store_wait<0>();
+                const auto dst = math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull);
+                const void *saved = nullptr;
+                if constexpr (kSave)
+                    saved = math::advance_ptr(checkpoint.x + size_t(checkpoint_row) * kHidden, i * kNumBytesPerPull);
+                comm::finish_pull<kNumBytesPerPull, kSave>(dst, pull_buffer.get_base_ptr(), pull_mbarrier, pull_mbarrier_phase, saved);
             };
             // Load the weight first, so that its remote latency overlaps with the token pull below
             const auto weight = *sym_buffer.map(
@@ -386,12 +377,8 @@ routed_bf16(void* y,
             if (cute::elect_one_sync()) {
                 #pragma unroll
                 for (uint32_t i = 0; i < kNumChunks; ++ i) {
-                    ptx::tma_load_1d(
-                        pull_buffer.get_base_ptr(),
-                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull),
-                        pull_mbarrier, kNumBytesPerPull
-                    );
-                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
+                    comm::begin_pull<kNumBytesPerPull>(pull_buffer.get_base_ptr(),
+                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull), pull_mbarrier);
                     i != (kNumChunks - 1) ? issue_and_wait_pull_store(i) : void();
                 }
             }
@@ -602,14 +589,14 @@ routed_bf16(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta)
-            expert_gemm<false, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
+            expert_gemm<ExpertFormat::BF16, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // Do mainloop by the leader CTA
         if (!kStaticRaster && is_leader_cta)
-            scheduler.mainloop(sm_locality_domains);
+            scheduler.template mainloop<L1_SHAPE_N, L2_SHAPE_N>(sm_locality_domains);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();

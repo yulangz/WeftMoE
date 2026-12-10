@@ -79,10 +79,8 @@ routed_nvfp4(void* y,
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    // Use one domain when clusters cannot split evenly across device locality domains
-    constexpr uint32_t kNumLocalityDomains =
-        L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
-        L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
+    static_assert(BLOCK_N == 128);
+    constexpr sched::ScheduleColumns columns(L1_SHAPE_N, L2_SHAPE_N, kDieAffinity);
 
     // Template checks
     WEFT_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
@@ -274,11 +272,11 @@ routed_nvfp4(void* y,
         uint64_t(kDecodeCapacity) * kNumRanks * kNumTopk + kNumExpertsPerRank * (BLOCK_M - 1));
     auto scheduler = sched::MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
-        L1_SHAPE_N, L1_SHAPE_K,
-        L2_SHAPE_N, L2_SHAPE_K,
+        columns.first, L1_SHAPE_K,
+        columns.second, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
+        kNumRingBlocks, columns.domains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -396,26 +394,24 @@ routed_nvfp4(void* y,
 
             const auto src_base_ptr = sym_buffer.map(
                 buffer.input_token_buffer.get_data_buffer(src_token_idx).get_base_ptr(), cursor.current_rank_in_expert_idx);
-            const auto dst_base_ptr = buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr();
+            const auto checkpoint_row = kSave ? checkpoint.expert_starts[cursor.current_expert_idx] + cursor.token_idx_in_expert : 0;
+            auto *dst_base_ptr = kSave ? reinterpret_cast<uint8_t *>(checkpoint.x) + size_t(checkpoint_row) * (kHidden / 2)
+                                       : reinterpret_cast<uint8_t *>(buffer.l1_token_buffer.get_data_buffer(Pool::row(pool_token_idx)).get_base_ptr());
             const auto issue_and_wait_pull_store = [&](const uint32_t& i) {
+                const auto dst = math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull);
+                auto scratch = pull_buffer.get_base_ptr();
                 ptx::mbarrier_wait_and_flip_phase(pull_mbarrier, pull_mbarrier_phase);
-                ptx::tma_store_1d(
-                    math::advance_ptr(dst_base_ptr, i * kNumBytesPerPull),
-                    pull_buffer.get_base_ptr(), kNumBytesPerPull
-                );
+                ptx::tma_store_1d(dst, scratch, kNumBytesPerPull);
                 cute::tma_store_arrive();
                 ptx::tma_store_wait<0>();
             };
             if (cute::elect_one_sync()) {
                 #pragma unroll
-                for (uint32_t i = 0; i < kNumChunks; ++ i) {
-                    ptx::tma_load_1d(
-                        pull_buffer.get_base_ptr(),
-                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull),
-                        pull_mbarrier, kNumBytesPerPull
-                    );
-                    ptx::mbarrier_arrive_and_set_tx(pull_mbarrier, kNumBytesPerPull);
-                    i != (kNumChunks - 1) ? issue_and_wait_pull_store(i) : void();
+                for (uint32_t i = 0; i < kNumChunks; ++i) {
+                    comm::begin_pull<kNumBytesPerPull>(pull_buffer.get_base_ptr(),
+                        math::advance_ptr(src_base_ptr, i * kNumBytesPerPull), pull_mbarrier);
+                    if (i + 1 < kNumChunks)
+                        issue_and_wait_pull_store(i);
                 }
             }
             __syncwarp();
@@ -439,8 +435,12 @@ routed_nvfp4(void* y,
             #pragma unroll
             for (uint32_t i = 0; i < math::constexpr_ceil_div(kNumSFUint32, 32u); ++ i) {
                 const uint32_t j = i * 32 + lane_idx;
-                if (j < kNumSFUint32)
-                    local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = remote_sf_ptr[j];
+                if (j < kNumSFUint32) {
+                    const uint32_t sf = remote_sf_ptr[j];
+                    local_sf_ptr[j * kNumSFRingTokens + sf_ring_token_idx] = sf;
+                    if constexpr (kSave)
+                        reinterpret_cast<uint32_t *>(checkpoint.x_sf)[size_t(checkpoint_row) * kNumSFUint32 + j] = sf;
+                }
             }
             __syncwarp();
 
@@ -448,7 +448,6 @@ routed_nvfp4(void* y,
             if (cute::elect_one_sync()) {
                 *buffer.l1_topk_weights_buffer.get_data_buffer(Pool::row(pool_token_idx)).template get_base_ptr<float>() = weight;
 
-                const auto checkpoint_row = kSave ? checkpoint.expert_starts[cursor.current_expert_idx] + cursor.token_idx_in_expert : 0;
                 if constexpr (kSave) {
                     checkpoint.weights[checkpoint_row] = weight;
                     checkpoint.origins[checkpoint_row] =
@@ -459,7 +458,6 @@ routed_nvfp4(void* y,
                 *workspace.get_token_src_metadata_ptr(pool_token_idx) =
                     {cursor.current_rank_in_expert_idx, src_token_idx, src_topk_idx};
 
-                // Complete last chunk's store
                 issue_and_wait_pull_store(kNumChunks - 1);
                 const bool is_last_token = (token_idx == cursor.expert_end_idx - 1);
                 ptx::red_add_rel(
@@ -580,6 +578,9 @@ routed_nvfp4(void* y,
 
                 // Compute token offsets from block index
                 uint32_t m_idx = ring_block_idx * BLOCK_M;
+                if constexpr (kSave)
+                    if (task_info.block_phase == sched::BlockPhase::Linear1)
+                        m_idx = checkpoint.expert_starts[task_info.local_expert_idx] + task_info.m_block_idx * BLOCK_M;
                 uint32_t k_idx = k_block_idx * BLOCK_K;
                 const uint32_t sfa_m_idx = ring_block_idx * SF_BLOCK_M;
                 uint32_t sfa_k_idx = k_block_idx * (BLOCK_K / kSFGroupK);
@@ -665,14 +666,14 @@ routed_nvfp4(void* y,
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         if (is_leader_cta)
-            expert_gemm<true, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
+            expert_gemm<ExpertFormat::NVFP4, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // Do mainloop by the leader CTA
         if (!kStaticRaster && is_leader_cta)
-            scheduler.mainloop(sm_locality_domains);
+            scheduler.template mainloop<L1_SHAPE_N, L2_SHAPE_N>(sm_locality_domains);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();

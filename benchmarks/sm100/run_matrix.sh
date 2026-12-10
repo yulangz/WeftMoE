@@ -33,11 +33,17 @@ run() {
   port=$((port + 1))
 }
 
+weft_precisions=(bf16 fp4)
+if [[ $frameworks == weft ]] && "${PYTHON:-python3}" -c 'import sys, torch; sys.exit(torch.cuda.get_device_capability() != (10, 3))'; then
+  export WEFTMOE_SM103_DIE_AFFINITY=${WEFTMOE_SM103_DIE_AFFINITY:-1}
+  export WEFTMOE_SM103_TOPOLOGY_CACHE=${WEFTMOE_SM103_TOPOLOGY_CACHE:-~/.cache/weftmoe/topology}
+  weft_precisions+=(fp8)
+fi
 for model in qwen35b qwen122b flash; do
   if [[ $frameworks == weft ]]; then
-    for precision in bf16 fp4; do
+    for precision in "${weft_precisions[@]}"; do
       ref=()
-      if [[ ${COMPARE_MEGAMOE:-0} == 1 && ${NNODES:-1} == 1 ]]; then
+      if [[ $precision != fp8 && ${COMPARE_MEGAMOE:-0} == 1 && ${NNODES:-1} == 1 ]]; then
         ref=(--compare-mega)
         if [[ $precision == fp4 ]]; then ref=(--mega-mixed); fi
       fi

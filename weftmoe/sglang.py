@@ -34,6 +34,7 @@ _decode_batch = None
 _graph_inputs = {}
 _fp8_weights = {}
 _fp8_devices = {}
+_fp8_wire = {}
 _fp8_offloaded = False
 _fp8_needs_update = False
 _fp8_initial_pool = None
@@ -91,16 +92,24 @@ def _prepare_fp8_layer(layer):
 
 @torch.no_grad()
 def resume_fp8_weights(*, for_update=False):
-    from .fp8 import _seal_weights
+    from .fp8 import LocalFP8Weight, _seal_weights
+    from .blackwell_locality import empty
     global _fp8_offloaded
     if _fp8_needs_update and not for_update:
         raise RuntimeError("Complete the FP8 weight update before inference")
     if not _fp8_offloaded:
         return
     for key, weights in _fp8_weights.items():
-        for tensor in weights._tensors():
-            tensor.data = (torch.empty_like(tensor, device=_fp8_devices[key])
-                           if _fp8_needs_update else tensor.to(device=_fp8_devices[key]))
+        for weight in (weights.w1, weights.w2):
+            for index, tensor in enumerate(weight.tensors()):
+                device = _fp8_devices[key]
+                if isinstance(weight, LocalFP8Weight) and index < 2:
+                    buf = empty(tensor.shape, tensor.dtype, device, index)
+                else:
+                    buf = torch.empty_like(tensor, device=device)
+                if not _fp8_needs_update:
+                    buf.copy_(tensor)
+                tensor.data = buf
         if not _fp8_needs_update:
             _fp8_weights[key] = _seal_weights(
                 (weights.w1, weights.w2, None, None), weights.version,
@@ -112,6 +121,13 @@ def commit_fp8_weights(version):
     global _fp8_needs_update
     from .fp8 import _seal_weights
     for key, weights in list(_fp8_weights.items()):
+        for kind, weight in enumerate((weights.w1, weights.w2)):
+            wire = _fp8_wire.pop((key, kind), None)
+            if wire is not None:
+                weight.copy_bytes(wire)
+            if torch.cuda.get_device_capability(weight.scales.device) == (10, 3):
+                from .blackwell_fp8 import normalize_imported_weight
+                normalize_imported_weight(weight)
         _fp8_weights[key] = _seal_weights((weights.w1, weights.w2, None, None), version,
                                          cache_key=weights._cache_key)
     _fp8_needs_update = False
@@ -122,6 +138,7 @@ def fp8_parameter_map(model):
     if not _use_fp8():
         return {}
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from .fp8 import LocalFP8Weight
     resume_fp8_weights(for_update=True)
     result = {}
     for layer in model.modules():
@@ -129,8 +146,16 @@ def fp8_parameter_map(model):
             weights = _fp8_weights.get(layer.layer_id)
             if weights is None:
                 weights = _prepare_fp8_layer(layer)
-            for parameter, weight in ((layer.w13_weight, weights.w1), (layer.w2_weight, weights.w2)):
-                result[id(parameter)] = (weight.data.view(torch.uint8), weight.scales)
+            for kind, (parameter, weight) in enumerate(((layer.w13_weight, weights.w1), (layer.w2_weight, weights.w2))):
+                if isinstance(weight, LocalFP8Weight):
+                    key = (layer.layer_id, kind)
+                    if key not in _fp8_wire:
+                        _fp8_wire[key] = (torch.empty(weight.shape, device=weight.scales.device, dtype=torch.float8_e4m3fn)
+                                          if _fp8_needs_update else weight.canonical().data)
+                    data = _fp8_wire[key]
+                else:
+                    data = weight.data
+                result[id(parameter)] = (data.view(torch.uint8), weight.scales)
     return result
 
 
@@ -243,7 +268,7 @@ def participate_idle_layers(model):
 
 @torch.no_grad()
 def _prepare_memory_budget(model):
-    """Prepare compute weights and training/decode storage before SGLang sizes KV."""
+    """Prepare compute weights and inference workspaces before SGLang sizes KV."""
     global _decode_batch, _eager_pending
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -254,7 +279,7 @@ def _prepare_memory_budget(model):
     from . import blackwell_locality
     from .nvfp4 import framework_scales
     nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
-    if nvfp4 or (blackwell_locality.enabled() and torch.cuda.get_device_capability() == (10, 3)):
+    if nvfp4 or (not _use_fp8() and blackwell_locality.enabled() and torch.cuda.get_device_capability() == (10, 3)):
         scales = framework_scales() if nvfp4 else None
         for layer in layers:
             _sglang_bf16.prepare_layer(layer, (scales.w1, scales.w2) if scales else None)
@@ -262,11 +287,8 @@ def _prepare_memory_budget(model):
         nvfp4_parameter_map(model)
     previous_decode = _decode_batch
     try:
-        # Allocate both transport workspaces before KV/Mamba capacity is
-        # chosen. A one-token zero-gate warmup uses
-        # the same preparation path as real prefill/decode, without attention
-        # state or an extra estimate that can drift from native allocations.
-        for decode in (False, True):
+        # SM103 shares its prefill workspace with every decode bucket.
+        for decode in ((False,) if torch.cuda.get_device_capability() == (10, 3) else (False, True)):
             _decode_batch = decode
             for layer in layers:
                 device = layer.w13_weight.device
@@ -281,7 +303,7 @@ def _prepare_memory_budget(model):
         torch.cuda.empty_cache()
         logging.getLogger(__name__).info(
             "Prepared %s WeftMoE before KV sizing: %d layers; "
-            "training/decode workspaces included in available-memory measurement",
+            "inference workspaces included in available-memory measurement",
             "NVFP4" if nvfp4 else "FP8" if _use_fp8() else "BF16", len(layers),
         )
     finally:
@@ -372,6 +394,9 @@ def install(*, batch_invariant=True):
             from sglang.srt.utils.torch_memory_saver_adapter import _memory_saver
             impl = getattr(_memory_saver, "_impl", None)
             if impl is not None and impl._binary_wrapper.cdll.tms_get_interesting_region():
+                if hasattr(impl, "_mem_pools") and torch.__version__.split(".")[:2] == ["2", "13"]:
+                    with _memory_saver.disable():
+                        return original_moe_init(self, *args, **kwargs)
                 _check_fp8_tms_compatibility(impl)
                 # These initial BF16 tensors are discarded after quantization.
                 # A persistent TMS pool would retain/remap their freed blocks.
@@ -536,10 +561,8 @@ def install(*, batch_invariant=True):
                 triton.next_power_of_2(hidden), triton.next_power_of_2(k))
         runtime = _runtime
         # Select by collective phase, never by a rank's actual token count.
-        # All captured decode buckets use the decode kernel;
-        # dynamic prefill and training retain the tuned training specialization.
         decode = capturing if _decode_batch is None else _decode_batch
-        if decode:
+        if decode and torch.cuda.get_device_capability(x.device) != (10, 3):
             if _decode_runtime is None:
                 capacity = api.workspace_tokens(decode=True)
                 if not rows_are_dp_sharded:
@@ -784,8 +807,9 @@ def suspend(model_runner, *, discard_fp8=False):
             if holder.nvfp4 is not None and isinstance(holder.nvfp4.fc1[0], torch.Tensor):
                 holder.wire_buffers = None
                 holder.move_nvfp4(torch.device("cpu"))
-    else:
+    elif _runtime is not None and torch.cuda.get_device_capability() != (10, 3):
         _release_prefill()
+    # Retained SM103 decode graphs reference the common inference workspace.
     _sglang_bf16.restore_all()
 
 
@@ -865,6 +889,10 @@ def close(model_runner, *, keep_fp8=False, discard_fp8=False, keep_bf16_bindings
     if not keep_bf16_bindings:
         _sglang_bf16.close()
         _recapture = _recapture_prefill = False
+    from .fp8 import LocalFP8Weight
+    local_devices = {_fp8_devices[key] for key, w in _fp8_weights.items()
+                     if isinstance(w.w1, LocalFP8Weight)}
+    _fp8_wire.clear()
     if keep_fp8 and not _fp8_offloaded:
         for weights in _fp8_weights.values():
             for tensor in weights._tensors():
@@ -888,4 +916,8 @@ def close(model_runner, *, keep_fp8=False, discard_fp8=False, keep_bf16_bindings
         _fp8_devices.clear()
         _fp8_offloaded = False
         _fp8_needs_update = False
+    if local_devices:
+        from .blackwell_locality import release_pools
+        for device in local_devices:
+            release_pools(device)
     torch.cuda.empty_cache()

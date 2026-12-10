@@ -1,20 +1,47 @@
-"""SM90 FP8: BF16 global-diff acceptance and exact quantization layouts.
+"""FP8 BF16-reference accuracy and exact quantization layouts.
 
 Run with WEFTMOE_TENSOR_EXTENSION pointing at a freshly built tensor adapter.
 """
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
 from benchmarks.fp8_validation import assert_diff
 
-from weftmoe.fp8 import (FP8Tensor, fp8_gemm, prepare_fp8_weights,
+from weftmoe.fp8 import (FP8Tensor, LocalFP8Weight, fp8_gemm, prepare_fp8_weights,
                          quantize_fp8, transpose_fp8_weight, _quantize_fp8_weight_pair)
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not os.environ.get("WEFTMOE_TENSOR_EXTENSION")
-    or torch.cuda.get_device_capability() != (9, 0),
-    reason="requires SM90 and the native tensor adapter")
+    not torch.cuda.is_available() or not (torch.cuda.get_device_capability() == (10, 3)
+    or (torch.cuda.get_device_capability() == (9, 0) and os.environ.get("WEFTMOE_TENSOR_EXTENSION"))),
+    reason="requires SM103 or an SM90 tensor adapter")
+
+
+@pytest.mark.parametrize(("slots", "experts"), [(0, 1), (1, 1), (19, 7), (2048, 256), (4096, 288)])
+def test_stable_source_ordinals(slots, experts):
+    from weftmoe.blackwell_backward import _source_ordinals
+
+    ids = (torch.arange(slots, device="cuda", dtype=torch.int32) * 7 % (experts + 2)) - 1
+    if slots:
+        ids[-1] = 0
+    actual, bounds = _source_ordinals(ids, experts)
+    valid = (ids >= 0) & (ids < experts)
+    assert torch.equal(bounds.diff(), torch.bincount(ids[valid], minlength=experts).int())
+    for e in ids[valid].unique().tolist():
+        expert_slots = actual[ids == e]
+        assert torch.equal(expert_slots, torch.arange(len(expert_slots), device=ids.device))
+
+
+def weight_block():
+    return 32 if torch.cuda.get_device_capability() == (10, 3) else 128
+
+
+def test_sm103_fp8_tile_m():
+    from weftmoe.blackwell_fp8 import BlockFP8Runtime
+
+    runtime = SimpleNamespace(world=8, experts=256, k=8)
+    assert [BlockFP8Runtime.tile_m(runtime, n) for n in (0, 1023, 1024, 131072)] == [16, 192, 256, 256]
 
 
 def quant_reference(x, block_rows, transpose):
@@ -24,16 +51,17 @@ def quant_reference(x, block_rows, transpose):
     padded = torch.zeros((*x.shape[:-2], (m + block_rows - 1) // block_rows * block_rows,
                           (k + 127) // 128 * 128), device=x.device, dtype=torch.float64)
     padded[..., :m, :k] = x.double()
-    blocks = padded.reshape(*x.shape[:-2], -1, block_rows, (k + 127) // 128, 128)
+    cols = 32 if block_rows != 128 and torch.cuda.get_device_capability() == (10, 3) else 128
+    blocks = padded.reshape(*x.shape[:-2], -1, block_rows, padded.shape[-1] // cols, cols)
     amax = blocks.abs().amax((-1, -3))
     # CPU log2 avoids CUDA's approximate log2 crossing an exact power-of-two
     # boundary (e.g. amax=0.0546875). The cast kernel must not double that scale.
     scales = torch.where(amax.cpu() == 0, 1,
                          2.0 ** torch.ceil(torch.log2(amax.cpu() / 448))).to(x.device)
     scales = scales.clamp_min(torch.finfo(torch.float32).tiny).float()
-    expanded = scales.repeat_interleave(block_rows, -2).repeat_interleave(128, -1)
+    expanded = scales.repeat_interleave(block_rows, -2).repeat_interleave(cols, -1)
     q = (padded / expanded).to(torch.float8_e4m3fn)[..., :m, :].contiguous()
-    return q, scales
+    return q, scales[..., :(k + cols - 1) // cols]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -60,13 +88,13 @@ def test_zero_small_and_nonfinite():
     assert actual.scales[1, 0] == torch.finfo(torch.float32).tiny
     torch.testing.assert_close(actual.dequantize()[1], x[1], rtol=0, atol=0)
     assert actual.scales[2:, 0].isnan().all()
-    assert torch.equal(actual.scales[2:, 1], torch.ones_like(actual.scales[2:, 1]))
+    assert torch.equal(actual.scales[2:, -1], torch.ones_like(actual.scales[2:, -1]))
 
 
 @pytest.mark.parametrize("shape", [(1, 3), (129, 257), (2, 131, 270)])
 def test_weight_transpose_preserves_quantization(shape):
     x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
-    q = quantize_fp8(x, block_rows=128)
+    q = quantize_fp8(x, block_rows=weight_block())
     qt = transpose_fp8_weight(q)
     torch.testing.assert_close(qt.dequantize(), q.dequantize().transpose(-1, -2), rtol=0, atol=0)
     roundtrip = transpose_fp8_weight(qt)
@@ -90,7 +118,7 @@ def test_weight_pair_matches_independent_quantization(dtype, shape):
         return
     # Independent reference in each direction also checks all padded bytes.
     for actual, transpose in ((row, False), (column, True)):
-        q, scales = quant_reference(x, 128, transpose)
+        q, scales = quant_reference(x, weight_block(), transpose)
         torch.testing.assert_close(actual.data.view(torch.uint8), q.view(torch.uint8), rtol=0, atol=0)
         torch.testing.assert_close(actual.scales, scales, rtol=0, atol=0)
 
@@ -101,7 +129,7 @@ def test_weight_pair_zero_tiny_nonfinite_and_graph(shape):
     x[:128, 128:256] = 2.0 ** -135
     x[128, 0] = float("inf")
     x[128, 128] = float("nan")
-    old = quantize_fp8(x, block_rows=128)
+    old = quantize_fp8(x, block_rows=weight_block())
     old_t = transpose_fp8_weight(old)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -118,12 +146,14 @@ def test_weight_pair_unaligned_input(dtype):
     assert x.is_contiguous() and x.data_ptr() % (4 * x.element_size())
     row, column = _quantize_fp8_weight_pair(x)
     for actual, transpose in ((row, False), (column, True)):
-        q, scales = quant_reference(x, 128, transpose)
+        q, scales = quant_reference(x, weight_block(), transpose)
         torch.testing.assert_close(actual.data.view(torch.uint8), q.view(torch.uint8), rtol=0, atol=0)
         torch.testing.assert_close(actual.scales, scales, rtol=0, atol=0)
 
 
 def test_weight_pair_native_validation():
+    if torch.cuda.get_device_capability() == (10, 3):
+        pytest.skip("SM90 extension API")
     from weftmoe.runtime import _extension
     x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
     row, column = _quantize_fp8_weight_pair(x)
@@ -189,11 +219,24 @@ def test_weight_preparation_and_versions():
     original.validate_parameters(w1, w2)
     with pytest.raises(ValueError, match="different parameters"):
         original.validate_parameters(w1.clone(), w2)
-    torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
+    if torch.cuda.get_device_capability() == (10, 3):
+        assert original.w1_t is original.w2_t is None
+        stored = sum(t.nbytes for t in original._tensors())
+        # Canonical FP32 scale plus one packed exponent per direction.
+        assert stored == sum(w.numel() + count * (w.numel() // (32 * 32))
+                             for w, count in ((w1, 7), (w2, 6)))
+    else:
+        torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
     # An imported checkpoint may use general FP32 dequantization scales.
-    scales = original.w1.scales * 1.25
-    imported_w1 = FP8Tensor(original.w1.data, scales, original.w1.shape, 128)
-    imported = prepare_fp8_weights(imported_w1, original.w2, version=8)
+    row1, row2 = (w.canonical() if isinstance(w, LocalFP8Weight) else w for w in (original.w1, original.w2))
+    scales = row1.scales * 1.25
+    imported_w1 = FP8Tensor(row1.data, scales, row1.shape, row1.block_rows)
+    imported = prepare_fp8_weights(imported_w1, row2, version=8)
+    if torch.cuda.get_device_capability() == (10, 3):
+        actual = imported.w1.canonical() if isinstance(imported.w1, LocalFP8Weight) else imported.w1
+        torch.testing.assert_close(actual.scales, row1.scales * 2, rtol=0, atol=0)
+        expected = (row1.data.float() * 0.625).to(torch.float8_e4m3fn)
+        assert torch.equal(actual.data.view(torch.uint8), expected.view(torch.uint8))
     scales.zero_()
     imported.wait(training=True)  # importing owns a snapshot
     assert (imported.w1.scales > 0).all()
@@ -201,14 +244,28 @@ def test_weight_preparation_and_versions():
     with pytest.raises(RuntimeError, match="modified"):
         original.wait()
     inference = prepare_fp8_weights(w1, w2, training=False)
-    with pytest.raises(ValueError, match="training=True"):
+    if torch.cuda.get_device_capability() == (10, 3):
         inference.wait(training=True)
+    else:
+        with pytest.raises(ValueError, match="training=True"):
+            inference.wait(training=True)
     with torch.inference_mode():
         inference = prepare_fp8_weights(w1, w2, training=False)
         inference.wait()
     w1.add_(0.1)
     with pytest.raises(RuntimeError, match="stale"):
         inference.validate_parameters(w1, w2)
+
+
+def test_sm103_import_128_blocks_preserves_weight():
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("SM103 imports Hopper checkpoints")
+    w1 = quantize_fp8(torch.randn(1, 256, 128, device="cuda"), block_rows=128)
+    w2 = quantize_fp8(torch.randn(1, 128, 128, device="cuda"), block_rows=128)
+    prepared = prepare_fp8_weights(w1, w2)
+    for w, source in zip((prepared.w1, prepared.w2), (w1, w2)):
+        assert w.block_rows == 32
+        torch.testing.assert_close(w.dequantize(), source.dequantize(), rtol=0, atol=0)
 
 
 def test_output_validation_and_cuda_graph():
@@ -242,7 +299,8 @@ def test_nonfinite_source_weight_propagates_nan_scale(bad):
     x[0, 0, 0] = bad
     weights = prepare_fp8_weights(x, x[:, :128].contiguous())
     for w in (weights.w1, weights.w2, weights.w1_t, weights.w2_t):
-        assert w.scales[0, 0, 0].isnan()
+        if w is not None:
+            assert w.scales[0, 0, 0].isnan()
 
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])

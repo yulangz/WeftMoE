@@ -120,18 +120,6 @@ CUTLASS_DEVICE void tma_store_2d(
         : "memory");
 }
 
-CUTLASS_DEVICE void tma_store_3d(
-    const void* desc_ptr, const void* smem_ptr,
-    const uint32_t& crd_0, const uint32_t& crd_1, const uint32_t& crd_2,
-    const cute::TMA::CacheHintSm100& hint) {
-    const auto gmem_int_desc = reinterpret_cast<uint64_t>(desc_ptr);
-    const auto smem_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "cp.async.bulk.tensor.3d.global.shared::cta.bulk_group.L2::cache_hint "
-        "[%0, {%2, %3, %4}], [%1], %5;\n" ::
-        "l"(gmem_int_desc), "r"(smem_int_ptr), "r"(crd_0), "r"(crd_1), "r"(crd_2), "l"(hint) : "memory");
-}
-
 template <int kNumRemainingWaits = 0>
 __forceinline__ __device__ void tma_store_wait() {
     // NOTES: this function does not have `.read`

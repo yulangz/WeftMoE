@@ -19,6 +19,13 @@ def test_default_dy_scale_boundaries():
     }
 
 
+def test_input_x_scale_boundaries():
+    scale = 1 / 32
+    maxima = torch.tensor([0, 2**-16, 6 * scale * 2**-9, 6 * scale * 2**-6, 49, 84, 85])
+    stats = nvfp4_block_stats(maxima[:, None].expand(-1, 16), scale, operand="x")
+    assert stats == {"blocks": 7, "nonzero_to_zero": 1, "subnormal_scale": 1, "above_range": 1}
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Weight preparation requires CUDA")
 def test_row_pack_accepts_partial_k_tile():
     # FC1 has 192 packed bytes per row, shorter than a packing program.

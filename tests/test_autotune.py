@@ -125,3 +125,11 @@ def test_blackwell_uses_dynamic_m(tmp_path, capsys, extra):
     autotune.main(["--arch", "sm100", "--output", str(tmp_path), *extra])
     assert "selects M dynamically" in capsys.readouterr().out
     assert not list(tmp_path.iterdir())
+
+
+def test_sm103_fp8_dry_run_uses_training_search(tmp_path, capsys):
+    autotune.main(["--arch", "sm100", "--fp8", "--tokens", "1024", "--dry-run", "--table", str(tmp_path / "tiles.json")])
+    command = capsys.readouterr().out
+    assert "autotune_sm103_fp8.py" in command and "--tokens 1024" in command
+    assert str(tmp_path / "tiles.json") in command
+    assert not list(tmp_path.iterdir())

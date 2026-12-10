@@ -96,7 +96,9 @@ def main():
             params_dtype=torch.bfloat16, inplace=False,
         ).cuda()
     if memory_saver is not None and adapter._use_fp8():
-        segments = memory_saver._impl._primary_mem_pool.snapshot()
+        impl = memory_saver._impl
+        pools = impl._mem_pools.values() if hasattr(impl, "_mem_pools") else [impl._primary_mem_pool]
+        segments = [s for pool in pools for s in pool.snapshot()]
         for p in (layer.w13_weight, layer.w2_weight):
             assert not any(s["address"] <= p.data_ptr() < s["address"] + s["total_size"]
                            for s in segments), "Temporary BF16 weight retained by TMS pool"
@@ -122,11 +124,13 @@ def main():
         reference_layer.w13_weight.mul_(0.75)
         reference_layer.w2_weight.mul_(0.875)
         if adapter._use_fp8():
-            from weftmoe.fp8 import prepare_fp8_weights
+            from weftmoe.fp8 import LocalFP8Weight, prepare_fp8_weights
             prepared = prepare_fp8_weights(reference_layer.w13_weight,
                                             reference_layer.w2_weight, training=False)
             targets = adapter.fp8_parameter_map(layer)
             for p, source in ((layer.w13_weight, prepared.w1), (layer.w2_weight, prepared.w2)):
+                if isinstance(source, LocalFP8Weight):
+                    source = source.canonical()
                 data, scales = targets[id(p)]
                 data.copy_(source.data.view(torch.uint8))
                 scales.copy_(source.scales)
@@ -159,9 +163,10 @@ def main():
         pass
 
     def resolve_pool(*args, **kwargs):
-        assert adapter._runtime is not None and adapter._decode_runtime is not None
+        assert adapter._runtime is not None
+        assert (adapter._decode_runtime is None) == (torch.cuda.get_device_capability() == (10, 3))
         assert adapter._eager_pending is None
-        for rt in (adapter._runtime, adapter._decode_runtime):
+        for rt in filter(None, (adapter._runtime, adapter._decode_runtime)):
             usage = rt.native.usage()
             assert usage.get("compute_bytes", usage.get("symmetric_bytes", 0)) > 0
         raise PoolReady()
@@ -226,7 +231,7 @@ def main():
         with adapter._batch_phase(False):
             assert torch.equal(output, layer(x, topk))
         holder = adapter._sglang_bf16.serving_weights(layer)
-        assert isinstance(holder.fc1[0], LocalRows) == adapter._decode_runtime.die_affinity
+        assert isinstance(holder.fc1[0], LocalRows) == (adapter._decode_runtime or adapter._runtime).die_affinity
         del graph
         adapter.close(model_runner)
         print(rank, "SGLANG_NVFP4_PREFILL_DECODE_REPLAY_PASS", "wire", wire, flush=True)
@@ -297,7 +302,7 @@ def main():
         with model_capture_mode():
             layer(x, topk)
             assert adapter._runtime.max_tokens > 64
-            assert adapter._decode_runtime.max_tokens >= (tokens + world - 1) // world
+            assert (adapter._decode_runtime or adapter._runtime).max_tokens >= (tokens + world - 1) // world
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 captured = layer(x, topk)
@@ -307,10 +312,14 @@ def main():
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as probe:
         graph.replay()
         torch.cuda.synchronize()
-    symbol = "routed_bf16" if adapter._decode_runtime.single_node_sm103_inference else "weftmoe_decode"
+    replay_runtime = adapter._decode_runtime or adapter._runtime
+    symbol = "routed_bf16" if replay_runtime.single_node_sm103_inference else "weftmoe_decode"
+    sm103_fp8 = replay_runtime.single_node_sm103_inference and adapter._use_fp8()
+    if sm103_fp8:
+        symbol = "routed_block_fp8"
     kernels = [event.name for event in probe.events() if symbol in event.name]
-    if adapter._decode_runtime.single_node_sm103_inference:
-        assert adapter._decode_runtime.native.buffer.decode_capacity > 0
+    if replay_runtime.single_node_sm103_inference:
+        assert adapter._decode_runtime is None
     assert kernels, "decode capture did not use decode"
     for iteration in range(3):
         x.mul_(0.9)
@@ -498,7 +507,7 @@ def main():
                 del memory_saver._impl._primary_mem_pool
         else:
             with memory_saver._impl._with_region_config(tag="weights", enable_cpu_backup=True,
-                                                        cpu_backup_backend=None):
+                                                        enable_disk_backup=False, cpu_backup_backend=None):
                 memory_saver._impl._mem_pools.clear()
 
 

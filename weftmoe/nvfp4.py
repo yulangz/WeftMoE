@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 
 from . import blackwell_locality as locality
-from .blackwell import BlackwellRuntime, _sorted_route_keys, _validate_expert_weights
+from .blackwell import BlackwellRuntime, _stage_routes, _validate_expert_weights
 
 
 @triton.jit
@@ -17,9 +17,11 @@ def _encode_row(x, tensor_scale, COLS: tl.constexpr):
     values = x.to(tl.float32).reshape(COLS // 16, 16)
     # The instruction consumes pairs of adjacent elements and returns one byte per pair.
     maxval = tl.max(tl.abs(values), 1)
-    sf = tl.minimum(tl.div_rn(maxval, 6.0 * tensor_scale), 448.0).to(tl.float8e4nv)
+    sf = tl.minimum(tl.div_rn(maxval, 6.0 * tensor_scale), 448.0)
+    sf = sf.to(tl.float8e4nv)
     divisor = sf.to(tl.float32) * tensor_scale
-    normalized = tl.where(divisor[:, None] > 0, tl.div_rn(values, divisor[:, None]), 0.0).reshape(COLS)
+    normalized = tl.where(divisor[:, None] > 0, tl.div_rn(values, divisor[:, None]), 0.0)
+    normalized = normalized.reshape(COLS)
     lo, hi = tl.split(normalized.reshape(COLS // 2, 2))
     packed = tl.inline_asm_elementwise(
         asm="{ .reg .b8 pair; cvt.rn.satfinite.e2m1x2.f32 pair, $2, $1; cvt.u16.u8 $0, pair; }",
@@ -77,22 +79,11 @@ def _pack_rows(
 
 
 @triton.jit
-def _route(R, G, SR, SG, E: tl.constexpr, K: tl.constexpr, BK: tl.constexpr):
-    row = tl.program_id(0)
-    slot = tl.arange(0, BK)
-    ids = tl.load(R + row * K + slot, slot < K, -1)
-    gates = tl.load(G + row * K + slot, slot < K, 0.0)
-    keys = _sorted_route_keys(ids, slot, E, BK)
-    tl.store(SR + row * K + slot, tl.where(keys // BK < E, keys // BK, -1), slot < K)
-    tl.store(SG + row * K + slot, tl.gather(gates, keys % BK, 0), slot < K)
-
-
-@triton.jit
 def _stage_nvfp4(X, Data, Scale, R, G, SR, SG, tensor_scale, H: tl.constexpr,
                  E: tl.constexpr, K: tl.constexpr, BK: tl.constexpr, COLS: tl.constexpr):
     _pack_rows(X, Data, Scale, tensor_scale, 1, H, COLS, False, False)
     if tl.program_id(1) == 0:
-        _route(R, G, SR, SG, E, K, BK)
+        _stage_routes(R, G, SR, SG, E, K, BK)
 
 
 class NVFP4Scales(NamedTuple):
@@ -135,7 +126,7 @@ def _validate_scales(scales):
         raise ValueError("NVFP4 tensor scales must be finite and positive")
 
 
-def nvfp4_block_stats(tensor, scale):
+def nvfp4_block_stats(tensor, scale, *, operand="dy"):
     """Count finite-input block-16 scale range events along the last (reduction) axis.
 
     Scalar counts stay on the input device. Inspect representative activations or
@@ -146,6 +137,8 @@ def nvfp4_block_stats(tensor, scale):
         raise ValueError("Expected floating-point data with a last dimension divisible by 16")
     amax = tensor.detach().unflatten(-1, (-1, 16)).abs().amax(dim=-1).float()
     unrounded = amax / (6.0 * scale)
+    if operand not in NVFP4Scales._fields:
+        raise ValueError(f"Unknown NVFP4 operand {operand!r}")
     encoded = unrounded.clamp(max=448).to(torch.float8_e4m3fn).float()
     return {
         "blocks": amax.numel(),
@@ -281,10 +274,10 @@ def framework_scales():
 def stage_nvfp4(buffer, x, routes, gates, scale):
     n, k = x.shape
     if n:
-        _stage_nvfp4[(n, triton.cdiv(k, 512))](
+        _stage_nvfp4[(n, triton.cdiv(k, 2048))](
             x, buffer.x, buffer.x_sf.view(torch.uint8), routes, gates,
             buffer.topk_idx, buffer.topk_weights, scale, k, buffer.num_experts,
-            buffer.num_topk, triton.next_power_of_2(buffer.num_topk), 512,
+            buffer.num_topk, triton.next_power_of_2(buffer.num_topk), 2048, num_warps=16,
         )
 
 
@@ -319,56 +312,21 @@ def validate_prepared(b, device, x, routes, gates, weights, x_scale, intermediat
             raise ValueError("Invalid NVFP4 routing shape, dtype or layout")
 
 
-@triton.jit
-def _gather_routed_x(
-    Peers,
-    Origins,
-    Out,
-    rows,
-    CAP: tl.constexpr,
-    K: tl.constexpr,
-    H: tl.constexpr,
-    BH: tl.constexpr,
-    R: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
-    orig = tl.load(Origins + row, row < rows, -1)
-    addr = tl.maximum(orig, 0)
-    base = tl.multiple_of(tl.load(Peers + addr // (CAP * K)), 16)
-    x = base.to(tl.pointer_type(tl.bfloat16))
-    token = (addr % (CAP * K) // K).to(tl.int64)
-    col = tl.arange(0, BH)
-    val = tl.load(
-        x[:, None] + token[:, None] * H + col[None, :], (orig[:, None] >= 0) & (col[None, :] < H), 0.0
-    )
-    tl.store(Out + row[:, None] * H + col[None, :], val, (row[:, None] < rows) & (col[None, :] < H))
-
-
-def save_routed_x(runtime, saved_x, origins):
-    b = runtime.buffer
-    _gather_routed_x[(triton.cdiv(len(origins), 4),)](
-        runtime.dy_peers,
-        origins,
-        saved_x,
-        len(origins),
-        b.num_max_tokens_per_rank,
-        b.num_topk,
-        b.hidden,
-        triton.next_power_of_2(b.hidden),
-        4,
-    )
-    if b.group.size() > 1:
-        b.handle.barrier()
+def saved_x_panels(storage, hidden):
+    """Split the routed row-major X codes and block scales saved by dispatch."""
+    rows = len(storage)
+    data, scales = storage.view(-1).split([rows * (hidden // 2), rows * (hidden // 16)])
+    return data.view(rows, hidden // 2), scales.view(rows, hidden // 16)
 
 
 class NVFP4Runtime(BlackwellRuntime):
     """Persistent NVLink expert kernel on one Blackwell node."""
 
     def __init__(
-        self, group, experts, top_k, hidden, intermediate, capacity, stream, training=False, max_saved=1, *, compute_sms=None, decode_only=False, decode_plan=None,
+        self, group, experts, top_k, hidden, intermediate, capacity, stream, training=False, max_saved=1, *, compute_sms=None,
     ):
         super().__init__(
-            group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, fp4=True, compute_sms=compute_sms, decode_only=decode_only, decode_plan=decode_plan,
+            group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, fp4=True, compute_sms=compute_sms,
         )
         self.scales = NVFP4Scales()
         if training:
@@ -392,14 +350,12 @@ class NVFP4Runtime(BlackwellRuntime):
             raise RuntimeError("Blackwell training tape capacity exhausted")
         b = self.buffer
         stage_nvfp4(b, x, routes, gates, sx)
-        self.dy_buffer[: len(x)].copy_(x)
         buffers, ends = checkpoint(b, len(x), x.device, self.alignment)
         y = torch.empty_like(x)
         self.launch(
             y, weights.fc1, weights.fc2, b, tensor_scales=(sx * s1, sm, sm * s2), saved=buffers
         )
         saved_x, ab, expert_gates, origins = buffers[-4:]
-        save_routed_x(self, saved_x, origins)
         tape = Tape(y, (routes.clone(), w1, w2, saved_x, ab, expert_gates, origins, ends))
         self.tapes.add(tape)
         return tape

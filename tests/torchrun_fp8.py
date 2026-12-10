@@ -4,7 +4,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from weftmoe.fp8 import FP8Tensor, prepare_fp8_weights, quantize_fp8
+from weftmoe.fp8 import FP8Tensor, LocalFP8Weight, prepare_fp8_weights, quantize_fp8
 from weftmoe.runtime import TensorRuntime, moe
 from benchmarks.fp8_validation import global_diff, passes, limit_for
 
@@ -47,6 +47,27 @@ def compare(name, actual, expected, rank):
     assert agreed.item(), (name, values, 'at least one rank failed BF16 global diff')
 
 
+def routed_rows(runtime, origins, source, lengths):
+    slots = origins.long()
+    cap = runtime.native.cap
+    tokens = slots.clamp_min(0) // runtime.top_k
+    starts = source.new_tensor([0, *lengths[:-1]], dtype=torch.int64).cumsum(0)
+    rows = source[starts[tokens // cap] + tokens % cap]
+    return torch.where(slots[:, None] >= 0, rows, 0)
+
+
+def check_row_panel(packed, scales, rows):
+    if not len(rows):
+        return
+    expected = quantize_fp8(rows)
+    assert torch.equal(packed.view(torch.uint8), expected.data.view(torch.uint8))
+    words = scales.view(-1, rows.shape[-1] // 128, 32, 4).transpose(2, 3).reshape(-1, rows.shape[-1] // 128, 128)
+    exponents = expected.scales.view(torch.int32).reshape(-1, 128, rows.shape[-1] // 128, 4) >> 23
+    packed_sf = sum(exponents[..., j] << (8 * j) for j in range(4))
+    assert torch.equal(words, packed_sf.transpose(1, 2))
+
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
@@ -69,7 +90,7 @@ def main():
     # Independent scales across both axes, including gate/up halves. Uniform
     # random matrices otherwise tend to choose the same scale in every block.
     def block_factors(n):
-        return 2.0 ** ((torch.arange(n, device="cuda") // 128) % 3 - 1)
+        return 2.0 ** ((torch.arange(n, device="cuda") // 32) % 3 - 1)
     all_w1.mul_(block_factors(2 * i)[:, None] * block_factors(h)[None, :])
     all_w2.mul_(block_factors(h)[:, None] / block_factors(i)[None, :])
     all_x.mul_(block_factors(h))
@@ -88,10 +109,32 @@ def main():
     w1 = all_w1.chunk(world)[rank].clone().requires_grad_()
     w2 = all_w2.chunk(world)[rank].clone().requires_grad_()
     local_weights = prepare_fp8_weights(w1, w2, version=0)
-    runtime = TensorRuntime(group=dist.group.WORLD, experts=experts, top_k=top_k,
+    settings = dict(group=dist.group.WORLD, experts=experts, top_k=top_k,
         hidden=h, intermediate=i, max_tokens=base_tokens,
         max_rows=max(2048, sum(lengths) * top_k + experts * 128), training=True, max_saved=4,
         fp8_workspace=os.environ.get("TEST_FP8_COMPACT", "1") == "1")
+    if (torch.cuda.get_device_capability() == (10, 3) and settings["fp8_workspace"]
+            and world == int(os.environ["LOCAL_WORLD_SIZE"]) and world > 1):
+        from unittest.mock import patch
+        import pytest
+        from weftmoe.blackwell_cutlass import native
+
+        def prepare_native():
+            if rank == world - 1:
+                raise RuntimeError("injected native load failure")
+            return native()
+
+        with patch("weftmoe.blackwell_cutlass.native", prepare_native):
+            with pytest.raises(ValueError, match="Blackwell preparation failed: injected native load failure"):
+                TensorRuntime(**settings)
+        with pytest.raises(ValueError, match="decode_plan is unsupported"):
+            TensorRuntime(**settings, decode_only=True, decode_plan={})
+        with (patch("socket.gethostname", return_value=f"node-{rank}"),
+              patch.dict(os.environ, WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN="1" if rank else "0")):
+            with pytest.raises(ValueError, match="WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1"):
+                TensorRuntime(**settings)
+        print(rank, "FP8_COLLECTIVE_PREPARATION_PASS", flush=True)
+    runtime = TensorRuntime(**settings)
     for skew in (False, True):
         route = torch.arange(sum(lengths) * top_k, device="cuda", dtype=torch.int32).reshape(-1, top_k)
         route = (route % (top_k if skew else experts)).contiguous()
@@ -112,7 +155,11 @@ def main():
             probe = runtime.forward(x.detach(), local_routes, gates.detach(), w1.detach(), w2.detach())
             bf16_before = (probe.output, *runtime.backward(probe, dy))
         print(rank, "FP8_BEGIN", "skew", skew, flush=True)
-        y = moe(runtime, x, local_routes, gates, w1, w2, fp8_weights=local_weights)
+        if skew and torch.cuda.get_device_capability() == (10, 3):
+            weights_for_step = runtime.prepare_training_weights(w1, w2)
+            y = moe(runtime, x, local_routes, gates, w1, w2, prepared_weights=weights_for_step)
+        else:
+            y = moe(runtime, x, local_routes, gates, w1, w2, fp8_weights=local_weights)
         print(rank, "FP8_FORWARD_DONE", flush=True)
         y.backward(dy)
         print(rank, "FP8_BACKWARD_DONE", flush=True)
@@ -122,6 +169,10 @@ def main():
             target = (target.chunk(world)[rank] if name.startswith("dw")
                       else target[start:start + lengths[rank]])
             compare(name, value, target, rank)
+            if skew and name.startswith("dw"):
+                # Empty experts must overwrite both halves of a two-SM gradient tile.
+                first_empty = max(0, top_k - rank * len(value))
+                assert value[first_empty:].count_nonzero().item() == 0
         del y
         if bf16_before is not None:
             probe = runtime.forward(x.detach(), local_routes, gates.detach(), w1.detach(), w2.detach())
@@ -130,20 +181,70 @@ def main():
                 torch.testing.assert_close(before, after, rtol=0, atol=0)
             print(rank, "MIXED_BF16_FP8_POOL_PASS", flush=True)
             del probe, bf16_before, bf16_after
-        # Prequantized X/dY must reproduce the same source packets. Exercise
+        # Check the supported source formats on each architecture. Exercise
         # mixed input formats across ranks, empty sources and reverse BWD order.
         qx, qdy = quantize_fp8(x.detach()), quantize_fp8(dy)
         baseline = runtime.forward_fp8(x.detach(), local_routes, gates.detach(),
                                        local_weights, weight_grad_dtype=torch.bfloat16)
-        baseline_values = (baseline.output, *runtime.backward(baseline, dy))
+        blackwell = torch.cuda.get_device_capability() == (10, 3)
+        if blackwell and runtime.nodes == 1:
+            from unittest.mock import patch
+            origins, packed, scales = baseline.state[2], baseline.state[4], baseline.state[5]
+            check_row_panel(packed, scales, routed_rows(runtime, origins, all_x, lengths))
+            rows = routed_rows(runtime, origins, all_dy, lengths)
+            # Both operands must match their declared rounding order byte-for-byte.
+            panels = []
+            allocate = runtime.native.panels
+            def capture(*args, **kwargs):
+                result = allocate(*args, **kwargs)
+                panels.append(result)
+                return result
+            with patch.object(runtime.native, "panels", capture):
+                gradients = runtime.backward(baseline, dy)
+            check_row_panel(*panels[1], rows)
+            if len(rows):
+                transposed = quantize_fp8(rows).dequantize().reshape(-1, 128, h).transpose(1, 2).reshape(-1, 128).contiguous()
+                expected = quantize_fp8(transposed)
+                actual, sf = panels[3]
+                assert torch.equal(actual.view(torch.uint8).reshape(-1, 128), expected.data.view(torch.uint8))
+                words = sf.view(-1, 32, 4).transpose(1, 2).reshape(-1)
+                exponents = expected.scales.view(-1, 4).view(torch.int32) >> 23
+                assert torch.equal(words, sum(exponents[:, j] << (8 * j) for j in range(4)))
+            if not skew:
+                # A single nonfinite in a group poisons all 32 values and its
+                # scale. Read the actual fused dY panel, including routed rows.
+                bad_dy = dy.clone()
+                bad_dy[:, 1] = float("nan")
+                bad_dy[:, 33] = float("inf")
+                bad_dy[:, 65] = -float("inf")
+                probe = runtime.forward_fp8(x.detach(), local_routes, gates.detach(), local_weights)
+                valid = probe.state[2] >= 0
+                panels.clear()
+                with patch.object(runtime.native, "panels", capture):
+                    runtime.backward(probe, bad_dy)
+                data, scales = panels[1]
+                sf = scales.view(-1, h // 128, 32, 4).transpose(2, 3).reshape(-1, h // 128, 128)
+                first_word = sf[:, 0].reshape(-1)[valid]
+                assert ((first_word & 0xffffff) == 0xffffff).all()
+                assert ((first_word >> 24) & 255).ne(255).all()
+                bits = data[:, :128].view(torch.uint8)[valid]
+                assert ((bits[:, :96] & 127) == 127).all()
+                assert ((bits[:, 96:128] & 127) != 127).all()
+                panels.clear()
+                del probe, bad_dy, data, scales, sf
+                print(rank, "FP8_NONFINITE_PANEL_PASS", flush=True)
+        else:
+            gradients = runtime.backward(baseline, dy)
+        baseline_values = (baseline.output, *gradients)
         pending = []
-        for mode in ("x", "dy", "both"):
-            source = qx if mode != "dy" else x.detach()
+        for mode in (("x", "bf16") if blackwell else ("x", "dy", "both")):
+            source = qx if mode in ("x", "both") else x.detach()
             tape = runtime.forward_fp8(source, local_routes, gates.detach(), local_weights,
                                        synchronize=False, weight_grad_dtype=torch.bfloat16)
             pending.append((tape, mode))
+        upstream = dy.T.contiguous().T if blackwell else dy
         for tape, mode in reversed(pending):
-            grads = runtime.backward_async(tape, qdy if mode != "x" else dy)
+            grads = runtime.backward_async(tape, qdy if mode in ("dy", "both") else upstream)
             for value, expected_value in zip((tape.output, *grads), baseline_values):
                 torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
         runtime.drain()
@@ -151,7 +252,7 @@ def main():
         tape = runtime.forward_fp8(quantize_fp8(x.detach()) if rank % 2 else x.detach(),
                                    local_routes, gates.detach(), local_weights,
                                    synchronize=False, weight_grad_dtype=torch.bfloat16)
-        grads = runtime.backward_async(tape, quantize_fp8(dy) if rank % 2 == 0 else dy)
+        grads = runtime.backward_async(tape, quantize_fp8(dy) if not blackwell and rank % 2 == 0 else dy)
         for value, expected_value in zip((tape.output, *grads), baseline_values):
             torch.testing.assert_close(value, expected_value, rtol=0, atol=0)
         runtime.drain()
@@ -170,7 +271,7 @@ def main():
             data = storage[1:].view(value.shape)
             return FP8Tensor(data, value.scales, value.shape)
         bad_x, bad_dy = misaligned(qx), misaligned(qdy)
-        for entry in (runtime, runtime.native):
+        for entry in ((runtime, runtime.native) if len(x) else ()):
             try:
                 entry.forward_fp8(bad_x, local_routes, gates.detach(), local_weights)
             except (ValueError, RuntimeError) as error:
@@ -178,14 +279,14 @@ def main():
             else:
                 raise AssertionError("misaligned FP8 X was accepted")
         alignment_tape = runtime.forward_fp8(qx, local_routes, gates.detach(), local_weights)
-        for entry in (runtime, runtime.native):
+        for entry in ((runtime, runtime.native) if len(x) else ()):
             try:
-                entry.backward(alignment_tape, bad_dy)
+                entry.backward(alignment_tape, qdy if blackwell else bad_dy)
             except (ValueError, RuntimeError) as error:
-                assert "align" in str(error), error
+                assert ("BF16" if blackwell else "align") in str(error), error
             else:
-                raise AssertionError("misaligned FP8 dY was accepted")
-        runtime.backward(alignment_tape, qdy)
+                raise AssertionError("invalid dY was accepted")
+        runtime.backward(alignment_tape, dy if blackwell else qdy)
         torch.cuda.synchronize()  # invalid views must not poison the context
         del bad_x, bad_dy, alignment_tape
         del pending, tape, baseline, baseline_values, grads, qx, qdy
@@ -231,14 +332,18 @@ def main():
     # test dequantizes another full copy (Flash E256 otherwise exceeds 140 GiB).
     del tapes, reference_w1, reference_w2, expected, target
 
-
-    # Imported checkpoint scales need not be powers of two; never silently
-    # quantize these weights again. Exercise independent forward/transpose use.
+    # SM103 normalizes imported scales before either GEMM consumes the weights.
     def imported(q, factor, local=False):
+        if isinstance(q, LocalFP8Weight):
+            q = q.canonical()
         data, scales = q.data, q.scales * factor
+        # In FC1 the same activation tile sees a power-of-two gate scale
+        # and an arbitrary up scale, as well as changes along the K loop.
+        upper = scales.size(-2) // 2
+        scales[..., :upper, ::2] = q.scales[..., :upper, ::2]
         if local:
             data, scales = data.chunk(world)[rank], scales.chunk(world)[rank]
-        return FP8Tensor(data, scales, tuple(data.shape), 128)
+        return FP8Tensor(data, scales, tuple(data.shape), q.block_rows)
     checkpoint = prepare_fp8_weights(imported(weights.w1, 1.125), imported(weights.w2, 0.875))
     local_checkpoint = prepare_fp8_weights(imported(weights.w1, 1.125, True),
                                           imported(weights.w2, 0.875, True))

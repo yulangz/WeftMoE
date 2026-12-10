@@ -6,14 +6,12 @@ import torch
 
 from weftmoe import _sglang_bf16 as resident
 from weftmoe.blackwell import prepare_bf16_weights
-from weftmoe.blackwell_cutlass import max_decode_tile, tile_m
+from weftmoe.blackwell_cutlass import tile_m
 
 
-def test_decode_workspace_covers_non_monotonic_tiles():
+def test_forward_tile_selection_is_non_monotonic():
     assert tile_m(8, 256, 800, 8) == 240
     assert tile_m(8, 256, 1024, 8) == 192
-    assert max_decode_tile(8, 256, 1024, 8, {}) == 240
-    assert max_decode_tile(8, 256, 16, 8, {8: (128, False), 17: (240, False)}) == 128
 
 
 @pytest.fixture

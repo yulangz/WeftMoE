@@ -33,6 +33,7 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     manager.master_weights = None
     manager._optimizer_hook = None
     manager.fp8_weights = {}
+    manager.nvfp4_weights = {}
     manager.packed = {}
     manager.weight_version = 0
     manager.get_runtime = lambda layer: SimpleNamespace(
@@ -79,6 +80,7 @@ def test_close_does_not_discard_materialized_parameters(monkeypatch):
     manager.session = object()
     manager.packed = {}
     manager.fp8_weights = {}
+    manager.nvfp4_weights = {}
     manager._optimizer_hook = None
 
     def materialize():
@@ -163,7 +165,8 @@ def test_master_publish_waits_for_all_writer_streams(monkeypatch):
     assert not master.writer_streams
 
 
-@requires_sm90_fp8
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 3)),
+                    reason="requires FP8 storage on SM90 or SM103")
 @pytest.mark.parametrize("discard", [False, True])
 @pytest.mark.parametrize("already_offloaded", [False, True])
 def test_sglang_offload_preserves_or_requires_full_update(
@@ -173,7 +176,8 @@ def test_sglang_offload_preserves_or_requires_full_update(
     from weftmoe.fp8 import _storage, _seal_weights
 
     device = torch.device("cuda", torch.cuda.current_device())
-    row = [_storage((1, 128, 128), 128, device) for _ in range(2)]
+    block = 32 if torch.cuda.get_device_capability(device) == (10, 3) else 128
+    row = [_storage((1, 128, 128), block, device) for _ in range(2)]
     for w in row:
         w.data.fill_(2)
         w.scales.fill_(1)
@@ -206,6 +210,8 @@ def test_sglang_offload_preserves_or_requires_full_update(
         for w in row:
             w.data.fill_(3)
             w.scales.fill_(1)
+        if already_offloaded:
+            row[0].scales.fill_(1.375)
         adapter.commit_fp8_weights(1)
     else:
         adapter.resume_fp8_weights()
@@ -213,9 +219,11 @@ def test_sglang_offload_preserves_or_requires_full_update(
     prepared.wait()
     assert prepared._cache_key == 123
     assert prepared.version == (1 if discard else 7)
+    converted = discard and already_offloaded and torch.cuda.get_device_capability(device) == (10, 3)
+    assert (prepared.w1.scales == (2 if converted else 1.375 if discard and already_offloaded else 1)).all()
     assert torch.equal(
         prepared.w1.data.float(),
-        torch.full((1, 128, 128), 3.0 if discard else 2.0, device=device),
+        torch.full((1, 128, 128), 2.0 if converted else 3.0 if discard else 2.0, device=device),
     )
 
 
