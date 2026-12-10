@@ -109,10 +109,32 @@ def main():
     w1 = all_w1.chunk(world)[rank].clone().requires_grad_()
     w2 = all_w2.chunk(world)[rank].clone().requires_grad_()
     local_weights = prepare_fp8_weights(w1, w2, version=0)
-    runtime = TensorRuntime(group=dist.group.WORLD, experts=experts, top_k=top_k,
+    settings = dict(group=dist.group.WORLD, experts=experts, top_k=top_k,
         hidden=h, intermediate=i, max_tokens=base_tokens,
         max_rows=max(2048, sum(lengths) * top_k + experts * 128), training=True, max_saved=4,
         fp8_workspace=os.environ.get("TEST_FP8_COMPACT", "1") == "1")
+    if (torch.cuda.get_device_capability() == (10, 3) and settings["fp8_workspace"]
+            and world == int(os.environ["LOCAL_WORLD_SIZE"]) and world > 1):
+        from unittest.mock import patch
+        import pytest
+        from weftmoe.blackwell_cutlass import native
+
+        def prepare_native():
+            if rank == world - 1:
+                raise RuntimeError("injected native load failure")
+            return native()
+
+        with patch("weftmoe.blackwell_cutlass.native", prepare_native):
+            with pytest.raises(ValueError, match="Blackwell preparation failed: injected native load failure"):
+                TensorRuntime(**settings)
+        with pytest.raises(ValueError, match="decode_plan is unsupported"):
+            TensorRuntime(**settings, decode_only=True, decode_plan={})
+        with (patch("socket.gethostname", return_value=f"node-{rank}"),
+              patch.dict(os.environ, WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN="1" if rank else "0")):
+            with pytest.raises(ValueError, match="WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1"):
+                TensorRuntime(**settings)
+        print(rank, "FP8_COLLECTIVE_PREPARATION_PASS", flush=True)
+    runtime = TensorRuntime(**settings)
     for skew in (False, True):
         route = torch.arange(sum(lengths) * top_k, device="cuda", dtype=torch.int32).reshape(-1, top_k)
         route = (route % (top_k if skew else experts)).contiguous()
@@ -188,6 +210,29 @@ def main():
                 words = sf.view(-1, 32, 4).transpose(1, 2).reshape(-1)
                 exponents = expected.scales.view(-1, 4).view(torch.int32) >> 23
                 assert torch.equal(words, sum(exponents[:, j] << (8 * j) for j in range(4)))
+            if not skew:
+                # A single nonfinite in a group poisons all 32 values and its
+                # scale. Read the actual fused dY panel, including routed rows.
+                bad_dy = dy.clone()
+                bad_dy[:, 1] = float("nan")
+                bad_dy[:, 33] = float("inf")
+                bad_dy[:, 65] = -float("inf")
+                probe = runtime.forward_fp8(x.detach(), local_routes, gates.detach(), local_weights)
+                valid = probe.state[2] >= 0
+                panels.clear()
+                with patch.object(runtime.native, "panels", capture):
+                    runtime.backward(probe, bad_dy)
+                data, scales = panels[1]
+                sf = scales.view(-1, h // 128, 32, 4).transpose(2, 3).reshape(-1, h // 128, 128)
+                first_word = sf[:, 0].reshape(-1)[valid]
+                assert ((first_word & 0xffffff) == 0xffffff).all()
+                assert ((first_word >> 24) & 255).ne(255).all()
+                bits = data[:, :128].view(torch.uint8)[valid]
+                assert ((bits[:, :96] & 127) == 127).all()
+                assert ((bits[:, 96:128] & 127) != 127).all()
+                panels.clear()
+                del probe, bad_dy, data, scales, sf
+                print(rank, "FP8_NONFINITE_PANEL_PASS", flush=True)
         else:
             gradients = runtime.backward(baseline, dy)
         baseline_values = (baseline.output, *gradients)

@@ -13,17 +13,24 @@ CUTLASS_DEVICE float warp_sum(float x) {
     return x;
 }
 CUTLASS_DEVICE float quant_scale(unsigned bits) {
+    if (bits >= 0x7f800000u)
+        return __uint_as_float(0x7fc00000u);  // E8M0 encodes NaN as 0xff.
     int exponent = bits ? max(1, int(bits >> 23) - 8 + int((bits & 0x7fffff) > 0x600000)) : 127;
     return __uint_as_float(exponent << 23);
 }
 CUTLASS_DEVICE uint32_t pack4(float x0, float x1, float x2, float x3, float sf) {
+    if (__float_as_uint(sf) >= 0x7f800000u)
+        return 0x7f7f7f7fu;  // Four E4M3 NaNs.
     float inv = __uint_as_float(0x7f000000 - __float_as_uint(sf));
     uint32_t lo = __nv_cvt_float2_to_fp8x2({x0 * inv, x1 * inv}, __NV_SATFINITE, __NV_E4M3);
     uint32_t hi = __nv_cvt_float2_to_fp8x2({x2 * inv, x3 * inv}, __NV_SATFINITE, __NV_E4M3);
     return lo | (hi << 16);
 }
+CUTLASS_DEVICE unsigned max2_bits(float a, float b) {
+    return max(__float_as_uint(fabsf(a)), __float_as_uint(fabsf(b)));
+}
 CUTLASS_DEVICE unsigned max4(float a, float b, float c, float d) {
-    return __float_as_uint(fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(c), fabsf(d))));
+    return max(max2_bits(a, b), max2_bits(c, d));
 }
 template <class T> CUTLASS_DEVICE float4 read_quad(const T *p) {
     if constexpr (std::is_same_v<T, float>)
@@ -270,15 +277,16 @@ CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, 
             *reinterpret_cast<uint4 *>(a.ab + dst) = gate;
             *reinterpret_cast<uint4 *>(a.ab + dst + I) = up;
         }
-        float g = a.gate[row + r], amax = 0.f;
+        float g = a.gate[row + r];
+        unsigned amax = 0;
         float2 values[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             values[j] = swiglu(reinterpret_cast<__nv_bfloat162 *>(&gate)[j],
                                reinterpret_cast<__nv_bfloat162 *>(&up)[j], {g, g}).weighted;
-            amax = fmaxf(amax, fmaxf(fabsf(values[j].x), fabsf(values[j].y)));
+            amax = max(amax, max2_bits(values[j].x, values[j].y));
         }
-        float sf = group_scale<4>(__float_as_uint(amax), __activemask());
+        float sf = group_scale<4>(amax, __activemask());
         if (!(lane % 4))
             a.mid.store_group((int64_t(sf_tile) * (I / 128) + n / 128) * SF + r / 128 * 128,
                               r % 128, (half + c) / 32, sf);

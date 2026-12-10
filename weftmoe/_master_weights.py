@@ -214,6 +214,11 @@ class MasterWeights:
             del parameter._weftmoe_fp8_storage
 
     def primary(self, parameter):
+        """Read one expert for export. Fetch again after each weight update.
+
+        Die-local bytes are assembled on demand and scales alias live storage.
+        Keep the returned tensors alive until the transfer completes.
+        """
         layer, kind, expert, _ = self.bindings[id(parameter)]
         weight = self.weights[layer][kind].matrix(expert)
         return weight.canonical() if isinstance(weight, LocalFP8Weight) else weight

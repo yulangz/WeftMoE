@@ -66,7 +66,7 @@ class TensorRuntime:
         self.training = training
         capability = torch.cuda.get_device_capability()
         if capability == (10, 3):
-            decode_only, decode_plan = False, None
+            decode_only = False
         self.decode_only = decode_only
         self.fp8_workspace = fp8_workspace
         self.precision = precision or ("fp8" if fp8_workspace else "bf16")
@@ -95,12 +95,15 @@ class TensorRuntime:
                 from . import blackwell_locality as locality
                 from .blackwell_cutlass import native
                 die_affinity = locality.enabled()
+                if (capability == (10, 3) and self.precision == "fp8" and self.nodes > 1
+                        and os.environ.get("WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN") != "1"):
+                    raise ValueError("Multi-node SM103 FP8 requires WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1 on all EP ranks")
                 if die_affinity:
                     if capability != (10, 3):
                         raise ValueError("Die affinity requires SM103")
                     device = torch.cuda.current_device()
                     locality.mapping(device)
-                if self.precision != "fp8":
+                if self.precision != "fp8" or capability == (10, 3):
                     native()
             except Exception as exc:
                 build_error = str(exc)

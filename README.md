@@ -63,7 +63,7 @@ TODO：在两台物理 B300 节点上对比 GIN 单窗口和双窗口的 FWD、B
 | GLM-5.3-Flash | 160.18 | 134.10 | 122.43 |
 | DeepSeek V4 Pro | 330.28 | 265.17 | 202.75 |
 
-**Decode（µs）**。WeftMoE 和 SGLang 均计入专家通信。
+**专用 decode 内核的历史延迟（µs）**。两端均计入专家通信。B300 当前使用统一前向调度，其 decode 延迟尚未在这组配置下复测。
 
 | 模型 | tokens/rank | SGLang BF16 | WeftMoE BF16 | SGLang NVFP4 | WeftMoE NVFP4 |
 | --- | ---: | ---: | ---: | ---: | ---: |

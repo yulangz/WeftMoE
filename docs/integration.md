@@ -6,6 +6,8 @@ RL 启动、调度、权重同步及共卡生命周期 hook 归 AReaL，不需�
 
 多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
 
+SM103 的跨机 FP8 GIN 路径仍待物理多机验证。试验时在所有 EP rank 设置 `WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1`，默认关闭。
+
 ## Megatron
 
 ```python
@@ -135,6 +137,8 @@ SGLang 在计算 KV/Mamba 容量前预热推理工作区。B300 的 prefill 和 
 
 FP8 rollout 在初次加载后量化并释放该层 BF16 GPU storage。后续 AWEX 更新直接接收训练侧
 FP8 权重字节（uint8 view）和 FP32 block scale，不恢复 BF16，不重新量化。
+直传要求两端使用相同的 scale 网格。对形状为 `[E, N, K]` 的专家权重，SM103 接收 `[E, N/32, K/32]`，SM90 接收 `[E, N/128, K/128]`。AReaL 生成每个专家的 AWEX 元数据时应读取 `weight.scales.shape[-2:]`。SM90 actor 到 SM103 rollout 的原样直传不受支持。导入 128×128 block 的 checkpoint 时，使用 `prepare_fp8_weights` 展开 scale。
+训练侧每次导出时调用 `master_weights.primary(parameter)` 读取已发布版本。双 die 布局会临时拼出该专家的连续 FP8 字节，scale 仍引用常驻存储。发送端按版本重新取值，只读使用，传输期间保持张量存活。AReaL 的 legacy colocate IPC 若枚举常驻存储，需遍历 `weight.tensors()`，其中包含两个分片和 scale。
 AWEX 确定下一次完整覆盖权重时调用 `suspend(..., discard_fp8=True)`，只保留张量元数据，
 不拷贝旧 FP8 到 CPU；接收时分配 GPU 空间，`commit_fp8_weights()` 后才允许推理。
 普通 suspend/resume 需要继续使用旧权重，默认仍保存 CPU 副本，恢复时保留原版本号。
