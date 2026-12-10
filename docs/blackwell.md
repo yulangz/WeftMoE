@@ -37,9 +37,11 @@ y = infer.inference(0, x, routes, gates, w1, w2)
 infer.close()
 ```
 
-FP8 使用 E4M3FN，激活量化块为 1×32，权重为 32×32。FWD、prefill、dGrad 和 dW 共用 CUTLASS/CuTe 双 SM GEMM。FC1 用同一套 5D TMA 描述符从普通行序权重交错取 gate 和 up，dGrad 用 MN-major 描述符读取同一份权重。FP8 与 NVFP4 的 dY 必须以原始 BF16 传到专家端。专家通信组从同一份 dY 沿通道量化供 dGrad 使用，沿 token 独立量化供 dW2 使用。源端先做行量化会改变列量化的输入。FP8 训练时，dispatch 将行向 X 直接写入专家端的 tape，FC1 通过 TMA 从同一块显存加载。行尺度分别按 FC1 的 M tile 和反向的 128 行面板排列。反向按 32 个专家 token 在本地重量化 Xᵀ，每凑齐 128 行通知 dW1。若两倍专家中间维度小于隐藏维度，两个 epilogue warpgroup 在 dY 通信期间准备 Xᵀ；其余形状由通信 warpgroup 在拉完 dY 后准备。权重在更新后准备一次。
+FP8 使用 E4M3FN，激活按 1×32、权重按 32×32 量化，尺度向上取到 2 的整数次幂。API 使用 FP32 尺度，GEMM 使用 UE8M0。权重更新时一次准备前反向所需的尺度，两者共用一份权重。FC1 在 TMA 加载时配对 gate/up。dGrad 使用二维 TMA，按 FC1、FC2 的固定分界直接计算段内行号。
 
-FP8 训练前向和 prefill 沿用动态 M（16、32、64、128、192、240），MMA 的尾块有效行向上对齐到 16。双 SM 合算 256 个输出通道，FC1 对应 128 对 gate/up。FP8 沿 K 每 32 个值缩放，反向 GEMM 使用 M128/K128 和四级流水。三种精度共用 16-warp 反向主循环，先预热 FC2 dGrad，再与 FC1 dGrad 交错领取。dGrad 任务领完后整卡依次领取 dW2、dW1，通信 warp 可以与 dW 重叠。FP8 BWD 的 epilogue 每次重算 32 行 SwiGLU，随即列量化 U、dA、dB。dY 的两个 32 行缓冲交替用于 TMA 和量化。自产 FP8 激活和权重的块尺度取能覆盖块内最大幅值的最小 2 的整数次幂，全零块取 1。对外的尺度张量使用 FP32，GEMM 使用 UE8M0 指数。导入 FP8 权重时，非幂次尺度向上取整到可表示的幂，并按新尺度重量化该块一次。
+训练时，源端将 X 和 dY 沿通道量化，连同尺度发给专家。前向保存 FC1 收到的行向 X，反向在专家端沿 token 重量化 Xᵀ 和 dYᵀ，分别供 dW1、dW2 使用。NVFP4 在专家端从原始 BF16 dY 独立量化两个方向。
+
+FP8 训练前向和 prefill 默认按预计的每专家 token 数选 M，达到 256 时选 M256，小批量可选 16、32、64、128、192、240。反向默认 M128/K128、四级流水。三种精度的 16-warp 反向主 kernel 先预热 FC2 dGrad，再交错领取 FC2、FC1 dGrad，随后领取 dW2、dW1。通信可与 dW 重叠。
 
 ```python
 train = TensorRuntime(**config, training=True, precision="fp8")
@@ -49,7 +51,7 @@ y.float().square().mean().backward()
 train.close()
 ```
 
-推理使用 `training=False, precision="fp8"` 的 runtime，调用 `forward_fp8(x, routes, gates, weights, retain_backward_state=False).output`。双 die 放置沿用 `WEFTMOE_SM103_DIE_AFFINITY=1`，在准备权重和创建 runtime 前设置。[FP8 性能](benchmarks-sm100.md#blockwise-fp8)
+推理使用 `training=False, precision="fp8"` 的 runtime，调用 `forward_fp8(x, routes, gates, weights, retain_backward_state=False).output`。双 die 放置沿用 `WEFTMOE_SM103_DIE_AFFINITY=1`，在准备权重和创建 runtime 前设置。[三种精度的训练性能](benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
 
 NVFP4 训练只需改为 `precision="nvfp4"`。两次前向与四次反向 GEMM 均使用 E2M1 操作数，每 16 个值共享一个 E4M3 块尺度。源端 X 由 16 个 warp 沿通道量化。训练前向的 dispatch 将行向 X 直接写入专家端保存区，FC1 从同一地址加载。反向在专家端按 16 个 token 重量化生成 dW1 所需的 Xᵀ，分工与 FP8 相同。两种方向都使用 E4M3 的完整尾数。Xᵀ 的非零块使用的最小尺度为 2⁻⁹。对外的激活和专家参数梯度为 BF16，gate 梯度为 FP32。从 `weftmoe.nvfp4` 导入 `NVFP4Scales` 后，可用 `nvfp4_scales=NVFP4Scales(x=..., w1=..., intermediate=..., w2=..., dy=..., dgate_up=...)` 配置，所有 EP rank 使用相同的有限正数。NVFP4 推理可在加载层时预打包权重，跨 batch 复用，权重更新后重新打包。
 
@@ -85,7 +87,15 @@ infer.close()
 - **跨 EP 前向**：同一 token 的输入、路由和 gate 相同，训练与推理的输出逐位一致。token 可以换位置，也可以和不同的 token 组成 batch。
 - **同 EP 反向**：固定整批输入、路由、gate 和上游梯度，重跑得到的 dX、dGate、dW1、dW2 逐位一致。
 
-BF16、NVFP4 和 FP8 在开关的两种设置下均按本次调用选择 M。单机根据本地 token 数估算每个专家的负载，多机按提交给节点内核的窗口行数估算。两次前向 GEMM 的 N 均为 128，BF16 的 K 为 64，FP8 的 K 为 128，NVFP4 在 I 可被 256 整除时用 K256，其余支持的形状用 K128。B300 无需预报负载。`tools/autotune.py` 识别 B300 后跳过 Hopper 的离线搜索。
+BF16、NVFP4 和 FP8 在开关的两种设置下均按本次调用选择 M。单机根据本地 token 数估算每个专家的负载，多机按提交给节点内核的窗口行数估算。两次前向 GEMM 的 N 均为 128，BF16 的 K 为 64，FP8 默认流水 K 为 128，NVFP4 在 I 可被 256 整除时用 K256，其余支持的形状用 K128。B300 无需预报负载。
+
+单机 FP8 训练可离线搜索前向 M、前后向流水 K（128 或 256）与反向流水级数。N 为每 CTA 128 列，反向 M 为 128。K256 共用一次 stage 就绪和释放通知，按原顺序执行两个 K128 面板。搜索比较整层输出和四个梯度的位模式，在独立路由上复测入围配置，最后在同一批路由上交替运行候选与默认配置。配对周期收益的中位数达到 1% 时采用候选。
+
+```bash
+python tools/autotune.py --arch sm100 --precision fp8 --model qwen35b --gpus-per-node 8 --tokens 131072
+```
+
+默认写入 WeftMoE 缓存内的 `sm103-fp8-training.json`。训练按硬件、内核版本、模型形状、EP、die 亲和以及本 rank 的精确 token 数查表，未命中时使用动态 M 和默认流水。自定义路径可通过调优时的 `--table` 和训练时的 `WEFTMOE_SM103_FP8_PROFILE` 指定。
 
 ### 单机 training / prefill 的静态调度
 
@@ -134,18 +144,18 @@ y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, 
 
 ## B300 双 die 亲和
 
-在创建 runtime 和准备权重前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`。默认关闭。启用需要 CUDA Toolkit 13.4、支持 locality-domain 内存池的用户态驱动，以及带 `torch.cuda.MemPool` 的 PyTorch。三种精度共用本卡的 SM 归属映射。
+在创建 runtime 和准备权重前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`。库默认关闭，B300 的 WeftMoE 性能矩阵默认开启。启用需要 CUDA Toolkit 13.4、支持 locality-domain 内存池的用户态驱动，以及带 `torch.cuda.MemPool` 的 PyTorch。三种精度共用本卡的 SM 归属映射。
 
 启用后，训练在加载或更新参数后调用 `ready = runtime.prepare_training_weights(w1, w2)`。BF16/NVFP4 的每个 micro-batch 复用 `runtime.forward(x, ids, gates, *ready)`，FP8 调用 `runtime.forward_fp8(x, ids, gates, ready)`；使用 autograd 时传 `moe(runtime, x, ids, gates, w1, w2, prepared_weights=ready)`。prefill 和 decode 共用上文准备的推理权重。三个入口都要求权重事先就位。
 
 首次使用每张卡时，在两个已知归属的显存池上分别测量每个 SM 的依赖读取延迟，取中位数，并检查同一 TPC 的两个 SM 判定一致。进程内按 GPU UUID 和设备号缓存。可选设置 `WEFTMOE_SM103_TOPOLOGY_CACHE=/path/to/cache` 以跨进程复用；文件按主机名、Linux boot ID、GPU UUID、SM 数和探测版本区分，原子写入。重启后自动重测。本机 8 卡复探均与落盘结果一致，扩展和 CUDA context 就绪后，每卡首次探测 144–152 ms，磁盘命中 0.45–0.72 ms。
 
 - **前向和 decode**。FC1 将 gate 和 up 分别沿中间通道对半切分，每个 die 内保留 gate 在前、up 在后的行序。FC2 分配连续的输出行。BF16/NVFP4 的 TMA 从对应地址加载，FC1 的配对发生在加载到共享内存时。
-- **反向调度**。BF16 和 NVFP4 的 FC2/FC1 dGrad 均按输出列划分任务。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。两种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。
+- **反向调度**。三种精度的前向和 FC2/FC1 dGrad 共用列任务划分。每个阶段至少有两个 cluster tile 时，奇数个 tile 的前一组多领一个，调度器跳过空票。前向权重按真实列数对半放置，分界落在一个 cluster 内时，它的两个 CTA 可分别读取两个 die。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。三种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。
   自定义亲和计算 grid 必须比最大调度域的 SM 数更大。148 SM 均衡为 74/74 时要求 `compute_sms > 74`，整卡 148 和双窗口 144 均满足。
 - **BF16 权重**。dGrad 复用前向权重。FC2 沿原 K 顺序读取两个行段，FC1 依次读取 gate 和 up 各自的两个半段。双 SM tile 为 256×256×64。
 - **FP8 权重**。前反向共享两个 die 上的普通行序分片和同一组 32×32 尺度。dGrad 按输出列分工，dW 由整卡计算。
 - **NVFP4 权重**。参数更新时同时生成 W 和 Wᵀ。Wᵀ 按 dGrad 的输出列分到两个 die，分界对齐 256 列，块 scale 与对应权重同域。JIT 按 Wᵀ 的常驻布局将 FC2、FC1 的分界列编入反向 kernel，同一布局跨 batch 复用。dGrad 用 128×256×128 双 SM tile 从对应域读取 Wᵀ。
 - **权重更新**。Megatron BF16 在绑定受支持的 staged optimizer 后，从 FP32 master 直接写双域权重。训练共用这份计算权重，对外导出时还原标准参数。SGLang 保留加载器使用的标准参数，在原有双域地址刷新推理副本。
 
-[EP8 单 kernel 反向亲和对照](benchmarks-sm100.md#双-die-亲和与完整-bwd-延迟) · [其他亲和实验](benchmarks-sm100.md#单机-ep8-双-die-亲和)
+[三种精度 128K 亲和对照](benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和) · [EP8 单 kernel 反向亲和对照](benchmarks-sm100.md#双-die-亲和与完整-bwd-延迟) · [其他亲和实验](benchmarks-sm100.md#单机-ep8-双-die-亲和)

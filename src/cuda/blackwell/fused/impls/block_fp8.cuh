@@ -45,10 +45,10 @@ template <class T> CUTLASS_DEVICE float4 read_quad(const T *p) {
 // Each octet of lanes reduces 32 values. Different octets quantize
 // independent channels (column layout) or channel groups (row layout).
 template <int Lanes>
-CUTLASS_DEVICE float group_scale(unsigned bits) {
+CUTLASS_DEVICE float group_scale(unsigned bits, unsigned active = ~0u) {
     CUTLASS_PRAGMA_UNROLL
     for (int offset = Lanes / 2; offset; offset /= 2)
-        bits = max(bits, __shfl_xor_sync(~0u, bits, offset, Lanes));
+        bits = max(bits, __shfl_xor_sync(active, bits, offset, Lanes));
     return quant_scale(bits);
 }
 
@@ -76,51 +76,62 @@ CUTLASS_DEVICE void store_columns32(Panel out, int m, int ch, int width, int gro
     }
 }
 
+// One rowwise FP8 packet per source token, with a 16-byte-aligned TMA payload.
+template <int H> constexpr int dy_row_bytes = H + ((H / 32 + 15) / 16) * 16;
+
+template <int H, int Threads>
+CUTLASS_DEVICE void stage_dy_rows(const Args &a, const Sizes &z, uint8_t *dst, int rows, int offset) {
+    for (int64_t j = int64_t(blockIdx.x) * Threads + threadIdx.x; j < int64_t(rows) * (H / 4);
+         j += gridDim.x * Threads) {
+        int row = j / (H / 4), c = j % (H / 4) * 4;
+        auto *p = a.source_dy + (row + offset) * z.dy_stride + c * z.dy_inner;
+        float4 v;
+        if (z.dy_inner == 1 && !(reinterpret_cast<uintptr_t>(p) & 7))
+            v = read_quad(p);
+        else
+            v = {float(p[0]), float(p[z.dy_inner]), float(p[2 * z.dy_inner]), float(p[3 * z.dy_inner])};
+        float sf = group_scale<8>(max4(v.x, v.y, v.z, v.w));
+        auto *packet = dst + int64_t(row) * dy_row_bytes<H>;
+        reinterpret_cast<uint32_t *>(packet)[c / 4] = pack4(v.x, v.y, v.z, v.w, sf);
+        if (!(threadIdx.x % 8))
+            packet[H + c / 32] = __float_as_uint(sf) >> 23;
+    }
+}
+
 template <int H, int Top>
-CUTLASS_DEVICE void pull_dy_panel(auto &s, const Args &a, const Sizes &z, int m, int ch, uint32_t *ready) {
-    int tid = threadIdx.x;
-    const int warp = tid / 32, lane = tid % 32;
-    // Pull original BF16 dY at the expert so both orientations have independent scales.
-    int64_t base = int64_t(m) * H + ch;
-    // The two 32-row TMA buffers fit inside the existing X-transpose scratch.
-    // Each barrier is used twice per panel and starts the next panel at phase zero.
-    auto start = [&](int group) {
-        if (tid < 32) {
-            int slot = max(0, a.orig[m * 128 + group * 32 + tid]);
-            auto *peer = reinterpret_cast<const BF *>(a.peer[slot / int(z.cap)]);
-            ptx::tma_load_1d(s.dy_rows[group % 2][tid], peer + int64_t(slot % z.cap / Top) * H + ch,
-                             &s.pull[group % 2], 256);
-        }
-        if (!tid)
-            s.pull[group % 2].arrive_and_expect_tx(32 * 256);
-    };
-    start(0);
-    for (int group = 0; group < 4; ++group) {
-        if (group + 1 < 4)
-            start(group + 1);
-        s.pull[group % 2].wait(group / 2);
-        auto &tile = s.dy_rows[group % 2];
-        for (int r = warp; r < 32; r += 4) {
-            int row = group * 32 + r;
-            auto *src = &tile[r][lane * 4];
-            if (a.orig[m * 128 + row] < 0)
-                *reinterpret_cast<uint2 *>(src) = {};
-            auto q = read_quad(src);
-            float sf = group_scale<8>(max4(q.x, q.y, q.z, q.w));
-            if (!(lane % 8))
-                a.dy.store_group(base, row, lane / 8, sf);
-            *reinterpret_cast<uint32_t *>(a.dy.data + int64_t(m * 128 + row) * H + ch + lane * 4) =
-                pack4(q.x, q.y, q.z, q.w, sf);
+CUTLASS_DEVICE void gather_dy_rows(auto &s, const Args &a, const Sizes &z, uint32_t *ready) {
+    constexpr int chunk = math::constexpr_gcd(H, 4096);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    unsigned phase = 0;
+    for (int m = blockIdx.x; m < z.blocks; m += gridDim.x) {
+        for (int r = warp; r < 128; r += 4) {
+            int row = m * 128 + r, slot = a.orig[row];
+            auto *dst = a.dy.data + int64_t(row) * H;
+            auto *packet = slot < 0 ? nullptr : a.peer[slot / z.cap] + (slot % z.cap / Top) * dy_row_bytes<H>;
+            if (!packet) {
+                for (int c = lane; c < H / 4; c += 32)
+                    reinterpret_cast<uint32_t *>(dst)[c] = 0;
+            } else if (!lane) {
+                auto *scratch = s.dispatch_rows + warp * chunk;
+                for (int c = 0; c < H; c += chunk) {
+                    comm::begin_pull<chunk>(scratch, packet + c, &s.pull[warp]);
+                    comm::finish_pull<chunk>(dst + c, scratch, &s.pull[warp], phase);
+                }
+            }
+            for (int k = lane; k < H / 128; k += 32) {
+                uint32_t word = 0x7f7f7f7fu;
+                if (packet)
+                    word = reinterpret_cast<const uint32_t *>(packet + H)[k];
+                a.dy.word(int64_t(m) * H + k * 128, r) = word;
+            }
         }
         ptx::fence_async_global();
         ptx::sync_aligned(128, 3);
-        if (!tid && group == 3)
-            ptx::red_add_rel(ready + m, 1u);
-        store_columns32<128>(a.dyt, m, ch, H, group, [&](int r, int c) { return read_quad(&tile[r][c]); });
-        cutlass::arch::fence_view_async_shared();
-        ptx::sync_aligned(128, 3);
+        if (!tid)
+            ptx::red_add_rel(ready + m, H / 128);
     }
 }
+
 // The dispatch ring is tiled by FWD M. Training also preserves the same rows in
 // canonical K128 panels so the backward operand layout is independent of FWD M.
 template <int H, int Top, int M, bool Save>
@@ -142,9 +153,7 @@ CUTLASS_DEVICE void pull_forward(auto &s, const Args &a, const Sizes &z, unsigne
         }
     }
     for (int k = lane; k < H / 128; k += 32) {
-        auto scales = reinterpret_cast<const float4 *>(peer + z.sf)[int64_t(token) * (H / 128) + k];
-        uint32_t word = (__float_as_uint(scales.x) >> 23) | ((__float_as_uint(scales.y) >> 23) << 8) |
-                        ((__float_as_uint(scales.z) >> 23) << 16) | ((__float_as_uint(scales.w) >> 23) << 24);
+        uint32_t word = reinterpret_cast<const uint32_t *>(peer + z.sf)[int64_t(token) * (H / 128) + k];
         auto ofs = (int64_t(sf_tile) * (H / 128) + k) * SF;
         a.x.word(ofs + tile_row / 128 * 128, tile_row % 128) = word;
         if constexpr (Save)
@@ -213,24 +222,29 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
     }
 }
 
-// One CTA owns each 128-token by 128-channel panel. Only the dW1 operand
-// loader waits on these counters; dGrad and dW2 may make progress independently.
+// Publish a transposed 128x128 panel for dW. Only dY needs to wait for incoming rows.
 template <int H, int Threads>
-CUTLASS_DEVICE void prepare_x_columns(PackedRows &rows, const Args &a, int blocks, uint32_t *ready) {
+CUTLASS_DEVICE void prepare_columns(PackedRows &rows, Panel src, Panel dst, int blocks, uint32_t *ready,
+                                    uint32_t *input = nullptr) {
     constexpr int barrier = Threads == 128 ? 3 : 4;
     const int tid = threadIdx.x % Threads;
     for (int t = blockIdx.x; t < blocks * (H / 128); t += gridDim.x) {
         int m = t / (H / 128), ch = t % (H / 128) * 128;
+        if (input) {
+            while (ptx::ld_acq(input + m) < H / 128) {
+            }
+            ptx::fence_async_global();
+        }
         if (tid < 128)
-            rows.scale[tid] = a.x.word(int64_t(m) * H + ch, tid);
+            rows.scale[tid] = src.word(int64_t(m) * H + ch, tid);
         for (int j = tid; j < 128 * 8; j += Threads) {
             int r = j / 8, c = j % 8 * 16;
             *reinterpret_cast<uint4 *>(rows.tile[PackedRows::physical(r)] + c) =
-                *reinterpret_cast<const uint4 *>(a.x.data + (int64_t(m) * 128 + r) * H + ch + c);
+                *reinterpret_cast<const uint4 *>(src.data + (int64_t(m) * 128 + r) * H + ch + c);
         }
         ptx::sync_aligned(Threads, barrier);
         for (int group = 0; group < 4; ++group)
-            store_columns32<Threads>(a.xt, m, ch, H, group, [&](int r, int c) {
+            store_columns32<Threads>(dst, m, ch, H, group, [&](int r, int c) {
                 r += group * 32;
                 auto q = read_quad(rows.tile[PackedRows::physical(r)] + c);
                 float sf = __uint_as_float(((rows.scale[r] >> (c / 32 * 8)) & 255u) << 23);
@@ -244,30 +258,35 @@ CUTLASS_DEVICE void prepare_x_columns(PackedRows &rows, const Args &a, int block
 }
 template <int I, int M>
 CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, int sf_tile, int n, int valid) {
-    int lane = threadIdx.x % 32, half = side() * 64;
+    // One octet writes 64 contiguous channels. Four lanes reduce each 32-channel scale.
+    const int worker = threadIdx.x - 256, lane = worker % 8, half = side() * 64;
     constexpr int SF = (M + 127) / 128 * 128;
-    for (int r = (threadIdx.x - 256) / 32; r < valid; r += 8) {
-        int c = lane * 2;
-        int interleaved = c / 8 * 16 + c % 8;
-        auto read_pair = [&](int col) {
-            return *reinterpret_cast<const __nv_bfloat162 *>(s.output + expert_output_offset<M>(r, col));
-        };
-        auto gate = read_pair(interleaved), up = read_pair(interleaved + 8);
+    for (int r = worker / 8; r < valid; r += 32) {
+        int c = lane * 8, interleaved = lane * 16;
+        uint4 gate = *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, interleaved));
+        uint4 up = *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, interleaved + 8));
         int64_t dst = (int64_t(row) + r) * (2 * I) + n + half + c;
         if (a.ab) {
-            *reinterpret_cast<__nv_bfloat162 *>(a.ab + dst) = gate;
-            *reinterpret_cast<__nv_bfloat162 *>(a.ab + dst + I) = up;
+            *reinterpret_cast<uint4 *>(a.ab + dst) = gate;
+            *reinterpret_cast<uint4 *>(a.ab + dst + I) = up;
         }
-        float g = a.gate[row + r];
-        auto u = swiglu(gate, up, {g, g}).weighted;
-        float sf = group_scale<16>(__float_as_uint(fmaxf(fabsf(u.x), fabsf(u.y))));
-        if (!(lane % 16))
+        float g = a.gate[row + r], amax = 0.f;
+        float2 values[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            values[j] = swiglu(reinterpret_cast<__nv_bfloat162 *>(&gate)[j],
+                               reinterpret_cast<__nv_bfloat162 *>(&up)[j], {g, g}).weighted;
+            amax = fmaxf(amax, fmaxf(fabsf(values[j].x), fabsf(values[j].y)));
+        }
+        float sf = group_scale<4>(__float_as_uint(amax), __activemask());
+        if (!(lane % 4))
             a.mid.store_group((int64_t(sf_tile) * (I / 128) + n / 128) * SF + r / 128 * 128,
                               r % 128, (half + c) / 32, sf);
-        float inv = __uint_as_float(0x7f000000 - __float_as_uint(sf));
         auto mid = a.mid.data + (int64_t(physical) + r) * I + n + half + c;
-        *reinterpret_cast<uint16_t *>(mid) =
-            __nv_cvt_float2_to_fp8x2({u.x * inv, u.y * inv}, __NV_SATFINITE, __NV_E4M3);
+        uint2 packed;
+        packed.x = pack4(values[0].x, values[0].y, values[1].x, values[1].y, sf);
+        packed.y = pack4(values[2].x, values[2].y, values[3].x, values[3].y, sf);
+        *reinterpret_cast<uint2 *>(mid) = packed;
     }
 }
 
@@ -340,11 +359,11 @@ template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m
 }
 
 template <int H, int I, int E, int Top, int World, bool Back, bool DWFloat, bool Affinity,
-          int SMs, int Ring, int M, bool Save>
+          int SMs, int Ring, int M, bool Save, int KTiles = 1, int Depth = 0>
 __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                                                            const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail) {
     extern __shared__ __align__(1024) uint8_t storage[];
-    using Tile = Storage<M, Back>;
+    using Tile = Storage<M, Back, KTiles, Depth>;
     constexpr int stages = Tile::stages;
     // Two M256 accumulators would consume all 512 TMEM columns, leaving none for scales.
     constexpr int accumulators = M == 256 ? 1 : 2;
@@ -356,22 +375,20 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     // The warmup, reservation, cluster task publication and dW tail are shared
     // with the BF16/NVFP4 pipeline. Only the operands and the epilogue differ.
     constexpr int first_width = Back ? I : 2 * I, first = (first_width + 255) / 256;
-    constexpr int unit = Affinity && first_width > 256 && H > 256 ? 512 : 256;
-    constexpr int n1 = (first_width + unit - 1) / unit * unit, n2 = (H + unit - 1) / unit * unit;
-    constexpr int domains = n1 % 512 == 0 && n2 % 512 == 0 ? 2 : 1;
+    constexpr sched::ScheduleColumns schedule(first_width, H, Affinity);
     layout::SymBuffer<World> sym{};
     sym.rank_idx = z.rank;
     sym.base = reinterpret_cast<int64_t>(a.peer[z.rank] + z.directory);
     for (int r = 0; r < World; ++r)
         sym.offsets[r] = a.peer[r] - a.peer[z.rank];
     layout::Workspace workspace(sym.get_base_ptr(), World, E * World, z.cap / Top, Top, 0);
-    sched::MegaMoEScheduler<M, 128, 128, n1, H, n2, Back ? 2 * I : I, E, SMs, World, 1, domains, false, false,
+    sched::MegaMoEScheduler<M, 128, 128, schedule.first, H, schedule.second, Back ? 2 * I : I, E, SMs, World, 1, schedule.domains, false, false,
                             0>
         scheduler(workspace, s.tasks_full, s.tasks_empty, s.tasks);
     if (tid < 4)
         s.pull[tid].init(1);
     if (tid < stages) {
-        s.full_barriers[tid].init(4);
+        s.full_barriers[tid].init(4 * KTiles);
         s.empty_barriers[tid].init(1);
     }
     if (tid < 2) {
@@ -414,27 +431,27 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         for (int j = blockIdx.x * blockDim.x + tid; j < 4 * blocks + 7; j += gridDim.x * blockDim.x)
             a.ready[j] = 0;
         comm::grid_sync<SMs, 1>(workspace, blockIdx.x, tid, [] { __syncthreads(); });
+#ifndef WEFT_USE_GIN
+        stage_dy_rows<H, 512>(a, z, a.peer[z.rank], z.tokens, 0);
+        __syncthreads();
+#endif
         if (warp < 4) {
-            io.dy = reinterpret_cast<const cutlass::bfloat16_t *>(a.source_dy);
-            io.dy_peers = io.peers;
-            io.dy_stride = z.dy_stride;
-            io.dy_inner = z.dy_inner;
             BackwardComm<World, SMs> comm(io, z.directory);
-            comm.template dispatch_dy<H>(rail);
+#ifdef WEFT_USE_GIN
+            dispatch_gradient<SMs>(rail, dy_row_bytes<H>, comm, [&](const BackwardWindow &w, uint8_t *dst, int offset) {
+                stage_dy_rows<H, 128>(a, z, dst, w.rows, offset);
+            });
+#else
+            comm.template sync<61>();
+#endif
         }
     }
     if (warp < 4) {
         if constexpr (!Back) {
             dispatch<H, I, E, Top, World, SMs, Ring, M, Save>(a, z, scheduler, s, sym, pulled, first_empty);
         } else {
-            for (int t = blockIdx.x; t < blocks * pull_tasks; t += gridDim.x) {
-                int m = t / pull_tasks;
-                pull_dy_panel<H, Top>(s, a, z, m, t % pull_tasks * 128, pulled);
-                ptx::fence_async_global();
-                ptx::sync_aligned(128, 3);
-                if (!tid)
-                    ptx::red_add_rel(columns + m, 1u);
-            }
+            gather_dy_rows<H, Top>(s, a, z, pulled);
+            prepare_columns<H, 128>(s.dy, a.dy, a.dyt, blocks, columns, pulled);
         }
     }
     if constexpr (Back) {
@@ -442,9 +459,9 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         // start that epilogue immediately and reuse the dY scratch after pull.
         if constexpr (2 * I < H) {
             if (warp >= 8)
-                prepare_x_columns<H, 256>(s.x_rows, a, blocks, x_columns);
+                prepare_columns<H, 256>(s.x_rows, a.x, a.xt, blocks, x_columns);
         } else if (warp < 4) {
-            prepare_x_columns<H, 128>(s.dy, a, blocks, x_columns);
+            prepare_columns<H, 128>(s.dy, a.x, a.xt, blocks, x_columns);
         }
     }
     auto load_task = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
@@ -500,9 +517,18 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     ptx::fence_async_global();
                 }
             }
-            s.empty_barriers[stage].wait(phase ^ 1);
-            load<Back, H, I>(s, maps, a, task, k, stage, warp == 5, data_row, sf_tile);
+            unsigned part = b % KTiles;
+            if (!part)
+                s.empty_barriers[stage].wait(phase ^ 1);
+            load<Back, H, I>(s, maps, a, task, k, stage * KTiles + part, warp == 5, data_row, sf_tile);
             __syncwarp();
+            if constexpr (KTiles == 2) {
+                if (!part && b + 1 < task.shape_k / 128)
+                    continue;
+                // An expert with an odd number of K128 panels has a one-atom tail.
+                if (!part && threadIdx.x % 32 == 0)
+                    s.full_barriers[stage].arrive(0u);
+            }
             if (++stage == stages) {
                 stage = 0;
                 phase ^= 1;

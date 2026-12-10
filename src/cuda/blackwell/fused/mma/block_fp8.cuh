@@ -35,15 +35,19 @@ template <int M> struct EpilogueTile<M, true> {
     alignas(1024) cutlass::bfloat16_t output[M * 128];
 };
 
-template <int M, bool Back>
+template <int M, bool Back, int KTiles = 1, int Depth = 0>
 struct alignas(1024) Storage : EpilogueTile<M, Back> {
+    static constexpr int k_tiles = KTiles;
+    static_assert(KTiles == 1 || KTiles == 2);
     static constexpr int rows = M, sf_rows = (M + 127) / 128 * 128;
     // Reserve shared storage for dispatch and the epilogue before sizing the K pipeline.
     static constexpr int stage_bytes = (M / 2 + 128) * 128 + (sf_rows + 128) * 4 + 16;
-    static constexpr int stages =
+    static constexpr int default_slots =
         Back ? 4 : math::constexpr_min(8, (229376 - 24 * 1024 - M * 128 * 2) / stage_bytes);
-    alignas(1024) uint8_t smem_a[stages][M / 2 * 128], smem_b[stages][128 * 128];
-    alignas(16) uint32_t smem_sfa[stages][sf_rows], smem_sfb[stages][128];
+    static constexpr int stages = Depth ? Depth : default_slots / KTiles;
+    static constexpr int slots = stages * KTiles;
+    alignas(1024) uint8_t smem_a[slots][M / 2 * 128], smem_b[slots][128 * 128];
+    alignas(16) uint32_t smem_sfa[slots][sf_rows], smem_sfb[slots][128];
     Barrier full_barriers[stages], empty_barriers[stages], tmem_full_barriers[2], tmem_empty_barriers[2];
     Barrier pull[4], tasks_full[2], tasks_empty[2], returned;
     sched::TaskInfo tasks[2];
@@ -52,7 +56,6 @@ struct alignas(1024) Storage : EpilogueTile<M, Back> {
         unsigned counts[2048];
         uint8_t dispatch_rows[4 * 4096];
         PackedRows dy;
-        BF dy_rows[Back ? 2 : 1][32][136];
     };
 };
 
@@ -62,11 +65,7 @@ CUTLASS_DEVICE int side() {
 
 struct Matrix {
     const uint8_t *hi;
-    const float *scale;
     int height, width, expert, span;
-    CUTLASS_DEVICE float sf(int row, int col) const {
-        return scale[(int64_t(expert) * (height / 32) + row / 32) * (width / 32) + col / 32];
-    }
 };
 
 template <bool Back, int H, int I>
@@ -78,9 +77,9 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
          dw2 = t.block_phase == sched::BlockPhase::Weight2;
     bool dw = t.is_wgrad(), pair = !Back && first;
     bool fc1 = dw ? !dw2 : Back != first;
-    Matrix w = fc1 ? Matrix{a.hi1, a.sw1, 2 * I, H, int(t.local_expert_idx), I / 2}
-                   : Matrix{a.hi2, a.sw2, H, I, int(t.local_expert_idx), H / 2};
-    auto *bar = &s.full_barriers[stage];
+    Matrix w = fc1 ? Matrix{a.hi1, 2 * I, H, int(t.local_expert_idx), I / 2}
+                   : Matrix{a.hi2, H, I, int(t.local_expert_idx), H / 2};
+    auto *bar = &s.full_barriers[stage / Tile::k_tiles];
     int lane = threadIdx.x % 32, peer = side(), n = (t.n_cluster_idx * 2 + peer) * 128;
     if (pair)
         n = t.n_cluster_idx * 128;
@@ -88,29 +87,18 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
         n = 0;
     if (weight) {
         auto *wm = dw ? (dw2 ? &maps.ut : &maps.xt) : fc1 ? maps.w1 : maps.w2;
-        if (!dw) {
-            // A logical 128x128 tile has sixteen E8M0 exponents. Each quad
-            // packs a word for one output group, then the warp fans out those
-            // words in UTCCP row order. FC1 interleaves gate/up in groups of 8.
-            int group = (lane / 4) % 4;
-            int channel = pair ? n + peer * 64 + (group % 2) * 32 + (group / 2) * I : n + group * 32;
-            int kc = k * 128 + (lane % 4) * 32;
-            float sf = Back ? w.sf(kc, channel) : w.sf(channel, kc);
-            uint32_t word = (__float_as_uint(sf) >> 23) << (8 * (lane % 4));
-            word |= __shfl_xor_sync(~0u, word, 1);
-            word |= __shfl_xor_sync(~0u, word, 2);
-            uint4 words;
-            CUTLASS_PRAGMA_UNROLL
-            for (int q = 0; q < 4; ++q) {
-                int g = pair ? q / 2 + ((lane & 8) ? 2 : 0) : q;
-                reinterpret_cast<uint32_t *>(&words)[q] = __shfl_sync(~0u, word, g * 4);
-            }
-            *reinterpret_cast<uint4 *>(s.smem_sfb[stage] + lane * 4) = words;
-            cutlass::arch::fence_view_async_shared();
-        }
-        __syncwarp();
         if (lane)
             return;
+        if (!dw) {
+            int width = Back ? w.height : w.width, height = Back ? w.width : w.height;
+            int tile = pair ? t.n_cluster_idx * 2 + peer : n / 128;
+            int index = (w.expert * (height / 128) + tile) * (width / 128) + k;
+            auto *scale = fc1 ? &maps.w1_sf : &maps.w2_sf;
+            if (pair)
+                tma::copy_nd<4, 32, 0, uint32_t, 5>(scale, bar, s.smem_sfb[stage], 2, 0, 0, 0, 0, index);
+            else
+                tma::copy_nd<4, 32, 0, uint32_t, 3>(scale, bar, s.smem_sfb[stage], 2, 0, 0, index);
+        }
         int width = dw2 ? I : H;
         if (dw && n >= width)
             n = 0;
@@ -129,8 +117,16 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
                     int domain = 0;
                     if (!dw) {
                         if (w.hi) {
-                            domain = (r / w.span) % 2;
-                            r = w.expert * (w.height / 2) + r / (2 * w.span) * w.span + r % w.span;
+                            if (fc1) {
+                                // Each die stores its gate rows followed by its up rows.
+                                const bool up = r >= I;
+                                const int channel = r - up * I;
+                                domain = channel >= I / 2;
+                                r = w.expert * I + (up - domain) * (I / 2) + channel;
+                            } else {
+                                domain = r >= H / 2;
+                                r += (w.expert - domain) * (H / 2);
+                            }
                         } else
                             r += w.expert * w.height;
                     }
@@ -150,7 +146,7 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
             tma::copy<128, 1, 0>(dw2 ? &maps.ut_sf : &maps.xt_sf, bar, s.smem_sfb[stage], 0,
                                  k * (width / 128) + n / 128, 2);
         if (!peer)
-            bar->arrive_and_expect_tx(2 * (128 * 128 + 512 * int(dw)));
+            bar->arrive_and_expect_tx(2 * (128 * 128 + 512));
         else
             bar->arrive(0u);
     } else if (!lane) {

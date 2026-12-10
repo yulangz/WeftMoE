@@ -50,7 +50,7 @@ AReaL 的 GPU-staged AdamW/Muon 接入需要配套的
 [AReaL 接入改动](https://github.com/areal-project/AReaL/pull/1890)，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
 当前支持 expert DP=1、ETP=1：routed expert 的 BF16 GPU storage 释放，不保留 CPU BF16 副本；
 Parameter 对象、DDP hooks 和 FP32 梯度 buffer 保留。每次更新直接在 optimizer compute stream
-将 FP32 master 量化为 W/Wᵀ，跳过 BF16 写回，所有 micro-batch 和重算复用。
+从 FP32 master 生成计算权重，跳过 BF16 写回，所有 micro-batch 和重算复用。SM90 FP8 保存 W 和 Wᵀ，SM103 FP8 共用 W，并为前反向分别打包尺度。
 AdamW 要求开启 distributed optimizer 和 precision-aware optimizer。其 staging 分块保持
 专家矩阵完整，单个矩阵必须能装入一个 staging slot；量化直接消费更新后的 GPU master，
 不会再搬运一次 CPU master。仅含本地专家的 DDP 参数 buffer 整块释放，并跳过 expert DP=1

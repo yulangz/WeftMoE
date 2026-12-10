@@ -246,10 +246,11 @@ class PreparedFP8Weights:
     _tensor_versions: tuple[int, ...] = field(repr=False)
     _sources: tuple = field(default=(), repr=False, compare=False)
     _cache_key: int = field(default=0, repr=False, compare=False)
+    _mma_scales: tuple = field(default=(), repr=False, compare=False)
 
     def _tensors(self):
         return tuple(t for w in (self.w1, self.w2, self.w1_t, self.w2_t)
-                     if w is not None for t in w.tensors())
+                     if w is not None for t in w.tensors()) + self._mma_scales
 
     def _validate_version(self, *, training: bool = False):
         if tuple(t._version for t in self._tensors()) != self._tensor_versions:
@@ -281,14 +282,22 @@ class PreparedFP8Weights:
                 raise RuntimeError("FP8 cache is stale after a parameter update; prepare new weights")
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def _seal_weights(weights, version, sources=(), *, cache_key=0):
-    """Publish an already-written weight version without copying its tensors."""
+    """Publish the weight version and its device-specific scale descriptors."""
     with torch.cuda.device(weights[0].scales.device):
+        mma_scales = ()
+        if torch.cuda.get_device_capability(weights[0].scales.device) == (10, 3):
+            from .blackwell_fp8 import pack_weight_scales
+            w1, w2 = weights[:2]
+            mma_scales = (pack_weight_scales(w1.scales, gate=True), pack_weight_scales(w2.scales),
+                          pack_weight_scales(w1.scales.mT), pack_weight_scales(w2.scales.mT))
         event = torch.cuda.Event()
         event.record()
-    tensors = tuple(t for w in weights if w is not None for t in w.tensors())
+    tensors = tuple(t for w in weights if w is not None for t in w.tensors()) + mma_scales
     return PreparedFP8Weights(*weights, version, event,
-                              tuple(t._version for t in tensors), tuple(sources), cache_key)
+                              tuple(t._version for t in tensors), tuple(sources), cache_key, mma_scales)
 
 
 @torch.inference_mode(False)

@@ -47,7 +47,7 @@ struct Workspace {
     bool fp4;
     int64_t bytes;
     std::array<Ptr, 8> offsets;
-    Workspace(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool fp4, int decode_m)
+    Workspace(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool fp4, int decode_m, bool affinity = false)
         : ranks(ranks), experts(experts), capacity(align_up(cap, decode_m ? 16 : layout::kLCMCandidateBlockM)), topk(topk), h(h),
           i(i), fp4(fp4) {
         if (decode_m) {
@@ -65,7 +65,7 @@ struct Workspace {
         } else {
             for (int m : layout::kCandidateBlockM) {
                 int blocks = math::ceil_div(capacity * ranks * topk, m) + experts / ranks;
-                ring = std::max(ring, m * sched::get_num_max_live_pool_blocks(blocks, sms, h, i));
+                ring = std::max(ring, m * sched::get_num_max_live_pool_blocks(blocks, sms, h, i, affinity));
             }
             ring = align_up(ring, layout::kLCMCandidateBlockM);
         }
@@ -402,6 +402,19 @@ struct Kernel {
                                                 sf(p.dyt, h, panels),
                                                 sf(p.ut, i, panels),
                                                 sf(p.dat, 2 * i, panels)};
+        // A 2-CTA UTCCP consumes 32 lane vectors. Broadcast the resident
+        // exponent words with zero-stride dimensions in the TMA descriptor.
+        auto weight_sf = [&](Ptr ptr, bool gate) -> CUtensorMap {
+            if (!ptr) return {};
+            cuuint64_t tiles = uint64_t(e) * (h / 128) * (i / 128) * (gate ? 2 : 1);
+            if (gate && !back)
+                return tensor_map(ptr, CU_TENSOR_MAP_DATA_TYPE_UINT32, {4, 8, 2, 2, tiles},
+                                  {0, 16, 0, 32}, {4, 8, 2, 2, 1}, 0);
+            return tensor_map(ptr, CU_TENSOR_MAP_DATA_TYPE_UINT32, {4, 32, tiles},
+                              {0, 16}, {4, 32, 1}, 0);
+        };
+        maps.w1_sf = weight_sf(Ptr(p.sw1), true);
+        maps.w2_sf = weight_sf(Ptr(p.sw2), false);
         if (back && !z.dw_float) {
             maps.dw1 = gradient_output(Ptr(p.dw1), h, uint64_t(e) * 2 * i);
             maps.dw2 = gradient_output(Ptr(p.dw2), i, uint64_t(e) * h);
@@ -432,11 +445,13 @@ struct Kernel {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     using namespace weftmoe::sm100;
 
-    mod.def("live_pool_blocks", &sched::get_num_max_live_pool_blocks);
+    mod.def("live_pool_blocks", &sched::get_num_max_live_pool_blocks, py::arg("blocks"), py::arg("sms"),
+            py::arg("hidden"), py::arg("intermediate"), py::arg("affinity") = false);
     mod.attr("dispatch_signal_bytes") = offsetof(layout::MegaMoESignals, l1_full_count);
     mod.attr("signal_bytes") = sizeof(layout::MegaMoESignals);
     py::class_<Workspace>(mod, "Workspace")
         .def(py::init<int, int, int, int, int, int, int, bool, int>())
+        .def(py::init<int, int, int, int, int, int, int, bool, int, bool>())
         .def_readonly("capacity", &Workspace::capacity)
         .def_readonly("ring", &Workspace::ring)
         .def_readonly("sf_ring", &Workspace::sf_ring)

@@ -67,10 +67,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     using Element = std::conditional_t<FP4, uint8_t, cutlass::bfloat16_t>;
     constexpr uint32_t bytes_k = FP4 ? K / 2 : K;
     // For odd cluster counts the scheduler skips the unused tail ticket.
-    constexpr int unit = Affinity && I > 256 && N > 256 ? 512 : 256;
-    constexpr uint32_t padded_n = (N + unit - 1) / unit * unit;
-    constexpr uint32_t first_n = (I + unit - 1) / unit * unit;
-    constexpr int domains = padded_n % 512 == 0 && first_n % 512 == 0 ? 2 : 1;
+    constexpr sched::ScheduleColumns columns(I, N, Affinity);
     constexpr int fc2_ready_count = (I + 255) / 256 * 2;
     constexpr int tmem_cols = ExpertTile<FP4, M, K>::tmem_cols;
     static_assert(!FP4 || M == 128);
@@ -161,7 +158,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     ptx::fence_async_global();
 
     layout::Workspace unused{};
-    sched::MegaMoEScheduler<M, 128, K, first_n, N, padded_n, 2 * I, Experts, SMs, 1, 1, domains, false, false, 0>
+    sched::MegaMoEScheduler<M, 128, K, columns.first, N, columns.second, 2 * I, Experts, SMs, 1, 1, columns.domains, false, false, 0>
         scheduler(unused, s.task_full, s.task_empty, s.tasks);
     const int loader = warp - compute_warp;
     auto load = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {

@@ -79,10 +79,8 @@ routed_nvfp4(void* y,
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    // Use one domain when clusters cannot split evenly across device locality domains
-    constexpr uint32_t kNumLocalityDomains =
-        L1_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 and
-        L2_SHAPE_N % (BLOCK_N * 2 * kNumDeviceLocalityDomains) == 0 ? kNumDeviceLocalityDomains : 1;
+    static_assert(BLOCK_N == 128);
+    constexpr sched::ScheduleColumns columns(L1_SHAPE_N, L2_SHAPE_N, kDieAffinity);
 
     // Template checks
     WEFT_STATIC_ASSERT(kNumDispatchThreads % 128 == 0, "Invalid number of dispatch threads");
@@ -274,11 +272,11 @@ routed_nvfp4(void* y,
         uint64_t(kDecodeCapacity) * kNumRanks * kNumTopk + kNumExpertsPerRank * (BLOCK_M - 1));
     auto scheduler = sched::MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
-        L1_SHAPE_N, L1_SHAPE_K,
-        L2_SHAPE_N, L2_SHAPE_K,
+        columns.first, L1_SHAPE_K,
+        columns.second, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, kNumLocalityDomains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
+        kNumRingBlocks, columns.domains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -675,7 +673,7 @@ routed_nvfp4(void* y,
 
         // Do mainloop by the leader CTA
         if (!kStaticRaster && is_leader_cta)
-            scheduler.mainloop(sm_locality_domains);
+            scheduler.template mainloop<L1_SHAPE_N, L2_SHAPE_N>(sm_locality_domains);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();

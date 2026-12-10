@@ -3,6 +3,7 @@
 Run with WEFTMOE_TENSOR_EXTENSION pointing at a freshly built tensor adapter.
 """
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -34,6 +35,13 @@ def test_stable_source_ordinals(slots, experts):
 
 def weight_block():
     return 32 if torch.cuda.get_device_capability() == (10, 3) else 128
+
+
+def test_sm103_fp8_tile_m():
+    from weftmoe.blackwell_fp8 import BlockFP8Runtime
+
+    runtime = SimpleNamespace(world=8, experts=256, k=8)
+    assert [BlockFP8Runtime.tile_m(runtime, n) for n in (0, 1023, 1024, 131072)] == [16, 192, 256, 256]
 
 
 def quant_reference(x, block_rows, transpose):
@@ -214,7 +222,9 @@ def test_weight_preparation_and_versions():
     if torch.cuda.get_device_capability() == (10, 3):
         assert original.w1_t is original.w2_t is None
         stored = sum(t.nbytes for t in original._tensors())
-        assert stored == sum(w.numel() + 4 * (w.numel() // (32 * 32)) for w in (w1, w2))
+        # Canonical FP32 scale plus one packed exponent per direction.
+        assert stored == sum(w.numel() + count * (w.numel() // (32 * 32))
+                             for w, count in ((w1, 7), (w2, 6)))
     else:
         torch.testing.assert_close(original.w1_t.dequantize(), original.w1.dequantize().mT, rtol=0, atol=0)
     # An imported checkpoint may use general FP32 dequantization scales.

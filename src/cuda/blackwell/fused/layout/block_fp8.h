@@ -19,9 +19,9 @@ struct Panel {
 template <class BFloat> struct Arguments {
     Panel x;
     uint8_t *w1, *hi1;
-    float *sw1;
+    uint32_t *sw1;
     uint8_t *w2, *hi2;
-    float *sw2;
+    uint32_t *sw2;
     float *gate;
     BFloat *ab;
     Panel mid;
@@ -46,6 +46,6 @@ struct Sizes {
 };
 template <class Map> struct TensorMaps {
     Map first, second, w1[2], w2[2], xt, dyt, ut, dat;
-    Map first_sf, second_sf, xt_sf, dyt_sf, ut_sf, dat_sf, dw1, dw2;
+    Map first_sf, second_sf, xt_sf, dyt_sf, ut_sf, dat_sf, dw1, dw2, w1_sf, w2_sf;
 };
 } // namespace weftmoe::sm100::block_fp8

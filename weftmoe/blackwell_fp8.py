@@ -6,6 +6,10 @@ and the BF16 gate/up values needed to reproduce the forward SwiGLU.
 """
 
 from functools import cache
+import json
+import os
+from pathlib import Path
+from typing import NamedTuple
 import weakref
 
 import torch
@@ -13,6 +17,7 @@ import triton
 import triton.language as tl
 
 from .blackwell_backward import Tape, checkpoint_routes
+from .blackwell_locality import weight_row_ptr
 
 
 @triton.jit
@@ -28,6 +33,39 @@ def _scale(amax_bits):
     return tl.where(finite, scale, float("nan")), tl.where(finite, inverse, float("nan"))
 
 
+def pack_weight_scales(scales, *, gate=False):
+    """Four K32 exponents per word, four N32 words per MMA tile."""
+    e, n, k = scales.shape
+    exponents = (scales.contiguous().view(torch.int32) >> 23).to(torch.uint8)
+    if gate:
+        # Each CTA loads two gate and two up groups for the same 64 channels.
+        exponents = exponents.reshape(e, 2, n // 4, 2, k).transpose(1, 2)
+    words = exponents.reshape(e, n // 4, 4, k // 4, 4).transpose(2, 3).contiguous().view(torch.int32)
+    # Gate and up share a CTA. TMA broadcasts their two distinct lane vectors.
+    return words.repeat_interleave(2, dim=3) if gate else words
+
+
+@triton.jit
+def _stage_rows(X, Q, S, XS, N: tl.constexpr, ROWS, RS, CS, EXTERNAL: tl.constexpr,
+                R: tl.constexpr, C: tl.constexpr):
+    r = tl.program_id(0) * R + tl.arange(0, R)
+    c = tl.program_id(1) * C + tl.arange(0, C)
+    mask = (r[:, None] < ROWS) & (c[None, :] < N)
+    x = tl.load(X + r[:, None].to(tl.int64) * RS + c[None, :] * CS, mask, 0)
+    g = tl.program_id(1) * (C // 32) + tl.arange(0, C // 32)
+    if EXTERNAL:
+        sf = tl.load(XS + r[:, None].to(tl.int64) * (N // EXTERNAL) + g[None, :] // (EXTERNAL // 32),
+                     (r[:, None] < ROWS) & (g[None, :] < N // 32), 1.)
+        q = x
+    else:
+        v = x.to(tl.float32).reshape(R, C // 32, 32)
+        sf, inv = _scale(tl.max(v.to(tl.uint32, bitcast=True) & 0x7fffffff, 2))
+        q = (v * inv[:, :, None]).reshape(R, C)
+    tl.store(Q + r[:, None].to(tl.int64) * N + c[None, :], q, mask)
+    tl.store(S + r[:, None].to(tl.int64) * (N // 32) + g[None, :],
+             sf.to(tl.uint32, bitcast=True) >> 23, (r[:, None] < ROWS) & (g[None, :] < N // 32))
+
+
 @triton.jit
 def _import_weight_blocks(Lo, Hi, S, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, GATE: tl.constexpr):
     m, k, e = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -38,7 +76,7 @@ def _import_weight_blocks(Lo, Hi, S, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, 
     scale = (tl.maximum(1, tl.minimum(254, exponent)) << 23).to(tl.float32, bitcast=True)
     if sf != scale:
         ratio = tl.div_rn(sf, scale)
-        rows = _weight_rows(Lo, Hi, e, m * 32 + tl.arange(0, 32), WIDTH, HEIGHT, GATE)
+        rows = weight_row_ptr(Lo, Hi, e, m * 32 + tl.arange(0, 32), WIDTH, HEIGHT, GATE)
         tile = rows[:, None] + (k * 32 + tl.arange(0, 32))[None, :]
         q = tl.load(tile).to(tl.float32)
         tl.store(tile, q * ratio)
@@ -92,7 +130,7 @@ def _quant(
     if High is None:
         dst = Q + (batch * m + r) * tl.cdiv(n, 128) * 128
     else:
-        dst = _weight_rows(Q, High, batch, r, N, LOCAL_N, GATE)
+        dst = weight_row_ptr(Q, High, batch, r, N, LOCAL_N, GATE)
     tl.store(dst[:, None] + c[None, :], scaled, r[:, None] < m)
 
 
@@ -104,8 +142,6 @@ def quantize_into(x, result, transpose=False):
     group = result.block_cols
     from .fp8 import LocalFP8Weight
 
-    if n % 128 and triton.cdiv(n, group) * group < result.data.size(-1):
-        result.data[..., triton.cdiv(n, group) * group:].zero_()
     lo, hi = result.halves if isinstance(result, LocalFP8Weight) else (result.data, None)
     _quant[(triton.cdiv(m, rows), triton.cdiv(n, group), x.numel() // (m * n))](
         x,
@@ -122,6 +158,8 @@ def quantize_into(x, result, transpose=False):
         rows,
         enable_fp_fusion=False,
     )
+    if n % 128:
+        result.data[..., n:].zero_()
 
 
 @triton.jit
@@ -164,23 +202,25 @@ def diagnostic_gemm(a, b, out, accumulate):
         )
 
 
-@triton.jit
-def _weight_rows(lo, hi, e, rows, width: tl.constexpr, height: tl.constexpr, gate: tl.constexpr):
-    if hi is None:
-        return lo + (e.to(tl.int64) * height + rows) * width
-    else:
-        span: tl.constexpr = height // (4 if gate else 2)
-        side = (rows // span) % 2
-        local_row = rows // (2 * span) * span + rows % span
-        return tl.where(side == 0, lo, hi) + (e.to(tl.int64) * (height // 2) + local_row) * width
+class TrainingTile(NamedTuple):
+    m: int = 0
+    forward_k: int = 128
+    backward_k: int = 128
+    backward_stages: int = 4
+
+
+def training_profile_path():
+    from .tuning import cache_root
+
+    return Path(os.environ.get("WEFTMOE_SM103_FP8_PROFILE") or cache_root() / "sm103-fp8-training.json")
 
 
 @cache
-def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False):
+def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False, k=128, depth=0):
     from .blackwell_cutlass import _compile
 
     spec = ",".join(
-        str(int(v)) for v in (h, i, experts, top, world, back, dw_float, affinity, sms, ring, m, save)
+        str(int(v)) for v in (h, i, experts, top, world, back, dw_float, affinity, sms, ring, m, save, k // 128, depth)
     )
     code = (
         '#include "fused/impls/block_fp8.cuh"\n'
@@ -188,7 +228,7 @@ def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affi
     )
     if back:
         code += ('\nextern "C" __device__ __constant__ int weft_shared_bytes = '
-                 'sizeof(weftmoe::sm100::block_fp8::Storage<128, true>);')
+                 f'sizeof(weftmoe::sm100::block_fp8::Storage<128, true, {k // 128}, {depth}>);')
     return _compile(code, device, 0 if back else 229376, sms, gin=gin)
 
 
@@ -221,11 +261,11 @@ class BlockFP8Runtime:
         # Match the routing alignment across ranks, including ranks with zero local tokens.
         from .blackwell_cutlass import FORWARD_TILES, native
 
-        max_blocks = {m: triton.cdiv(self.world * slots, m) + self.owned for m in FORWARD_TILES}
+        max_blocks = {m: triton.cdiv(self.world * slots, m) + self.owned for m in (*FORWARD_TILES, 256)}
         if any(blocks * m >= 2**31 for m, blocks in max_blocks.items()):
             raise ValueError("FP8 routing indices exceed int32 range")
         self.sf = self.cap * hidden
-        self.g = self.cap * (2 * hidden if training else hidden + hidden // 32 * 4)
+        self.g = self.cap * (hidden + triton.cdiv(hidden // 32, 16) * 16)
         self.route_offset = self.g + slots * 4
         self.out = triton.cdiv(self.route_offset + slots * 4, 128) * 128
         self.dg = self.out + slots * hidden * 2
@@ -233,16 +273,26 @@ class BlockFP8Runtime:
         allocator = symm if self.world > 1 else torch
         self.return_end = self.dg + slots * 4
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
-        unit = 512 if die_affinity and 2 * intermediate > 256 and hidden > 256 else 256
         self.rings = {
-            m: native().live_pool_blocks(
-                blocks,
-                self.sms,
-                triton.cdiv(hidden, unit) * unit,
-                triton.cdiv(2 * intermediate, unit) * unit // 2,
-            )
+            m: native().live_pool_blocks(blocks, self.sms, hidden, intermediate, die_affinity)
             for m, blocks in max_blocks.items()
         }
+        self.training_profile = {}
+        if training and self.local_return:
+            from .blackwell_cutlass import sm103_key, _toolchain
+
+            shape = sm103_key(self.sms, self.world, experts, hidden, intermediate, top_k, "fp8")
+            self.profile_key = f"{shape}-aff{int(die_affinity)}-{_toolchain()[3]}"
+            path = training_profile_path()
+            if path.exists():
+                for rows, values in json.loads(path.read_text()).get(self.profile_key, {}).items():
+                    config = TrainingTile(**values)
+                    if (any(type(v) is not int for v in config)
+                            or config.m not in self.rings or config.forward_k not in (128, 256)
+                            or config.backward_k not in (128, 256) or config.backward_stages < 2
+                            or config.backward_stages * (config.backward_k // 128) > 5):
+                        raise ValueError(f"Invalid SM103 FP8 training profile entry: {values}")
+                    self.training_profile[int(rows)] = config
         self.control_bytes = native().dispatch_signal_bytes
         self.directory = triton.cdiv(self.return_end, 128) * 128
         directory_bytes = native().signal_bytes + experts * slots * 4
@@ -267,19 +317,20 @@ class BlockFP8Runtime:
         data = x.data if isinstance(x, FP8Tensor) else x
         n, h = data.shape
         q = self.buffer[: n * h].view(torch.float8_e4m3fn).view(n, h)
-        sf = self.buffer[self.sf : self.sf + n * (h // 32) * 4].view(torch.float32).view(n, h // 32)
-        if isinstance(x, FP8Tensor):
-            q.copy_(x.data)
-            if x.block_cols == 128:
-                sf.view(n, h // 128, 4).copy_(x.scales.unsqueeze(-1))
-            else:
-                sf.copy_(x.scales)
-        else:
-            quantize_into(data, FP8Tensor(q, sf, (n, h)))
+        sf = self.buffer[self.sf : self.sf + n * (h // 32)]
+        if n:
+            external = isinstance(x, FP8Tensor)
+            _stage_rows[(triton.cdiv(n, 8), triton.cdiv(h, 256))](
+                data.view(torch.uint8) if external else data, q.view(torch.uint8) if external else q,
+                sf, x.scales if external else None,
+                h, n, *data.stride(), x.block_cols if external else 0, 8, 256,
+            )
 
     def tile_m(self, rows):
         from .blackwell_cutlass import tile_m
 
+        if rows * self.world * self.k >= 256 * self.experts:
+            return 256
         return tile_m(self.world, self.experts, rows, self.k)
 
     def panels(self, rows, width, *, columns=False, sf_rows=None):
@@ -307,7 +358,9 @@ class BlockFP8Runtime:
         bounds=None,
         m=128,
         saved_x_sf=None,
-        derivative=None, windows=(),
+        derivative=None,
+        windows=(),
+        tuning=TrainingTile(),
     ):
         back = grad_dtype is not None
         if back:
@@ -338,16 +391,15 @@ class BlockFP8Runtime:
             partial = torch.empty((blocks * 128, self.i // 128), dtype=torch.float32, device=q.device)
             dw1 = torch.empty(weights.w1.shape, dtype=grad_dtype, device=q.device)
             dw2 = torch.empty(weights.w2.shape, dtype=grad_dtype, device=q.device)
-        source = derivative
-        tokens = len(source) if back else len(routes)
+        tokens = len(derivative) if back else len(routes)
 
-        def spans(w):
+        def spans(w, index):
             from .fp8 import LocalFP8Weight
 
             if isinstance(w, LocalFP8Weight) != self.die_affinity:
                 raise ValueError("Prepared FP8 weight placement differs from the runtime")
             lo, hi = w.halves if self.die_affinity else (w.data, None)
-            return lo, hi, w.scales
+            return lo, hi, weights._mma_scales[index + 2 * back]
 
         y = torch.empty((tokens, self.h), device=q.device, dtype=torch.bfloat16) if back or self.local_return else None
         dg = torch.empty((tokens, self.k), device=q.device, dtype=torch.float32) if back else None
@@ -367,12 +419,14 @@ class BlockFP8Runtime:
                 m,
                 bounds is not None,
                 bool(windows),
+                tuning.backward_k if back else tuning.forward_k,
+                tuning.backward_stages if back else 0,
             )
             buffers = (
                 q,
                 sf,
-                *spans(weights.w1),
-                *spans(weights.w2),
+                *spans(weights.w1, 0),
+                *spans(weights.w2, 1),
                 gate,
                 ab,
                 mid,
@@ -400,7 +454,8 @@ class BlockFP8Runtime:
                 y,
                 dg,
                 bounds,
-                source, saved_x_sf,
+                derivative,
+                saved_x_sf,
             )
             sizes = [
                 self.cap * self.k,
@@ -416,7 +471,7 @@ class BlockFP8Runtime:
                 m,
                 sf_blocks,
                 int(grad_dtype == torch.float32),
-                *(source.stride() if back else (0, 0)),
+                *(derivative.stride() if back else (0, 0)),
             ]
             kernel.block_fp8(
                 [x.data_ptr() if x is not None else 0 for x in buffers],
@@ -466,7 +521,8 @@ class BlockFP8Runtime:
         else:
             staged_gates.copy_(gates)
             staged_routes = routes
-        m = self.tile_m(len(routes))
+        tuning = self.training_profile.get(len(routes), TrainingTile()) if save else TrainingTile()
+        m = tuning.m or self.tile_m(len(routes))
         sf_rows = triton.cdiv(m, 128) * 128
         if save:
             ordinals, bounds, _, _, ends = checkpoint_routes(staged_routes, self.group, self.experts, 128)
@@ -496,6 +552,7 @@ class BlockFP8Runtime:
             bounds=bounds,
             m=m,
             saved_x_sf=saved_x_sf,
+            tuning=tuning,
         )
         tape = Tape(y)
         if save:
@@ -523,9 +580,8 @@ class BlockFP8Runtime:
         if tape not in self.tapes or tape.state is None:
             raise ValueError("Backward requires a live FP8 tape from this runtime")
         routes, weights, origins, ends, x, sx, gate, ab, fp32 = tape.state
-        # A row-quantized dY has already lost values needed by the expert's column quantizer.
         if not isinstance(dy, torch.Tensor) or dy.dtype != torch.bfloat16:
-            raise ValueError("B300 backward requires original BF16 dY for expert-side row and column quantization")
+            raise ValueError("B300 backward requires BF16 dY")
         if dy.shape != tape.output.shape or dy.device != tape.output.device:
             raise ValueError("dY must match forward output shape and device")
         weights.wait(training=True)
@@ -533,7 +589,8 @@ class BlockFP8Runtime:
         dtype = torch.float32 if fp32 else torch.bfloat16
         dx, dg, dw1, dw2 = self.compute(
             weights, origins, ends, x, sx, gate, ab, routes, grad_dtype=dtype,
-            derivative=dy, windows=windows
+            derivative=dy, windows=windows,
+            tuning=self.training_profile.get(len(dy), TrainingTile()) if not fp32 else TrainingTile(),
         )
         tape.state = None
         self.tapes.discard(tape)

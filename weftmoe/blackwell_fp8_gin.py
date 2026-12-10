@@ -42,7 +42,7 @@ class MultiNodeFP8Runtime(NodeTransport, BlockFP8Runtime):
         )
         self.return_stride = self.source_cap * top_k * (2 * hidden + (4 if training else 0))
         self.init_window(group, self.source_cap, _wire_row_bytes(hidden, False, True) + 8 * top_k,
-                         self.return_stride, dy_row_bytes=2 * hidden if training else 0)
+                         self.return_stride, dy_row_bytes=hidden + triton.cdiv(hidden // 32, 16) * 16 if training else 0)
 
     def exchange(self, x, routes, gates):
         src = x if isinstance(x, FP8Tensor) else quantize_fp8(x)

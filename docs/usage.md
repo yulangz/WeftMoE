@@ -190,7 +190,7 @@ tape = runtime.forward_fp8(qx, routes, gates, prepared,
 dx, dgates, dw1, dw2 = runtime.backward(tape, dy)
 ```
 
-B300 上 X 支持源端量化，反向传入原始 BF16 dY，由专家端独立量化行向和列向操作数。
+B300 的 FP8 反向接口接收 BF16 dY。源端沿通道量化后传输 FP8 数据和 UE8M0 尺度，专家端沿 token 重量化供 dW2 使用。
 
 纯推理使用 `training=False` 的 runtime 和
 `prepare_fp8_weights(..., training=False)`。Eager 调用

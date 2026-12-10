@@ -1,4 +1,6 @@
-"""Single-B300 GLM FC1 gate/up comparison. Run with python -m benchmarks.sm100.block_fp8_gemm."""
+"""Single-B300 FC1 gate/up comparison on resident operands. Run with python -m benchmarks.sm100.block_fp8_gemm."""
+
+import argparse
 
 import torch
 import triton
@@ -6,15 +8,19 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from weftmoe.blackwell_cutlass import _compile
+from weftmoe.blackwell_fp8 import pack_weight_scales
 
 
-def _fp8_fc1(a, b, sa, sb, out, experts, panels, hidden, intermediate, sms):
+def _fp8_fc1(a, b, sa, sb, out, experts, panels, hidden, intermediate, sms, tile_m=128):
     # Exercise the routed kernel's 2-SM tile, including both 64-channel gate/up loads.
+    if tile_m not in (128, 256) or (panels * 128) % tile_m:
+        raise ValueError("Each expert must have a whole number of M tiles")
     code = """
 #include "fused/impls/block_fp8.cuh"
 using namespace weftmoe::sm100;
 using namespace weftmoe::sm100::block_fp8;
-using Tile = Storage<128, false>;
+using Tile = Storage<NUM_M, false>;
+constexpr int accumulators = NUM_M == 256 ? 1 : 2;
 constexpr int stages = Tile::stages;
 struct BenchSchedule {
     using task_info_t = sched::TaskInfo;
@@ -29,7 +35,7 @@ struct BenchSchedule {
              m % NUM_P,
              unsigned(next % cols),
              m,
-             128,
+             NUM_M,
              2 * NUM_I,
              NUM_H};
         next += gridDim.x / 2;
@@ -60,7 +66,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
         while (sched.get_next_task(t))
             for (int k = 0; k < NUM_H / 128; ++k) {
                 s.empty_barriers[stage].wait(phase ^ 1);
-                load<false, NUM_H, NUM_I>(s, maps, a, t, k, stage, warp == 5, t.pool_block_idx * 128,
+                load<false, NUM_H, NUM_I>(s, maps, a, t, k, stage, warp == 5, t.pool_block_idx * NUM_M,
                                           t.pool_block_idx);
                 __syncwarp();
                 if (++stage == stages) {
@@ -69,22 +75,24 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
                 }
             }
     } else if (warp == 6 && !side()) {
-        expert_gemm<ExpertFormat::BlockFP8, 128, 128, stages>(sched, s, s);
+        expert_gemm<ExpertFormat::BlockFP8, NUM_M, 128, stages>(sched, s, s);
     } else if (warp >= 8) {
         unsigned iter = 0;
         while (sched.get_next_task(t)) {
-            unsigned acc = iter % 2;
-            s.tmem_full_barriers[acc].wait((iter++ / 2) & 1);
+            unsigned acc = iter % accumulators;
+            s.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
             ptx::tcgen05_after_thread_sync();
-            read_gradient_tile<false, 128>(s.output, acc, 64, warp % 4, tid % 32, 1.f, (warp - 8) / 4 * 64);
+            read_gradient_tile<false, NUM_M>(s.output, acc, NUM_M / 2, warp % 4, tid % 32, 1.f,
+                                             (warp - 8) / 4 * (NUM_M / 2));
             ptx::tcgen05_before_thread_sync();
             s.tmem_empty_barriers[acc].arrive(0u);
             ptx::sync_aligned(256, 1);
-            for (int j = tid - 256; j < 16384; j += 256) {
-                int r = j / 128, c = j % 128;
-                a.ab[(int64_t(t.pool_block_idx) * 128 + r) * 2 * NUM_I + t.n_cluster_idx * 128 + side() * 64 +
-                     (c / 16) * 8 + c % 8 + ((c % 16) / 8) * NUM_I] =
-                    *reinterpret_cast<const BF *>(s.output + expert_output_offset<128>(r, c));
+            for (int j = tid - 256; j < NUM_M * 16; j += 256) {
+                int r = j / 16, c = j % 16 * 8;
+                auto *dst = a.ab + (int64_t(t.pool_block_idx) * NUM_M + r) * 2 * NUM_I +
+                            t.n_cluster_idx * 128 + side() * 64 + (c / 16) * 8 + (c / 8 % 2) * NUM_I;
+                *reinterpret_cast<uint4 *>(dst) =
+                    *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<NUM_M>(r, c));
             }
             ptx::sync_aligned(256, 1);
         }
@@ -94,7 +102,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
         cute::TMEM::Allocator2Sm().free(s.tmem, 512);
 }
 """
-    for key, value in zip(("NUM_E", "NUM_P", "NUM_H", "NUM_I"), (experts, panels, hidden, intermediate)):
+    for key, value in zip(("NUM_E", "NUM_P", "NUM_H", "NUM_I", "NUM_M"),
+                          (experts, panels * 128 // tile_m, hidden, intermediate, tile_m)):
         code = code.replace(key, str(value))
     kernel = _compile(code, a.device.index, 229376, sms)
     ptrs = [0] * 37
@@ -102,7 +111,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
         ptrs[idx] = tensor.data_ptr()
 
     def run():
-        kernel.block_fp8(ptrs, [0] * 10 + [128, len(a) // 128, 0, 0, 0], hidden, intermediate, experts, len(a), False,
+        kernel.block_fp8(ptrs, [0] * 10 + [tile_m, len(a) // tile_m, 0, 0, 0], hidden, intermediate, experts, len(a), False,
                          torch.cuda.current_stream(a.device).cuda_stream, [])
         return out
     return run
@@ -130,7 +139,15 @@ def _bf16_fc1(A, W, Out, H: tl.constexpr, I: tl.constexpr, PANELS: tl.constexpr,
 
 def main():
     torch.manual_seed(192)
-    experts, panels, hidden, intermediate = 36, 15, 4096, 2048
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=("flash", "qwen35b"), default="flash")
+    parser.add_argument("--panels", type=int, default=15, help="128 routed rows per expert per panel")
+    parser.add_argument("--tile-m", choices=(128, 256), type=int, default=128)
+    args = parser.parse_args()
+    experts, hidden, intermediate = (36, 4096, 2048) if args.model == "flash" else (32, 2048, 512)
+    panels = args.panels
+    if panels < 2 or panels * 128 % args.tile_m:
+        parser.error("--panels must provide at least two panels and complete M tiles")
     rows = experts * panels * 128
     # Small integers and power-of-two scales give exactly representable BF16
     # inputs. Vary both scale axes and gate/up without changing any operand
@@ -178,7 +195,10 @@ def main():
         elif label == "Weft FP8":
             sf = (ax + 127).to(torch.uint8).reshape(4, 32, groups // 4, 4)
             packed_sx = sf.permute(2, 1, 0, 3).contiguous().view(torch.int32).repeat(rows // 128, 1, 1, 1)
-            run = _fp8_fc1(a, b, packed_sx, sw, out, experts, panels, hidden, intermediate, sms)
+            if args.tile_m == 256:
+                packed_sx = packed_sx.view(-1, 2, groups // 4, 128).transpose(1, 2).contiguous()
+            packed_sw = pack_weight_scales(sw, gate=True)
+            run = _fp8_fc1(a, b, packed_sx, packed_sw, out, experts, panels, hidden, intermediate, sms, args.tile_m)
         else:
             a_map, b_map = descriptor(a), descriptor(b)
 

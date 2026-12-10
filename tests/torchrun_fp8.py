@@ -170,7 +170,7 @@ def main():
             origins, packed, scales = baseline.state[2], baseline.state[4], baseline.state[5]
             check_row_panel(packed, scales, routed_rows(runtime, origins, all_x, lengths))
             rows = routed_rows(runtime, origins, all_dy, lengths)
-            # Capture routed operands to detect a silent second rounding of dY-transpose.
+            # Both operands must match their declared rounding order byte-for-byte.
             panels = []
             allocate = runtime.native.panels
             def capture(*args, **kwargs):
@@ -181,7 +181,7 @@ def main():
                 gradients = runtime.backward(baseline, dy)
             check_row_panel(*panels[1], rows)
             if len(rows):
-                transposed = rows.reshape(-1, 128, h).transpose(1, 2).reshape(-1, 128).contiguous()
+                transposed = quantize_fp8(rows).dequantize().reshape(-1, 128, h).transpose(1, 2).reshape(-1, 128).contiguous()
                 expected = quantize_fp8(transposed)
                 actual, sf = panels[3]
                 assert torch.equal(actual.view(torch.uint8).reshape(-1, 128), expected.data.view(torch.uint8))
@@ -286,7 +286,6 @@ def main():
     # Release the full-expert reference weights/gradients before the checkpoint
     # test dequantizes another full copy (Flash E256 otherwise exceeds 140 GiB).
     del tapes, reference_w1, reference_w2, expected, target
-
 
     # SM103 normalizes imported scales before either GEMM consumes the weights.
     def imported(q, factor, local=False):

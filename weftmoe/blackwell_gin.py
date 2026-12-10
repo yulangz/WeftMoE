@@ -130,7 +130,7 @@ class NodeTransport:
 
     def init_window(self, group, capacity, row_bytes, return_bytes, *, dy_row_bytes=0):
         self.packet_stride = (16 + capacity * row_bytes + 127) // 128 * 128
-        # Backward dispatch uses original BF16 dY even when forward sends packed X.
+        # The rail buffer also stages backward packets, whose row size depends on precision.
         self.send_offset = self.nodes * max(self.packet_stride, capacity * dy_row_bytes)
         self.recv_offset = self.send_offset + self.nodes * return_bytes
         self.rail = RailWindow(group, self.recv_offset + self.nodes * return_bytes, self.nodes)

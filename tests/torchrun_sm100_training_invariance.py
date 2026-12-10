@@ -149,7 +149,7 @@ def main():
 
     lengths = [128, 256, 640, 1536, 2304, 8192]
     if args.precision == "fp8" and ep == 8:
-        lengths.insert(-1, 6656)  # Include M240 for the default 64-expert workload.
+        lengths[-1:-1] = [4080, 4096]  # Cross the M256 threshold for 64 experts and top-4.
     windows = [(8192 // ep, lengths)]
     if ep == 16:
         windows.append(

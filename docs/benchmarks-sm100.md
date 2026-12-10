@@ -27,6 +27,37 @@ EP16 的 DeepEP 使用 NVSHMEM 3.5.19 和[双机 RoCE 补丁](../benchmarks/sm10
 
 35B 每档搜索 16、32、48、64 个 M block 的窗口，7 组路由选型，另取 15 组路由复测。每组 CUDA Graph 回放 16 次，先取最慢 rank 再计算跨路由 p50。种子为 3141，专家路由偏置标准差为 0.5。作业使用 PyTorch 2.13.0+cu130，NCCL 启动日志报告 2.31.2。122B 与 DeepSeek V4 Flash 另测每卡 8192 token。122B 的 BF16 训练前向降低 2.8%，NVFP4 由动态胜出。Flash 的两种精度均由动态胜出。CSV 包含三个模型的逐档耗时、窗口选择和各组复测样本。[实测数据](../benchmarks/sm100/forward-schedule-results.csv) · [调优与启用方式](blackwell.md#单机-training--prefill-的静态调度)
 
+## EP8 每卡 128K 训练的双 die 亲和
+
+8 张 B300，NVLink，CUDA Toolkit 13.4，PyTorch 2.13.0+cu130，Triton 3.7.1，NCCL 2.31.2。测单层 routed MoE，权重常驻，BF16 输入和权重梯度。每组使用相同种子的输入、路由和上游梯度，开启 batch-invariant。仅放置组按 TPC 编号调度，完整亲和组使用逐卡探测的 74/74 映射。
+
+表中为完整 FWD+BWD 时间，含通信与在线量化。每轮预跑全部路由，再预热 4 步、测量 20 步。每步同步并取最慢 rank，两轮交换测试顺序，报告两轮 p50 的均值。FWD、BWD 和整步各自统计。[分阶段与分轮数据](../benchmarks/sm100/training-128k-die-affinity.csv)
+
+| 模型 | 精度 | 关闭（ms） | 仅放置（ms） | 放置与调度（ms） | 相对关闭 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | BF16 | 47.95 | 47.20 | 48.35 | +0.85% |
+| Qwen3.5-35B-A3B | FP8 | 51.02 | 51.25 | 51.43 | +0.80% |
+| Qwen3.5-35B-A3B | NVFP4 | 46.98 | 46.36 | 46.52 | -0.97% |
+| GLM-5.3-Flash | BF16 | 163.36 | 164.25 | 160.18 | -1.95% |
+| GLM-5.3-Flash | FP8 | 134.93 | 137.13 | 134.10 | -0.62% |
+| GLM-5.3-Flash | NVFP4 | 122.27 | 122.81 | 122.43 | +0.13% |
+| DeepSeek V4 Pro | BF16 | 337.48 | 343.16 | 330.28 | -2.13% |
+| DeepSeek V4 Pro | FP8 | 273.36 | 271.53 | 265.17 | -3.00% |
+| DeepSeek V4 Pro | NVFP4 | 203.64 | 204.46 | 202.75 | -0.44% |
+
+Qwen、GLM 和 Pro 的 H/I/E/top-k 分别为 2048/512/256/8、4096/2048/288/8、7168/3072/384/6。FP8 前向 M256，前反向流水 K128，反向 M128，三个模型的反向流水分别为 5、4、4 级。Pro 使用二维 TMA，通过 FC1、FC2 的固定边界计算段内行号。同路由配对 24 次，Pro 的 FP8 BWD 比原二维除法取模实现快 7.29 ms，23 次变快。
+
+以 DeepSeek V4 Pro 为例，可用以下命令复测完整亲和。
+
+```bash
+WEFTMOE_SM103_DIE_AFFINITY=1 torchrun --standalone --nproc-per-node=8 \
+  benchmarks/sm100/torchrun_training.py --backend weft --precision fp8 \
+  --hidden 7168 --intermediate 3072 --experts 384 --top-k 6 --tokens 131072 \
+  --token-std-fraction 0 --sync-forward --warmups 4 --samples 20
+```
+
+仅放置对照在相同命令添加 `--numbered-domain-map`。关闭亲和设置 `WEFTMOE_SM103_DIE_AFFINITY=0`，NVFP4 使用 `--precision fp4 --resident-nvfp4-weights`。
+
 ## 单机 EP8 反向调度
 
 ### 双 die 亲和与完整 BWD 延迟
@@ -418,68 +449,6 @@ Flash 8K 完整 BWD 相对整卡的配对变化 95% bootstrap 区间为 [−2.45
 
 ## Blockwise FP8
 
-### 单机 EP8 三种精度训练对照
+FP8 单机 EP8 的整层 FWD、BWD、三种精度对比及复测命令见[每卡 128K 训练](#ep8-每卡-128k-训练的双-die-亲和)。单卡 FC1 微基准使用 `python -m benchmarks.sm100.block_fp8_gemm`，权重与激活已量化。
 
-B300、CUDA 13.4、PyTorch 2.13.0+cu130、NCCL 2.31.2。每卡 8,192 tokens，top-8，开启 batch-invariant，关闭 die 亲和。BF16 X 和 dY 在需要时在线量化，权重常驻，dW 输出 BF16。基线 FP8 使用 1×128 激活、128×128 权重和两级 BWD。当前 FP8 使用 1×32 激活、32×32 权重和四级 BWD，单份 32 行 SwiGLU 缓冲，每 CTA 占用 183 KiB 共享内存。
-
-每个模型使用相同的 20 批路由，FWD、BWD 均等到 GPU 完成。正序、逆序各跑一轮，表中为两轮最慢 rank P50 的均值，单位 ms。整层单独计时。[分轮结果](../benchmarks/sm100/training-block32-comparison.csv)
-
-| 模型（H/I/E） | 精度 | FWD 基线 → 当前 | BWD 基线 → 当前 | 整层基线 → 当前 | 整层耗时变化 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| GLM-5.3-Flash（4096/2048/288） | BF16 | 3.931 → 3.710 | 6.114 → 6.069 | 10.061 → 9.784 | -2.8% |
-| GLM-5.3-Flash（4096/2048/288） | FP8 | 3.717 → 3.596 | 7.884 → 7.355 | 11.449 → 10.973 | -4.2% |
-| GLM-5.3-Flash（4096/2048/288） | NVFP4 | 2.466 → 2.512 | 6.331 → 6.318 | 8.822 → 8.731 | -1.0% |
-| Qwen3.5-35B-A3B（2048/512/256） | BF16 | 1.873 → 1.870 | 1.969 → 1.968 | 3.822 → 3.824 | +0.1% |
-| Qwen3.5-35B-A3B（2048/512/256） | FP8 | 2.226 → 2.256 | 2.478 → 2.675 | 4.698 → 4.917 | +4.7% |
-| Qwen3.5-35B-A3B（2048/512/256） | NVFP4 | 1.700 → 1.708 | 2.142 → 2.149 | 3.859 → 3.866 | +0.2% |
-
-### 1×128 激活与 128×128 权重
-
-8 张 B300，EP8、NVLink，CUDA Toolkit 13.4、PyTorch 2.13.0+cu130、NCCL 2.31.2、Triton 3.7.1。输入为 BF16，FP8 激活在线按 1×128 量化，128×128 块量化权重常驻。FWD 保存反向状态，BWD 从预先生成的 tape 开始并输出 BF16 权重梯度。BF16 前向和 prefill 使用此前保存的同路由样本，两种精度的 BWD 均在本轮测量。预热 4 次、采样 9 次，取每批最慢 rank 同步耗时的中位数，单位 ms。[逐样本耗时与路由摘要](../benchmarks/sm100/block-fp8-results.csv)
-
-另用上节的 20 批 EP8 热点路由复测 dY 量化位置，保持 X 在源端量化、Xᵀ 在 BWD 生成。下表为完整 BWD 的最慢 rank 中位数（ms），当前实现使用专家端量化。
-
-| 模型 | dY 源端行量化 | dY 专家端独立量化两个方向 |
-| --- | ---: | ---: |
-| GLM-5.3-Flash | 6.381 | 7.589 |
-| Qwen3.5-35B-A3B | 1.989 | 2.519 |
-
-| 模型 | tokens/rank | 双 die 亲和 | BF16 FWD | FP8 FWD | BF16 BWD | FP8 BWD |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B | 256 | 关 | 0.61 | 0.79 | 0.30 | 0.67 |
-| Qwen3.5-35B-A3B | 8,192 | 关 | 2.07 | 2.23 | 1.96 | 1.97 |
-| GLM-5.3-Flash | 8,192 | 关 | 3.60 | 3.69 | 6.01 | 6.48 |
-| GLM-5.3-Flash | 8,192 | 开 | 3.83 | 3.76 | 5.95 | 6.47 |
-| GLM-5.3-Flash | 16,384 | 关 | 6.34 | 6.29 | 12.31 | 11.81 |
-| GLM-5.3-Flash | 16,384 | 开 | 6.03 | 6.12 | 11.80 | 11.78 |
-
-Qwen 使用 H2048、I512、E256，GLM 使用 H4096、I2048、E288，均为 top-8。FP8 反向在共享内存中按四列重编码 dW 的输入，按专家输入的就绪状态合并 dW 取数栅栏。
-
-| Qwen tokens/rank | Megatron BF16 FWD（all-to-all） | Megatron BF16 BWD（all-to-all） | BF16 prefill | FP8 prefill |
-| ---: | ---: | ---: | ---: | ---: |
-| 256 | 3.58 | 4.73 | 0.20 | 0.45 |
-| 8,192 | 3.88 | 5.04 | 1.33 | 1.85 |
-
-单卡单测 GLM FC1 的 gate 和 up，36 个专家、每专家 1,920 行。相同操作数下，WeftMoE 双 SM FP8 为 1.346 ms，PyTorch grouped BF16 为 1.478 ms，PyTorch grouped MXFP8 为 0.921 ms。测量包括 GEMM 和写回，输入已量化，PyTorch MXFP8 使用预展开的 E8M0 尺度。[独立 GEMM 测试](../benchmarks/sm100/block_fp8_gemm.py)
-
-GPU trace 单独统计融合主 kernel。双 die 亲和关闭，同路由五批，每批取最慢 rank，再取中位数，单位 ms。主 kernel 包含通信、GEMM、内部量化与写回，输入端的在线量化另计。
-
-| 模型 | tokens/rank | BF16 FWD | FP8 FWD | BF16 BWD | FP8 BWD |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B | 256 | 0.42 | 0.22 | 0.24 | 0.43 |
-| Qwen3.5-35B-A3B | 8,192 | 1.35 | 1.47 | 1.90 | 1.84 |
-| GLM-5.3-Flash | 8,192 | 3.31 | 2.93 | 5.93 | 6.14 |
-
-复用同一份训练 tape，交替回放两版 FP8 反向主 kernel。8K 下，Qwen 从 2.56 降至 1.68 ms，GLM 从 10.32 降至 6.16 ms。GLM 8K 另在 rank 0 每八个 CTA 抽取一个，用设备时钟测量。每 CTA 在 FC2 dGrad 后累计执行 SwiGLU 与量化的时间中位数由 2.48 降至 1.45 ms，BF16 为 0.72 ms。不同 warpgroup 的时间可重叠。
-
-Qwen 256 tokens 的反向仍有跨 rank 等待。在单独插桩的 rank 0 上，参与 combine 的两个抽样 CTA 等待对端 dX 就绪的时间中位数为 FP8 291 µs、BF16 17 µs。发布信号及本地读取、归约和写回合计分别为 15 和 18 µs。
-
-H512、I256、64 experts、top-4 下，在 128 至 8,192 个总 token 的七组负载上覆盖全部六档 M。EP1 与 EP8 交换训推角色，前向逐位一致。同 EP 重放的 dX、dGate、dW1、dW2 逐位一致，双 die 亲和开、关均通过。
-
-```bash
-torchrun --standalone --nproc-per-node=8 benchmarks/sm100/torchrun_training.py \
-  --backend weft --precision fp8 --model flash --experts 288 --top-k 8 \
-  --tokens 8192 16384 --token-std-fraction 0 --warmups 4 --samples 9 --forward-only
-```
-
-将 `--forward-only` 换成 `--backward-only` 测反向。独立 GEMM 使用 `python -m benchmarks.sm100.block_fp8_gemm`。
+8K 的量化块大小实验、1×128 激活与 128×128 权重的逐批结果、反向主 kernel 的分阶段计时分别保存在 [32 元素量化对照](../benchmarks/sm100/training-block32-comparison.csv)、[128 元素量化对照](../benchmarks/sm100/block-fp8-results.csv) 和 [kernel 分阶段数据](../benchmarks/sm100/block-fp8-kernel-phases.csv)。

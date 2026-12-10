@@ -420,7 +420,7 @@ class TensorRuntime:
         if torch.cuda.current_stream() != self.stream:
             raise RuntimeError("Backward must use the preparation stream")
         if not isinstance(dy, torch.Tensor) and torch.cuda.get_device_capability(self.stream.device) == (10, 3):
-            raise ValueError("B300 backward requires original BF16 dY for expert-side quantization")
+            raise ValueError("B300 backward requires BF16 dY")
         strided = getattr(self.native, "strided_dy", False) and isinstance(dy, torch.Tensor)
         if isinstance(dy, torch.Tensor) and not strided:
             dy = dy.contiguous()

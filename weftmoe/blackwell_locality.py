@@ -156,19 +156,24 @@ def mapping(device):
 
 
 @triton.jit
+def weight_row_ptr(lo, hi, e, rows, width: tl.constexpr, height: tl.constexpr, gate: tl.constexpr):
+    if hi is None:
+        return lo + (e.to(tl.int64) * height + rows) * width
+    else:
+        span: tl.constexpr = height // (4 if gate else 2)
+        side = (rows // span) % 2
+        local_row = rows // (2 * span) * span + rows % span
+        return tl.where(side == 0, lo, hi) + (e.to(tl.int64) * (height // 2) + local_row) * width
+
+
+@triton.jit
 def _write_rows(X, Low, High, N: tl.constexpr, K: tl.constexpr, GATE: tl.constexpr, B: tl.constexpr):
     expert = tl.program_id(1).to(tl.int64)
-    # Each program writes part of one row. Both domains keep gate | up order.
-    dst = tl.program_id(0) % (N // 2)
-    domain = tl.program_id(0) // (N // 2)
-    if GATE:
-        row = dst // (N // 4) * (N // 2) + domain * (N // 4) + dst % (N // 4)
-    else:
-        row = dst + domain * (N // 2)
+    row = tl.program_id(0)
     cols = tl.program_id(2) * B + tl.arange(0, B)
     values = tl.load(X + (expert * N + row) * K + cols, cols < K, 0)
-    target = High if domain else Low
-    tl.store(target + (expert * (N // 2) + dst) * K + cols, values, cols < K)
+    target = weight_row_ptr(Low, High, expert, row, K, N, GATE)
+    tl.store(target + cols, values, cols < K)
 
 
 @dataclass(frozen=True)

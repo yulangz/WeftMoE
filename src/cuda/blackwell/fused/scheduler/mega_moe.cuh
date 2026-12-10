@@ -45,20 +45,31 @@ int get_num_l1_warmup_waves(
     return cute::max(num_l1_warmup_clusters_for_first_l2_wave, num_warmup_waves_for_interleave_schedule);
 }
 
+// Both queues have the same ticket stride. A cluster covers 256 columns.
+struct ScheduleColumns {
+    int first, second, domains;
+
+    CUTLASS_HOST_DEVICE constexpr ScheduleColumns(int a, int b, bool affinity) :
+        first(padded(a, a, b, affinity)), second(padded(b, a, b, affinity)),
+        domains(first % 512 == 0 && second % 512 == 0 ? 2 : 1) {}
+
+private:
+    CUTLASS_HOST_DEVICE static constexpr int padded(int n, int a, int b, bool affinity) {
+        const int span = affinity && a > 256 && b > 256 ? 512 : 256;
+        return (n + span - 1) / span * span;
+    }
+};
+
 // Host-side ring capacity helper for the MegaMoE schedule.
 CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
     const int& num_total_m_blocks,
     const int& num_sms,
     const int& hidden,
-    const int& intermediate_hidden) {
-    constexpr int kMegaMoEBlockN = 128;
-    constexpr int kNumCTAsPerCluster = 2;
-
-    WEFT_UNIFIED_ASSERT((intermediate_hidden * 2) % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
-    WEFT_UNIFIED_ASSERT(hidden % (kNumCTAsPerCluster * kMegaMoEBlockN) == 0);
-    const int num_clusters = num_sms / kNumCTAsPerCluster;
-    const int num_l1_n_clusters = intermediate_hidden * 2 / (kNumCTAsPerCluster * kMegaMoEBlockN);
-    const int num_l2_n_clusters = hidden / (kNumCTAsPerCluster * kMegaMoEBlockN);
+    const int& intermediate_hidden, bool affinity = false) {
+    const ScheduleColumns columns(2 * intermediate_hidden, hidden, affinity);
+    const int num_clusters = num_sms / 2;
+    const int num_l1_n_clusters = columns.first / 256;
+    const int num_l2_n_clusters = columns.second / 256;
     const int num_l1_clusters = num_total_m_blocks * num_l1_n_clusters;
     const int num_l1_waves = math::constexpr_ceil_div(num_l1_clusters, num_clusters);
     const int num_min_l1_warmup_waves = get_num_l1_warmup_waves(
@@ -489,7 +500,11 @@ struct MegaMoEScheduler {
                 } while (task_info.is_valid() && task_info.n_cluster_idx * (2 * BLOCK_N) >=
                          (task_info.block_phase == BlockPhase::Linear1 ? FirstN : SecondN));
             }
-            if (task_info.is_valid()) publish_task(task_info);
+            if (task_info.is_valid()) {
+                if constexpr (FirstN != L1_SHAPE_N || SecondN != L2_SHAPE_N)
+                    task_info.shape_n = task_info.block_phase == BlockPhase::Linear1 ? FirstN : SecondN;
+                publish_task(task_info);
+            }
         } while (task_info.is_valid());
 
         if constexpr (backward) {

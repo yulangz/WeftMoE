@@ -35,6 +35,8 @@ def main(*, blackwell=False):
                             help="Pin the WeftMoE forward arithmetic across token counts and EP sizes")
         parser.add_argument("--backend", choices=("megatron", "weft"), default="megatron")
         parser.add_argument("--precision", choices=("bf16", "fp4", "fp8"), default="bf16")
+        parser.add_argument("--numbered-domain-map", action="store_true",
+                            help="Place weights on both dies but assign TPCs by number (single-node affinity control)")
         parser.add_argument("--resident-nvfp4-weights", action="store_true",
                             help="Publish both NVFP4 training weight layouts before timing")
     else:
@@ -107,6 +109,10 @@ def main(*, blackwell=False):
     training_defaults = training_parser.parse_args([]) if blackwell else None
     args = parser.parse_args(namespace=training_defaults)
     resolve_model(args)
+    if blackwell and args.numbered_domain_map and (args.backend != "weft" or
+            os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") != "1" or
+            os.environ.get("WORLD_SIZE") != os.environ.get("LOCAL_WORLD_SIZE")):
+        parser.error("--numbered-domain-map requires single-node WeftMoE with die affinity enabled")
     if blackwell and args.resident_nvfp4_weights and (args.backend != "weft" or args.precision != "fp4"):
         parser.error("--resident-nvfp4-weights requires --backend weft --precision fp4")
     if blackwell and args.precision == "fp8":
@@ -251,6 +257,10 @@ def main(*, blackwell=False):
                 precision=("nvfp4" if args.precision == "fp4" else "fp8" if blackwell and args.fp8 else None),
                 batch_invariant=args.batch_invariant if blackwell else True,
                 fp8_workspace=args.fp8 and os.environ.get("TEST_FP8_COMPACT", "1") == "1")
+            if blackwell and args.numbered_domain_map:
+                owner = runtime.native if args.fp8 else runtime.native.buffer
+                sm = torch.arange(owner.domains.numel(), device=owner.domains.device)
+                owner.domains = ((sm // 2) % 2).to(torch.uint8)
             if args.stream_ordered:
                 runtime.forward = runtime.forward_async
                 runtime.backward = runtime.backward_async
@@ -509,6 +519,18 @@ def main(*, blackwell=False):
             slowest = [max(row[i] for row in per_rank) for i in range(args.samples)]
             measured_tokens = [workload["tokens"][args.warmups:] for workload in workloads]
             flat_tokens = [count for counts in measured_tokens for count in counts]
+            impl = dict(getattr(runtime, "metadata", {}))
+            if blackwell and args.backend == "weft":
+                impl["weights_die_local"] = runtime.die_affinity
+                impl["domain_map"] = "physical" if runtime.die_affinity and not args.numbered_domain_map else "numbered"
+            if blackwell and args.backend == "weft" and args.fp8 and min(flat_tokens) == max(flat_tokens) and runtime.native.local_return:
+                from weftmoe.blackwell_fp8 import TrainingTile
+                rows = flat_tokens[0]
+                default = TrainingTile(m=runtime.native.tile_m(rows))
+                cfg = runtime.native.training_profile.get(rows, default)
+                if args.weight_grad_dtype != "bf16":
+                    cfg = cfg._replace(backward_k=default.backward_k, backward_stages=default.backward_stages)
+                impl["training_tile"] = cfg._asdict()
             print("TRAINING_CYCLE_JSON " + json.dumps(dict(
                 schema_version=3, workload=("captured_routes" if args.route_trace else
                                            f"variable_tokens_{args.route_distribution}_routes"),
@@ -584,7 +606,7 @@ def main(*, blackwell=False):
                 forward_timing_scope=("eager training forward + device synchronize" if args.sync_forward else
                                       "host API boundary (not synchronized CUDA phase timing)"),
                 checkpoint=checkpoint_layout + "; recompute gated SwiGLU in backward",
-                implementation=getattr(runtime, "metadata", {}),
+                implementation=impl,
                 gpu=torch.cuda.get_device_name(),
                 compute_capability=torch.cuda.get_device_capability(),
                 per_rank_workspace=workspace,

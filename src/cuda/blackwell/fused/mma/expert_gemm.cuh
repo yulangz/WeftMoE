@@ -94,6 +94,10 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
         dw_act = mma::sm100::make_umma_desc<Major::MN, M / 2, 64, 128>(s.smem_a[0], 0, 0);
     const uint32_t act_base = act.lo, weight_base = weight.lo;
     constexpr int accumulators = BlockFP8 && M == 256 ? 1 : 2;
+    constexpr int k_tiles = [] {
+        if constexpr (BlockFP8) return Storage::k_tiles;
+        else return 1;
+    }();
     uint32_t stage = 0, phase = 0, iteration = 0;
     typename Scheduler::task_info_t task;
     while (scheduler.get_next_task(task)) {
@@ -111,16 +115,19 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
         const auto blocks = task.shape_k / K;
 #pragma unroll 2
         for (uint32_t block = 0; block < blocks; ++block) {
-            pipeline.full_barriers[stage].wait(phase);
-            ptx::tcgen05_after_thread_sync();
+            auto part = block % k_tiles;
+            if (!part) {
+                pipeline.full_barriers[stage].wait(phase);
+                ptx::tcgen05_after_thread_sync();
+            }
             const uint32_t a = (dw ? dw_act.lo : act_base) + stage * sizeof(s.smem_a[0]) / 16;
             const uint32_t b = weight_base + stage * sizeof(s.smem_b[0]) / 16;
             if constexpr (BlockFP8) {
                 static_assert(K == 128 && M % 16 == 0);
                 if (TransposeWeight && !task.is_wgrad())
-                    issue_block_fp8<true, M>(s, stage, acc, block != 0, task.get_umma_aligned_valid_m());
+                    issue_block_fp8<true, M>(s, stage * k_tiles + part, acc, block != 0, task.get_umma_aligned_valid_m());
                 else
-                    issue_block_fp8<false, M>(s, stage, acc, block != 0, task.get_umma_aligned_valid_m());
+                    issue_block_fp8<false, M>(s, stage * k_tiles + part, acc, block != 0, task.get_umma_aligned_valid_m());
             } else if (cute::elect_one_sync()) {
                 if constexpr (FP4) {
                     constexpr uint32_t sa = 2 * M, sb = sa + slots * (scale_m / 32);
@@ -169,6 +176,8 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
                 }
             }
             __syncwarp();
+            if (part + 1 < k_tiles && block + 1 < blocks)
+                continue;
             cutlass::arch::umma_arrive_multicast_2x1SM(reinterpret_cast<uint64_t *>(&pipeline.empty_barriers[stage]),
                                                        3);
             if (block + 1 == blocks)

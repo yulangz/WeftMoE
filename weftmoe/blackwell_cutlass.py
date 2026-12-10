@@ -347,7 +347,7 @@ class ExpertWorkspace:
         if self.die_affinity and self.sms <= largest_domain_sms:
             raise ValueError(f"Die affinity requires compute_sms > {largest_domain_sms} to cover both domains")
         layout = self.layout = native().Workspace(
-            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0
+            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity
         )
         cap = self.num_max_tokens_per_rank = layout.capacity
         self.forward_tuning = {}

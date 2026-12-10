@@ -20,7 +20,7 @@ Hopper 单机采用 CUDA IPC/NVLink，跨机采用 NCCL GIN/GDAKI。多机协议
 
 ## 数值一致性与稳定性
 
-B300 上 BF16、NVFP4 和 FP8 prefill 使用动态 M 选型；FP8 保存反向状态时按 128 或 256 行分块。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
+B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选型。开启 `batch_invariant` 时要求跨 EP 训推前向逐位一致、同 EP 反向重跑逐位一致。输入条件和选型规则见[B300 使用文档](docs/blackwell.md#batch-invariance-与-autotune)。
 
 ### Hopper / SM90 数值约定
 
@@ -36,13 +36,13 @@ B300 上 BF16、NVFP4 和 FP8 prefill 使用动态 M 选型；FP8 保存反向�
 
 ### Blackwell / SM103
 
-B300 的 BF16、blockwise FP8 和 NVFP4 在 prefill、decode 及 CUDA Graph 回放中共用前向调度。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [FP8 性能](docs/benchmarks-sm100.md#blockwise-fp8)
+B300 的 BF16、blockwise FP8 和 NVFP4 在 prefill、decode 及 CUDA Graph 回放中共用前向调度。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [三种精度的训练性能](docs/benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
 
 每节点 8 张 B300，机内 NVLink，跨机每卡双 400 Gb/s RoCE。下表的 BF16/NVFP4 使用 CUDA 13.0、PyTorch 2.13.0+cu130、NCCL 2.29.7。FP8 单机测试使用 CUDA 13.4、Triton 3.7.1 和 NCCL 2.31.2。
 
 TODO：在两台物理 B300 节点上对比 GIN 单窗口和双窗口的 FWD、BWD 及整步耗时。
 
-以下为单机 EP8 单层 routed MoE 的最慢 rank 延迟 p50。三个模型均为 256 experts，Qwen top-k=8，Flash top-k=6。
+下表 8K/20K 和 decode 基线均为单机 EP8、256 个路由专家，Qwen top-k=8，DeepSeek V4 Flash top-k=6。报告单层 routed MoE 的最慢 rank 延迟 p50。
 
 **训练 FWD+BWD（ms）**。每个训练步包含保存反向缓存的前向和完整反向。
 
@@ -54,6 +54,14 @@ TODO：在两台物理 B300 节点上对比 GIN 单窗口和双窗口的 FWD、B
 | Qwen3.5-122B-A10B | 20480 | 21.706 | 15.392 | 23.280 | 14.560 |
 | DeepSeek V4 Flash | 8192 | 13.094 | 9.281 | 15.526 | 8.997 |
 | DeepSeek V4 Flash | 20480 | 29.539 | 22.934 | 26.748 | 18.715 |
+
+**每卡 128K tokens 的训练 FWD+BWD（ms）**。单机 EP8，CUDA 13.4，三种精度均开启双 die 亲和。[分阶段与亲和开关对照](docs/benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
+
+| 模型 | BF16 | FP8 | NVFP4 |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | 48.35 | 51.43 | 46.52 |
+| GLM-5.3-Flash | 160.18 | 134.10 | 122.43 |
+| DeepSeek V4 Pro | 330.28 | 265.17 | 202.75 |
 
 **Decode（µs）**。WeftMoE 和 SGLang 均计入专家通信。
 
