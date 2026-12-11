@@ -168,11 +168,13 @@ struct L2KBlockDependency {
         ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
     }
 
-    // Re-read the mask only when the K block is not fed yet
-    CUTLASS_DEVICE void wait(const uint32_t& k_block_idx) {
+    // Report whether this wait acquired new readiness bits.
+    CUTLASS_DEVICE bool wait(const uint32_t& k_block_idx) {
         const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << (k_block_idx * kNumL1BlockNsPerL2KBlock);
+        const bool acquired = (pending_mask & k_block_mask) != 0;
         while (pending_mask & k_block_mask)
             pending_mask = ptx::ld_acq_gpu(mask_ptr) ^ expected_mask;
+        return acquired;
     }
 };
 
