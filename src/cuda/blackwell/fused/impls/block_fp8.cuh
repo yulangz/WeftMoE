@@ -298,51 +298,221 @@ CUTLASS_DEVICE void forward_gate(auto &s, const Args &a, int row, int physical, 
     }
 }
 
+CUTLASS_DEVICE uint16_t scale_and_cast_bf16_pair(uint32_t bits, unsigned exp_lo, unsigned exp_hi) {
+    if (min(exp_lo, exp_hi) < 15 || max(exp_lo, exp_hi) == 255) {
+        const auto ab = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&bits));
+        const float x = exp_lo == 255 ? __uint_as_float(0x7fc00000u)
+                                      : __fmul_rn(ab.x, __uint_as_float((254u - exp_lo) << 23));
+        const float y = exp_hi == 255 ? __uint_as_float(0x7fc00000u)
+                                      : __fmul_rn(ab.y, __uint_as_float((254u - exp_hi) << 23));
+        const auto pair = uint16_t(__nv_cvt_float2_to_fp8x2({x, y}, __NV_SATFINITE, __NV_E4M3));
+        return (pair & (exp_lo == 255 ? 0xff00 : 0xffff) & (exp_hi == 255 ? 0x00ff : 0xffff)) |
+               (exp_lo == 255 ? 0x007f : 0) | (exp_hi == 255 ? 0x7f00 : 0);
+    }
+    const uint32_t factors = ((254u - exp_lo) << 7) | ((254u - exp_hi) << 23);
+    uint32_t scaled;
+    uint16_t result;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(scaled) : "r"(bits), "r"(factors));
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+    asm("cvt.rn.satfinite.e4m3x2.bf16x2 %0, %1;" : "=h"(result) : "r"(scaled));
+#else
+    const auto pair = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&scaled));
+    result = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+#endif
+    return result;
+}
+
+struct DABPair {
+    uint32_t da, db;
+    unsigned exp_da, exp_db;
+};
+
+CUTLASS_DEVICE uint16_t cast_scaled_pair(uint32_t bits, uint32_t factors) {
+    uint32_t scaled;
+    uint16_t result;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(scaled) : "r"(bits), "r"(factors));
+#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+    asm("cvt.rn.satfinite.e4m3x2.bf16x2 %0, %1;" : "=h"(result) : "r"(scaled));
+#else
+    const auto pair = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&scaled));
+    result = __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+#endif
+    return result;
+}
+
+CUTLASS_DEVICE __nv_bfloat162 raw_bf16x2(unsigned bits) {
+    return *reinterpret_cast<const __nv_bfloat162 *>(&bits);
+}
+
+CUTLASS_DEVICE unsigned raw_bits(__nv_bfloat162 value) {
+    return *reinterpret_cast<const unsigned *>(&value);
+}
+
+CUTLASS_DEVICE uint2 dab_exponents_from_pair(__nv_bfloat162 peak) {
+    const auto bits = raw_bits(peak);
+    const unsigned lo = bits & 0x7fffu, hi = (bits >> 16) & 0x7fffu;
+    // The BF16 significands adjacent to 1.75 stay on their respective sides
+    // of the E8M0 ceiling after the FP32 multiplication by 1/448.
+    constexpr float inv_limit = 1.f / 448.f;
+    const auto scaled = __fmul2_rn(__bfloat1622float2(peak), {inv_limit, inv_limit});
+    uint16_t sf;
+    asm("cvt.rp.satfinite.ue8m0x2.f32 %0, %2, %1;" : "=h"(sf) : "f"(scaled.x), "f"(scaled.y));
+    return {lo >= 0x7f80u ? 255u : lo ? max(1u, unsigned(sf & 255u)) : 127u,
+            hi >= 0x7f80u ? 255u : hi ? max(1u, unsigned(sf >> 8)) : 127u};
+}
+
+CUTLASS_DEVICE __nv_bfloat162 dab_pair_local_max(uint4 duo) {
+    const auto a = __hmax2_nan(raw_bf16x2(duo.x & 0x7fff7fffu), raw_bf16x2(duo.y & 0x7fff7fffu));
+    const auto b = __hmax2_nan(raw_bf16x2(duo.z & 0x7fff7fffu), raw_bf16x2(duo.w & 0x7fff7fffu));
+    return __hmax2_nan(a, b);
+}
+
+
+CUTLASS_DEVICE DABPair pack_paired_values(uint4 duo, uint2 scale) {
+    const unsigned exp_da = scale.x, exp_db = scale.y;
+    uint16_t q0, q1, q2, q3;
+    if (min(exp_da, exp_db) < 15 || max(exp_da, exp_db) == 255) {
+        q0 = scale_and_cast_bf16_pair(duo.x, exp_da, exp_db);
+        q1 = scale_and_cast_bf16_pair(duo.y, exp_da, exp_db);
+        q2 = scale_and_cast_bf16_pair(duo.z, exp_da, exp_db);
+        q3 = scale_and_cast_bf16_pair(duo.w, exp_da, exp_db);
+    } else {
+        const uint32_t factors = ((254u - exp_da) << 7) | ((254u - exp_db) << 23);
+        q0 = cast_scaled_pair(duo.x, factors);
+        q1 = cast_scaled_pair(duo.y, factors);
+        q2 = cast_scaled_pair(duo.z, factors);
+        q3 = cast_scaled_pair(duo.w, factors);
+    }
+    const uint32_t q01 = q0 | (uint32_t(q1) << 16), q23 = q2 | (uint32_t(q3) << 16);
+    return {__byte_perm(q01, q23, 0x6420), __byte_perm(q01, q23, 0x7531), exp_da, exp_db};
+}
+
+CUTLASS_DEVICE DABPair pack_paired_octet(uint4 duo) {
+    auto peak = dab_pair_local_max(duo);
+    CUTLASS_PRAGMA_UNROLL
+    for (int off = 4; off; off /= 2)
+        peak = __hmax2_nan(peak, raw_bf16x2(__shfl_xor_sync(~0u, raw_bits(peak), off, 8)));
+    return pack_paired_values(duo, dab_exponents_from_pair(peak));
+}
+
+// Bank assignment is a permutation for both a warp writing a row and four
+// octets transposing the columns. A word contains the gate and up derivatives.
+CUTLASS_DEVICE int dab_column_offset(int row, int col) {
+    const int cg = col / 4;
+    const int bank = ((cg % 4) * 8) | ((row / 4) ^ (cg / 4));
+    return (((cg / 4) * 4 + row % 4) * 4 + col % 4) * 32 + bank;
+}
+
+CUTLASS_DEVICE float short_gate_exp(float gate) {
+    const float exponent = __fmul_rn(gate, -0x1.715476p+0f);
+    float exp;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(exp) : "f"(exponent));
+    return exp;
+}
+
+CUTLASS_DEVICE SwiGLUValues epilogue_swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float g) {
+    // FP32 exp underflows only where adding it to 1 already rounds away.
+    const auto a = __bfloat1622float2(gate);
+    const auto denom = __fadd2_rn({1.f, 1.f}, {short_gate_exp(a.x), short_gate_exp(a.y)});
+    const float2 sigmoid{math::fast_rcp(denom.x), math::fast_rcp(denom.y)};
+    const auto silu = __fmul2_rn(a, sigmoid);
+    const auto activation = __fmul2_rn(silu, __bfloat1622float2(up));
+    return {sigmoid, silu, activation, __fmul2_rn(activation, {g, g})};
+}
+
+CUTLASS_DEVICE void wait_gate_tape() {
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+}
+
+template <int I, class Tile>
+CUTLASS_DEVICE void prefetch_gate_stripe(Tile &s, const Args &a, int m, int n, int stripe) {
+    constexpr int values_per_copy = 8;
+    constexpr int copies_per_row = 128 / values_per_copy;
+    constexpr int per_plane = Tile::chunks_per_plane;
+    const int worker = threadIdx.x - 256;
+    CUTLASS_PRAGMA_UNROLL
+    for (int idx = worker; idx < 2 * per_plane; idx += 256) {
+        const int plane = idx / per_plane;
+        const int r = stripe * Tile::gate_rows + idx % per_plane / copies_per_row;
+        const int c = idx % copies_per_row * values_per_copy;
+        const auto *src = a.ab + (int64_t(m) * 128 + r) * (2 * I) + n + plane * I + c;
+        const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(&s.gate_tape[stripe & 1][idx]));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+    }
+    if (stripe == 0 && worker < 32) {
+        const auto *src = a.gate + m * 128 + worker * 4;
+        const auto dst = static_cast<uint32_t>(__cvta_generic_to_shared(s.route_weight + worker * 4));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
 template <int Threads, int I>
-CUTLASS_DEVICE void produce_gate_stripe(auto &stripe, const auto &s, const Args &a, int m, int n, int group) {
+CUTLASS_DEVICE void produce_gate_stripe(auto &stripe, auto &s, const Args &a, int m, int n, int group) {
     int tid = threadIdx.x % Threads, lane = tid % 32;
-    for (int local = tid / 32; local < 32; local += Threads / 32) {
+    for (int step = 0; step < 32 / (Threads / 32); ++step) {
+        const int local = tid / 32 + step * (Threads / 32);
         int r = group * 32 + local;
         int c = lane * 4;
         int64_t base = (int64_t(m) * 128 + r) * (2 * I) + n + c;
         alignas(8) BF gate[4], up[4], da[4], db[4];
         alignas(16) float u[4];
-        *reinterpret_cast<uint2 *>(gate) = *reinterpret_cast<const uint2 *>(a.ab + base);
-        *reinterpret_cast<uint2 *>(up) = *reinterpret_cast<const uint2 *>(a.ab + base + I);
+        auto *gate_src = reinterpret_cast<const uint2 *>(a.ab + base);
+        auto *up_src = reinterpret_cast<const uint2 *>(a.ab + base + I);
+        using Tile = std::remove_cvref_t<decltype(s)>;
+        if constexpr (Tile::stages_gate_tape) {
+            const auto *tape = reinterpret_cast<const BF *>(s.gate_tape[group & 1]);
+            gate_src = reinterpret_cast<const uint2 *>(tape + local * 128 + c);
+            up_src = reinterpret_cast<const uint2 *>(tape + (local + Tile::gate_rows) * 128 + c);
+        }
+        *reinterpret_cast<uint2 *>(gate) = *gate_src;
+        *reinterpret_cast<uint2 *>(up) = *up_src;
         auto grad4 = read_quad(reinterpret_cast<const BF *>(s.output + expert_output_offset<128>(r, c)));
         auto *du = reinterpret_cast<const float *>(&grad4);
-        float g = a.gate[m * 128 + r], sum = 0;
+        float g;
+        if constexpr (Tile::stages_gate_tape)
+            g = s.route_weight[r];
+        else
+            g = a.gate[m * 128 + r];
+        float sum = 0;
 #pragma unroll
         for (int j = 0; j < 4; j += 2) {
-            const auto value = swiglu(*reinterpret_cast<__nv_bfloat162 *>(gate + j),
-                                      *reinterpret_cast<__nv_bfloat162 *>(up + j), {g, g});
+            const auto gate_pair = *reinterpret_cast<const __nv_bfloat162 *>(gate + j);
+            const auto up_pair = *reinterpret_cast<const __nv_bfloat162 *>(up + j);
+            const auto grad = *reinterpret_cast<const float2 *>(du + j);
+            const auto value = epilogue_swiglu(gate_pair, up_pair, g);
             *reinterpret_cast<float2 *>(u + j) = value.weighted;
-#pragma unroll
-            for (int c = 0; c < 2; ++c) {
-                float x = gate[j + c], b = up[j + c], dy = du[j + c];
-                float sig = c ? value.sigmoid.y : value.sigmoid.x;
-                sum = __fadd_rn(sum, __fmul_rn(dy, c ? value.activation.y : value.activation.x));
-                const auto grad = swiglu_gradient<true>(dy, g, x, b, sig, c ? value.silu.y : value.silu.x);
-                da[j + c] = __float2bfloat16(grad.x);
-                db[j + c] = __float2bfloat16(grad.y);
-            }
+            const auto d_gate = __fmul2_rn(grad, value.activation);
+            sum = __fadd_rn(__fadd_rn(sum, d_gate.x), d_gate.y);
+            const auto a = __bfloat1622float2(gate_pair);
+            const auto b = __bfloat1622float2(up_pair);
+            const auto weighted = __fmul2_rn(grad, {g, g});
+            const float2 one{1.f, 1.f};
+            const auto deriv = __fadd2_rn(one, __fmul2_rn(a, __fadd2_rn(one, {-value.sigmoid.x, -value.sigmoid.y})));
+            const auto d_gate_input = __fmul2_rn(__fmul2_rn(weighted, b), __fmul2_rn(value.sigmoid, deriv));
+            const auto d_up_input = __fmul2_rn(weighted, value.silu);
+            *reinterpret_cast<__nv_bfloat162 *>(da + j) = __float22bfloat162_rn(d_gate_input);
+            *reinterpret_cast<__nv_bfloat162 *>(db + j) = __float22bfloat162_rn(d_up_input);
         }
         sum = warp_sum(sum);
         if (!lane)
             a.partial[(int64_t(m) * 128 + r) * (I / 128) + n / 128] = sum;
         *reinterpret_cast<float4 *>(&stripe.value[local][c ^ ((local / 4 % 8) * 4)]) =
             *reinterpret_cast<float4 *>(u);
-        int offset = c ^ ((local / 4 % 8) * 4);
-        *reinterpret_cast<uint2 *>(&stripe.da[local][offset]) = *reinterpret_cast<uint2 *>(da);
-        *reinterpret_cast<uint2 *>(&stripe.db[local][offset]) = *reinterpret_cast<uint2 *>(db);
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const BF *d = j ? db : da;
-            float sf = group_scale<8>(max4(d[0], d[1], d[2], d[3]));
-            if (!(lane % 8))
-                a.mid.store_group(int64_t(m) * 2 * I + n + j * I, r, lane / 8, sf);
-            *reinterpret_cast<uint32_t *>(a.mid.data + base + j * I) = pack4(d[0], d[1], d[2], d[3], sf);
+        uint4 duo;
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            const auto bits = __bfloat16_as_ushort(da[j]) | (uint32_t(__bfloat16_as_ushort(db[j])) << 16);
+            reinterpret_cast<unsigned *>(&duo)[j] = bits;
+            stripe.dab_words[dab_column_offset(local, c + j)] = bits;
         }
+        const auto packed = pack_paired_octet(duo);
+        if (!(lane % 8)) {
+            a.mid.store_group(int64_t(m) * 2 * I + n, r, lane / 8, __uint_as_float(packed.exp_da << 23));
+            a.mid.store_group(int64_t(m) * 2 * I + n + I, r, lane / 8, __uint_as_float(packed.exp_db << 23));
+        }
+        *reinterpret_cast<uint32_t *>(a.mid.data + base) = packed.da;
+        *reinterpret_cast<uint32_t *>(a.mid.data + base + I) = packed.db;
     }
 }
 
@@ -351,18 +521,45 @@ CUTLASS_DEVICE void consume_gate_stripe(const auto &stripe, const Args &a, int m
     store_columns32<Threads>(a.ut, m, n, I, group, [&](int r, int c) {
         return read_quad(&stripe.value[r][c ^ ((r / 4 % 8) * 4)]);
     });
-    for (int side = 0; side < 2; ++side)
-        store_columns32<Threads>(a.dat, m, n + side * I, 2 * I, group, [&](int r, int c) {
-            return read_quad(&(side ? stripe.db : stripe.da)[r][c ^ ((r / 4 % 8) * 4)]);
-        });
+    const int worker = threadIdx.x % Threads;
+    const int lane = worker % 8, row = lane * 4;
+    const int64_t base = int64_t(m) * (2 * I) + n;
+    for (int cg = (worker / 8) * 4; cg < 128; cg += Threads / 2) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) {
+            const int col = cg + c;
+            uint4 duo;
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < 4; ++j)
+                reinterpret_cast<unsigned *>(&duo)[j] = stripe.dab_words[dab_column_offset(row + j, col)];
+            const auto packed = pack_paired_octet(duo);
+            if (!lane) {
+                a.dat.store_group(base, col, group, __uint_as_float(packed.exp_da << 23));
+                a.dat.store_group(base + I, col, group, __uint_as_float(packed.exp_db << 23));
+            }
+            auto *dst = reinterpret_cast<uint32_t *>(a.dat.data) + (base + col) * 32 + group * 8 + lane;
+            dst[0] = packed.da;
+            dst[I * 32] = packed.db;
+        }
+    }
 }
 
 template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m, int n) {
+    using Tile = std::remove_cvref_t<decltype(s)>;
     for (int group = 0; group < 4; ++group) {
+        // The other buffer remains owned by the copy until the barrier below.
+        if constexpr (Tile::stages_gate_tape)
+            if (group < 3)
+                prefetch_gate_stripe<I>(s, a, m, n, group + 1);
         produce_gate_stripe<256, I>(s.stripe, s, a, m, n, group);
         ptx::sync_aligned(256, 1);
         consume_gate_stripe<256, I>(s.stripe, a, m, n, group);
-        ptx::sync_aligned(256, 1);
+        if constexpr (Tile::stages_gate_tape)
+            if (group < 3)
+                wait_gate_tape();
+        // The final stripe is covered by the epilogue's publication barrier.
+        if (group < 3)
+            ptx::sync_aligned(256, 1);
     }
 }
 
@@ -559,10 +756,24 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             n = task.n_cluster_idx * 128;
         if constexpr (Back && !DWFloat)
             if (dw) {
+                // Scratch can be overwritten once the previous store has
+                // read it. The final wait still completes all global writes.
                 if (tid == 256)
-                    ptx::tma_store_wait<0>();
+                    cute::tma_store_wait<0>();
                 ptx::sync_aligned(256, 1);
             }
+        if constexpr (Tile::stages_gate_tape) {
+            if (producer && n < I)
+                prefetch_gate_stripe<I>(s, a, m, n, 0);
+        } else if constexpr (Back) {
+            const int worker = threadIdx.x - 256;
+            const int r = worker / 2, col = (worker % 2) * 64;
+            if (producer && n < I && r < 64) {
+                const BF *gate = a.ab + (int64_t(m) * 128 + r) * (2 * I) + n + col;
+                asm volatile("prefetch.global.L1 [%0]; prefetch.global.L1 [%1];"
+                             :: "l"(gate), "l"(gate + I));
+            }
+        }
         unsigned acc = iter % accumulators;
         s.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
         ptx::tcgen05_after_thread_sync();
@@ -585,6 +796,9 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         } else
             read_bf16();
         s.tmem_empty_barriers[acc].arrive(0u);
+        if constexpr (Tile::stages_gate_tape)
+            if (producer && n < I)
+                wait_gate_tape();
         ptx::sync_aligned(256, 1);
         if (dw) {
             bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
@@ -620,11 +834,23 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     ptx::red_add_rel(activated + m, 1u);
             }
         } else {
-            if (n < H)
-                BackwardComm<World, SMs>::template return_tile<H, I, Back, 256>(
-                    io, a.partial, row, n, task.valid_m, tid - 256, z.local_return, [&](int r, int col) {
-                        return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
-                    });
+            if (n < H) {
+                auto read = [&](int r, int col) {
+                    return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
+                };
+                using Comm = BackwardComm<World, SMs>;
+                if constexpr (Tile::stages_gate_tape) {
+                    if (z.local_return)
+                        Comm::template return_tile_bulk<H, I>(
+                            io, a.partial, row, n, task.valid_m, tid - 256,
+                            reinterpret_cast<uint4 *>(s.gate_tape), read);
+                    else
+                        Comm::template return_tile<H, I, Back, 256>(
+                            io, a.partial, row, n, task.valid_m, tid - 256, false, read);
+                } else
+                    Comm::template return_tile<H, I, Back, 256>(
+                        io, a.partial, row, n, task.valid_m, tid - 256, z.local_return, read);
+            }
             if constexpr (!Back)
                 if (!Save && tid == 256)
                     ptx::red_add_rel(second_empty + Pool::block(m), 1u);

@@ -108,6 +108,14 @@ template <int Ranks, int SMs> struct BackwardComm {
                 ptx::red_add_rel(ready + start / 128, 1u);
         }
     }
+    template <int I>
+    CUTLASS_DEVICE static void return_partial(const BackwardIO &io, const float *partial, int row,
+                                              int slot, uint8_t *peer) {
+        float sum = 0;
+        for (int j = 0; j < I / 128; ++j)
+            sum += partial[int64_t(row) * (I / 128) + j];
+        reinterpret_cast<float *>(peer + io.dg_offset)[slot] = sum;
+    }
     template <int H, int I, bool ReturnGate, int Threads, class Read>
     CUTLASS_DEVICE static void return_tile(const BackwardIO &io, const float *partial, int row, int channel,
                                            int rows, int tid, bool slot_major, Read read) {
@@ -121,13 +129,32 @@ template <int Ranks, int SMs> struct BackwardComm {
             int64_t mailbox = slot_major ? int64_t(slot % io.topk) * io.capacity + slot / io.topk : slot;
             auto *dst = reinterpret_cast<cutlass::bfloat16_t *>(base + io.dx_offset) + mailbox * H + channel + col;
             *reinterpret_cast<uint4 *>(dst) = read(r, col);
-            if constexpr (ReturnGate) {
-                if (!channel && !col) {
-                    float sum = 0;
-                    for (int j = 0; j < I / 128; ++j)
-                        sum += partial[int64_t(row + r) * (I / 128) + j];
-                    reinterpret_cast<float *>(base + io.dg_offset)[slot] = sum;
-                }
+            if constexpr (ReturnGate)
+                if (!channel && !col)
+                    return_partial<I>(io, partial, row + r, slot, reinterpret_cast<uint8_t *>(base));
+        }
+    }
+    template <int H, int I, class Read>
+    CUTLASS_DEVICE static void return_tile_bulk(const BackwardIO &io, const float *partial, int row, int channel,
+                                                int rows, int worker, uint4 *scratch, Read read) {
+        constexpr int vectors_per_row = 128 / 8;
+        for (int j = worker; j < rows * vectors_per_row; j += 256)
+            scratch[j] = read(j / vectors_per_row, (j % vectors_per_row) * 8);
+        cutlass::arch::fence_view_async_shared();
+        ptx::sync_aligned(256, 1);
+        if (worker < rows) {
+            const int span = io.capacity * io.topk;
+            const int origin = io.origins[row + worker];
+            if (origin >= 0) {
+                const int slot = origin % span;
+                const auto mailbox = int64_t(slot % io.topk) * io.capacity + slot / io.topk;
+                auto *const peer = reinterpret_cast<uint8_t *>(io.peers[origin / span]);
+                auto *const dst = reinterpret_cast<BackwardIO::BF *>(peer + io.dx_offset) + mailbox * H + channel;
+                ptx::tma_store_1d(dst, scratch + worker * vectors_per_row, vectors_per_row * sizeof(uint4));
+                cute::tma_store_arrive();
+                if (!channel)
+                    return_partial<I>(io, partial, row + worker, slot, peer);
+                ptx::tma_store_wait<0>();
             }
         }
     }

@@ -26,7 +26,7 @@ template <int M, bool Back> struct EpilogueTile {
 template <int M> struct EpilogueTile<M, true> {
     struct Stripe {
         float value[32][128];
-        BF da[32][128], db[32][128];
+        uint32_t dab_words[32 * 128];
     };
     union alignas(1024) {
         Stripe stripe;
@@ -35,8 +35,20 @@ template <int M> struct EpilogueTile<M, true> {
     alignas(1024) cutlass::bfloat16_t output[M * 128];
 };
 
+template <bool Enabled> struct GateTapeStage {};
+template <> struct GateTapeStage<true> {
+    static constexpr int gate_rows = 32;
+    static constexpr int chunks_per_plane = gate_rows * 128 / 8;
+    alignas(1024) uint4 gate_tape[2][2 * chunks_per_plane];
+    alignas(16) float route_weight[128];
+};
+
+template <bool Back, int KTiles, int Depth>
+inline constexpr bool stage_gate_tape = Back && (!Depth || Depth * KTiles <= 4);
+
 template <int M, bool Back, int KTiles = 1, int Depth = 0>
-struct alignas(1024) Storage : EpilogueTile<M, Back> {
+struct alignas(1024) Storage : EpilogueTile<M, Back>, GateTapeStage<stage_gate_tape<Back, KTiles, Depth>> {
+    static constexpr bool stages_gate_tape = stage_gate_tape<Back, KTiles, Depth>;
     static constexpr int k_tiles = KTiles;
     static_assert(KTiles == 1 || KTiles == 2);
     static constexpr int rows = M, sf_rows = (M + 127) / 128 * 128;
