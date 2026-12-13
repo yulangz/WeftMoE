@@ -25,10 +25,20 @@ CUTLASS_DEVICE SwiGLUValues swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float
     const auto activation = __fmul2_rn(silu, __bfloat1622float2(up));
     return {sigmoid, silu, activation, __fmul2_rn(activation, weight)};
 }
+struct SwiGLUGradient {
+    __nv_bfloat162 da, db;
+};
+
 template <bool Quantized>
-CUTLASS_DEVICE float2 swiglu_gradient(float dy, float weight, float a, float b, float sig, float silu) {
-    const float deriv = Quantized ? __fadd_rn(1.f, __fmul_rn(a, 1.f - sig)) : fmaf(a, 1.f - sig, 1.f);
-    const float weighted = dy * weight;
-    return {weighted * b * (sig * deriv), weighted * silu};
+CUTLASS_DEVICE SwiGLUGradient swiglu_gradient(float2 du, float weight, __nv_bfloat162 gate, __nv_bfloat162 up,
+                                              const SwiGLUValues &value) {
+    const auto weighted = __fmul2_rn(du, {weight, weight});
+    const auto a = __bfloat1622float2(gate);
+    const auto b = __bfloat1622float2(up);
+    const float2 one{1.f, 1.f};
+    const auto complement = __fadd2_rn(one, {-value.sigmoid.x, -value.sigmoid.y});
+    const auto deriv = Quantized ? __fadd2_rn(one, __fmul2_rn(a, complement)) : __ffma2_rn(a, complement, one);
+    const auto da = __fmul2_rn(__fmul2_rn(weighted, b), __fmul2_rn(value.sigmoid, deriv));
+    return {__float22bfloat162_rn(da), __float22bfloat162_rn(__fmul2_rn(weighted, value.silu))};
 }
 } // namespace weftmoe::sm100

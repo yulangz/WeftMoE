@@ -312,9 +312,19 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
             return;
         }
 
-        if (channel < N)
-            BackwardComm<Ranks, SMs>::template return_tile<N, I, M>(io, g, segment, row + first_row, channel, rows,
-                                                                    local_tid);
+        if (channel < N) {
+            using Comm = BackwardComm<Ranks, SMs>;
+            if constexpr (FP4) {
+                static_assert(sizeof(s.transpose) >= sizeof(s.output));
+                Comm::template return_tile_bulk<N, I>(
+                    io, g.partial, row, channel, task.valid_m, epi * 32 + lane,
+                    reinterpret_cast<uint4 *>(s.transpose), [&](int r, int col) {
+                        return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
+                    });
+            } else {
+                Comm::template return_tile<N, I, M>(io, g, segment, row + first_row, channel, rows, local_tid);
+            }
+        }
         ptx::sync_aligned(epilogue_threads, 1);
     };
     auto combine = [&]() {

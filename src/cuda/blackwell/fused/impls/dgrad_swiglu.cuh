@@ -61,17 +61,13 @@ CUTLASS_DEVICE void backward_activation(const DgradState &g, cutlass::bfloat16_t
                 *reinterpret_cast<float2 *>(stripe->u + (r % 16) * 136 + col + j) = value.weighted;
             else
                 u[j / 2] = __float22bfloat162_rn(value.weighted);
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                int c = col + j + t;
-                const float du = float(tile[expert_output_offset<M>(r,c)]);
-                const float a = float(g.ab[index + j + t]), b = float(g.ab[index + I + j + t]);
-                const float sig = t ? value.sigmoid.y : value.sigmoid.x;
-                const auto grad = swiglu_gradient<FP4>(du, gate, a, b, sig, t ? value.silu.y : value.silu.x);
-                da[j + t] = BF(grad.x);
-                db[j + t] = BF(grad.y);
-                sum = __fadd_rn(sum, __fmul_rn(du, t ? value.activation.y : value.activation.x));
-            }
+            const auto du = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(
+                tile + expert_output_offset<M>(r, col + j)));
+            const auto grad = swiglu_gradient<FP4>(du, gate, gate_pair, up_pair, value);
+            *reinterpret_cast<__nv_bfloat162 *>(da + j) = grad.da;
+            *reinterpret_cast<__nv_bfloat162 *>(db + j) = grad.db;
+            const auto dg = __fmul2_rn(du, value.activation);
+            sum = __fadd_rn(__fadd_rn(sum, dg.x), dg.y);
         }
         BF *dst_da, *dst_db;
         if constexpr (FP4) {
