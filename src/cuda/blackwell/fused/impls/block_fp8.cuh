@@ -717,10 +717,10 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     ptx::fence_async_global();
                 }
             } else if constexpr (masked) {
-                // Lane zero issues the activation and scale TMAs. Cached
-                // readiness bits have already been acquired and fenced by it.
-                if (!producer && warp == 4 && tid % 32 == 0 && dependency.wait(b))
+                if (!producer && warp == 4) {
+                    dependency.wait(b);
                     ptx::fence_async_global();
+                }
             }
             unsigned part = b % KTiles;
             if (!part)
