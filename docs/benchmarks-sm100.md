@@ -2,8 +2,6 @@
 
 [单机 EP8 训练与 decode 汇总](../README.md#blackwell--sm103)
 
-[MoE epilogue 实验笔记](sm103-fp8-epilogue.md) 记录了 GLM 和 Qwen 的跨 tile 等待、行列量化、异步搬运，以及 FP8、BF16、NVFP4 的整层反向配对复测。
-
 ## 测试环境
 
 | 项目 | 配置 |

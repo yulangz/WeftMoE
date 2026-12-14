@@ -134,6 +134,36 @@ template <int Ranks, int SMs> struct BackwardComm {
                     return_partial<I>(io, partial, row + r, slot, reinterpret_cast<uint8_t *>(base));
         }
     }
+    // FP8 backward only. A warp resolves a batch of row destinations, then
+    // each half warp writes a single 256-byte row with sixteen vector stores.
+    template <int H, int I, class Read>
+    CUTLASS_DEVICE static void return_tile_vector(const BackwardIO &io, const float *partial, int row, int channel,
+                                                  int rows, int tid, bool slot_major, Read read) {
+        const int span = io.capacity * io.topk;
+        constexpr int active_warps = 2, group_rows = 16;
+        const int lane = tid % 32, warp = tid / 32;
+        if (warp >= active_warps)
+            return;
+#pragma unroll 1
+        for (int first = warp * group_rows; first < rows; first += active_warps * group_rows) {
+            const int r = first + lane;
+            const int origin = lane < group_rows && r < rows ? io.origins[row + r] : -1;
+            const int slot = max(0, origin) % span;
+            auto *peer = reinterpret_cast<uint8_t *>(io.peers[max(0, origin) / span]);
+            const int64_t mailbox = slot_major ? int64_t(slot % io.topk) * io.capacity + slot / io.topk : slot;
+            auto *dst = reinterpret_cast<BackwardIO::BF *>(peer + io.dx_offset) + mailbox * H + channel;
+            const uint64_t ptr = origin >= 0 ? reinterpret_cast<uint64_t>(dst) : 0;
+#pragma unroll
+            for (int j = 0; j < group_rows; j += 2) {
+                const int idx = j + lane / 16;
+                auto *out = reinterpret_cast<uint4 *>(__shfl_sync(0xffffffff, ptr, idx));
+                if (out)
+                    out[lane % 16] = read(first + idx, (lane % 16) * 8);
+            }
+            if (!channel && origin >= 0)
+                return_partial<I>(io, partial, row + r, slot, peer);
+        }
+    }
     template <int H, int I, class Read>
     CUTLASS_DEVICE static void return_tile_bulk(const BackwardIO &io, const float *partial, int row, int channel,
                                                 int rows, int worker, uint4 *scratch, bool slot_major, Read read) {

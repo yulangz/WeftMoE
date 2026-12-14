@@ -229,16 +229,21 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
     }
 }
 
-// Publish a transposed 128x128 panel for dW. Only dY needs to wait for incoming rows.
+// dW consumes whole 128-row blocks. Keep every column of a block on
+// one CTA so a single release covers all its transposed data and scales.
 template <int H, int Threads>
 CUTLASS_DEVICE void prepare_columns(PackedRows &rows, Panel src, Panel dst, int blocks, uint32_t *ready,
-                                    uint32_t *input = nullptr) {
+                                    const uint32_t *input = nullptr) {
     constexpr int barrier = Threads == 128 ? 3 : 4;
+    constexpr int panels = H / 128;
     const int tid = threadIdx.x % Threads;
-    for (int t = blockIdx.x; t < blocks * (H / 128); t += gridDim.x) {
-        int m = t / (H / 128), ch = t % (H / 128) * 128;
-        if (input) {
-            while (ptx::ld_acq(input + m) < H / 128) {
+    // Walk adjacent panels, then skip to this CTA's next block. Keep this
+    // loop flat to avoid the slower nested-loop codegen on SM103.
+    for (int t = blockIdx.x * panels; t < blocks * panels;) {
+        const int m = t / panels, ch = t % panels * 128;
+        const bool last = ch + 128 == H;
+        if (input && !ch) {
+            while (ptx::ld_acq(input + m) < panels) {
             }
             ptx::fence_async_global();
         }
@@ -257,10 +262,14 @@ CUTLASS_DEVICE void prepare_columns(PackedRows &rows, Panel src, Panel dst, int 
                 float sf = __uint_as_float(((rows.scale[r] >> (c / 32 * 8)) & 255u) << 23);
                 return float4{q.x * sf, q.y * sf, q.z * sf, q.w * sf};
             });
-        ptx::fence_async_global();
+        // Only the last panel publishes to the async consumer. The shared
+        // staging buffer still needs a barrier before each reuse.
+        if (last)
+            ptx::fence_async_global();
         ptx::sync_aligned(Threads, barrier);
-        if (!tid)
-            ptx::red_add_rel(ready + m, 1u);
+        if (!tid && last)
+            ptx::red_add_rel(ready + m, panels);
+        t += last ? 1 + (gridDim.x - 1) * panels : 1;
     }
 }
 template <int I, int M>
@@ -619,6 +628,9 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     auto *mask = reinterpret_cast<uint64_t *>(a.ready + ((3 * blocks + 7) & ~1));
     auto *first_empty = reinterpret_cast<uint32_t *>(mask) + (masked ? 2 * blocks : 0),
          *second_empty = first_empty + Ring;
+    // dX stores depend on the FC1 reduction length. Keep the I/H test
+    // for X staging separate: short reductions also favor vectors at 2I > H.
+    constexpr bool vector_return = I <= 512;
     constexpr int pull_tasks = H / 128;
     BackwardIO io{};
     io.peers = reinterpret_cast<const int64_t *>(a.peer);
@@ -842,8 +854,14 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                 if constexpr (Back) {
                     // GIN packs token-major slots on the local rail peer. Single-node
                     // combine reads slot-major rows from the original token rank.
-                    Comm::template return_tile_bulk<H, I>(
-                        io, a.partial, row, n, task.valid_m, tid - 256, s.dx_rows, z.local_return, read);
+                    // For short FC1 reductions, two vector writers avoid the
+                    // shared-memory repack and drain of the bulk path.
+                    if constexpr (vector_return)
+                        Comm::template return_tile_vector<H, I>(
+                            io, a.partial, row, n, task.valid_m, tid - 256, z.local_return, read);
+                    else
+                        Comm::template return_tile_bulk<H, I>(
+                            io, a.partial, row, n, task.valid_m, tid - 256, s.dx_rows, z.local_return, read);
                 } else {
                     Comm::template return_tile<H, I, Back, 256>(
                         io, a.partial, row, n, task.valid_m, tid - 256, z.local_return, read);
