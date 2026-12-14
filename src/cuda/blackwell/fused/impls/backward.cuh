@@ -73,6 +73,10 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     static_assert(!FP4 || M == 128);
     constexpr int groups = 2, compute_warp = 4, epi_warp = compute_warp + 4;
     constexpr int epilogue_threads = 128 * groups;
+    // NVFP4 reuses the activation transpose buffer. BF16 stages 64 rows (16 KiB)
+    // at a time so the M256 tile still fits with four operand stages.
+    constexpr int return_rows = FP4 ? M : 64;
+    constexpr int return_bytes = return_rows * 128 * sizeof(cutlass::bfloat16_t);
     struct Pipes {
         Barrier full_barriers[Stages], empty_barriers[Stages], tmem_full_barriers[2], tmem_empty_barriers[2];
         CUTLASS_DEVICE void init() {
@@ -92,7 +96,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         uint32_t smem_sfa[Stages][FP4 ? 128 * K / 64 : 1], smem_sfb[Stages][FP4 ? 128 * K / 64 : 1];
         alignas(1024) cutlass::bfloat16_t output[M * 128];
         Pipes pipe;
-        alignas(16) uint8_t transpose[FP4 ? groups * sizeof(ActivationStripe) : 1];
+        alignas(16) uint8_t transpose[FP4 ? groups * sizeof(ActivationStripe) : return_bytes];
         alignas(128) uint8_t gather_scratch[FP4 ? 24 * 1024 : 8 * (N % 1024 == 0 ? 1024 : N % 512 == 0 ? 512 : 256)];
         Barrier gather_barriers[8], returned;
         Barrier task_full[2], task_empty[2];
@@ -313,16 +317,23 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         }
 
         if (channel < N) {
-            using Comm = BackwardComm<Ranks, SMs>;
-            if constexpr (FP4) {
-                static_assert(sizeof(s.transpose) >= sizeof(s.output));
-                Comm::template return_tile_bulk<N, I>(
-                    io, g.partial, row, channel, task.valid_m, epi * 32 + lane,
+            static_assert(sizeof(s.transpose) >= return_bytes);
+            auto return_chunk = [&](int first, int count) {
+                BackwardComm<Ranks, SMs>::template return_tile_bulk<N, I>(
+                    io, g.partial, row + first, channel, count, epi * 32 + lane,
                     reinterpret_cast<uint4 *>(s.transpose), [&](int r, int col) {
-                        return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
+                        return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(first + r, col));
                     });
+            };
+            if constexpr (FP4) {
+                return_chunk(0, task.valid_m);
             } else {
-                Comm::template return_tile<N, I, M>(io, g, segment, row + first_row, channel, rows, local_tid);
+                for (int first = 0; first < M && first < task.valid_m; first += return_rows) {
+                    // Every issuer must finish its bulk group before any warp refills scratch.
+                    if (first)
+                        ptx::sync_aligned(epilogue_threads, 1);
+                    return_chunk(first, min(return_rows, int(task.valid_m) - first));
+                }
             }
         }
         ptx::sync_aligned(epilogue_threads, 1);

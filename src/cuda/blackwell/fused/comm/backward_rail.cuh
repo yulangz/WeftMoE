@@ -50,6 +50,9 @@ CUTLASS_DEVICE void return_gradients(const BackwardRail &rail, Comm &comm) {
         auto mailbox = [&](int slot) -> int64_t {
             return SlotMajor ? int64_t(slot % k) * io.capacity + slot / k : slot;
         };
+        // TODO: Benchmark bulk TMA for local mailbox -> GIN send-buffer packing.
+        // Keep dX aligned (the inline FP32 dGate shifts successive rows by 4 B)
+        // and drain stores before the rail's inter-node gin.put.
         for (int index = warp; index < slots * w.nodes; index += gridDim.x * 4) {
             int peer = index / slots, pos = w.prefix[index];
             if (peer == w.node || pos == (index % slots ? w.prefix[index - 1] : 0))

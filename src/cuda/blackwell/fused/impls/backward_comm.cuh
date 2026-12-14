@@ -158,14 +158,6 @@ template <int Ranks, int SMs> struct BackwardComm {
             }
         }
     }
-    template <int H, int I, int M>
-    CUTLASS_DEVICE static void return_tile(const BackwardIO &io, const DgradState &g, const cutlass::bfloat16_t *tile,
-                                           int row, int channel, int rows, int tid) {
-        return_tile<H, I, true, 128>(io, g.partial, row, channel, rows, tid, true, [&](int r, int col) {
-            auto *src = tile + expert_output_offset<M>(r,col);
-            return *reinterpret_cast<const uint4 *>(src);
-        });
-    }
     template <int H, int Experts, bool ReturnGate = true> CUTLASS_DEVICE void combine() {
         // Publish all of this rank's return stores before any peer reads its slots.
         const uint32_t epoch = ptx::ld_acq(workspace.get_launch_epoch_ptr()) + 1u;
