@@ -31,6 +31,9 @@ template <int M> struct EpilogueTile<M, true> {
     union alignas(1024) {
         Stripe stripe;
         PackedRows x_rows;
+        // FC1 dGrad runs after the X transpose and in a separate epilogue
+        // from the gate stripes. Reuse their 32 KiB even with five K stages.
+        uint4 dx_rows[M * 128 / 8];
     };
     alignas(1024) cutlass::bfloat16_t output[M * 128];
 };

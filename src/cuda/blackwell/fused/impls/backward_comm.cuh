@@ -136,7 +136,7 @@ template <int Ranks, int SMs> struct BackwardComm {
     }
     template <int H, int I, class Read>
     CUTLASS_DEVICE static void return_tile_bulk(const BackwardIO &io, const float *partial, int row, int channel,
-                                                int rows, int worker, uint4 *scratch, Read read) {
+                                                int rows, int worker, uint4 *scratch, bool slot_major, Read read) {
         constexpr int vectors_per_row = 128 / 8;
         for (int j = worker; j < rows * vectors_per_row; j += 256)
             scratch[j] = read(j / vectors_per_row, (j % vectors_per_row) * 8);
@@ -147,7 +147,7 @@ template <int Ranks, int SMs> struct BackwardComm {
             const int origin = io.origins[row + worker];
             if (origin >= 0) {
                 const int slot = origin % span;
-                const auto mailbox = int64_t(slot % io.topk) * io.capacity + slot / io.topk;
+                const auto mailbox = slot_major ? int64_t(slot % io.topk) * io.capacity + slot / io.topk : slot;
                 auto *const peer = reinterpret_cast<uint8_t *>(io.peers[origin / span]);
                 auto *const dst = reinterpret_cast<BackwardIO::BF *>(peer + io.dx_offset) + mailbox * H + channel;
                 ptx::tma_store_1d(dst, scratch + worker * vectors_per_row, vectors_per_row * sizeof(uint4));

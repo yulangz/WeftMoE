@@ -1,6 +1,6 @@
 # B300 MoE 实验笔记 | 从 FP8 SwiGLU 等待到三种精度的反向优化
 
-在 GLM-5.3-Flash 的单层 routed MoE 上，FP8 反向耗时从 **105.717 ms 降到 97.848 ms**。176 对相邻测量的耗时降幅中位数为 **7.854%**，95% 置信区间为 **7.162%–8.431%**。收益来自两段 epilogue 的组合。FC2 dGrad 之后减少重算和行列量化的指令与访存，FC1 dGrad 之后复用已空闲的共享内存批量返回 dX。
+在 GLM-5.3-Flash 的单层 routed MoE 上，首版 FP8 反向耗时从 **105.717 ms 降到 97.848 ms**。176 对相邻测量的耗时降幅中位数为 **7.854%**，95% 置信区间为 **7.162%–8.431%**。收益来自两段 epilogue 的组合。FC2 dGrad 之后减少重算和行列量化的指令与访存，FC1 dGrad 之后复用已空闲的共享内存批量返回 dX。后续统一各路径的 bulk 写回后，Qwen 五级流水相对向量写回的反向耗时增加 **9.03%**，见[增量对照](#fp8-bulk)。
 
 在同一负载下，NVFP4 反向节省 **2.692%**，BF16 向量求导叠加分块 bulk 后的整层差异未达到统计显著。第 6 节记录了两条路径各自保留的优化、分批结果和前向对照。最终只保留反向优化，三种精度的前向均沿用原实现。
 
@@ -132,9 +132,9 @@ FC2 dGrad 得到 dU 后，门控 epilogue 依次生产行和列数据。FC1 dGra
 1. **向量重算。** 用 FP32 双元素运算并行处理相邻通道。dA = (dU × g) × B × SiLU′(A)，dB = (dU × g) × SiLU(A)。路由梯度累加 dU × SiLU(A) × B，保留原 FP32 累加顺序。
 2. **成对量化。** 同一坐标的 BF16 dA、dB 放入一个 32 位字，每个 lane 处理四个坐标。八个 lane 组成 32 元素组，在偏移 4、2、1 的三次 shuffle 中同时归约两个峰值。分别生成两个 E8M0 指数，按各自因子缩放，转换为 E4M3 后拆回两个原始平面。极端指数走 FP32 分支。列路径从同一份 BF16 数据按 32 行重新求尺度，避免从行 FP8 二次量化。
 3. **异步读 tape。** warp 8–15 的 256 个 epilogue 线程各用 16 B 的 `cp.async`，合计每个 stripe 搬 32 行 × 128 通道 × 两个 BF16 平面，共 16 KiB。两个缓冲轮换。第一组在等 TMEM 前启动，warp 8 同时搬入 512 B 路由权重。计算当前组时预取下一组，逐线程 wait 后通过 256 线程屏障交接，最后一组复用发布屏障。
-4. **返回 dX。** FC1 dGrad 将每行 128 个 BF16 整理为连续 256 B，复用此时已空闲的 32 KiB tape 缓冲。线程做 async-proxy fence 并同步后，每个有效行由一个 lane 发起 `cp.async.bulk.global.shared::cta.bulk_group`，提交并等待完整写回。目标是原 token 所在 rank 的路由槽。该 rank 随后按原顺序合并 top-k 贡献。dGate 仍按原槽写 FP32。对 dW 的独立暂存区，覆写前只等源读取完成，退出前再等全局写完。
+4. **返回 dX。** FC1 dGrad 将每行 128 个 BF16 整理为连续 256 B，首版复用此时已空闲的 32 KiB tape 缓冲，统一版复用门控求导暂存区。线程做 async-proxy fence 并同步后，每个有效行由一个 lane 发起 `cp.async.bulk.global.shared::cta.bulk_group`，提交并等待完整写回。单机目标是原 token 所在 rank 的路由槽。该 rank 随后按原顺序合并 top-k 贡献。dGate 仍按原槽写 FP32。对 dW 的独立暂存区，覆写前只等源读取完成，退出前再等全局写完。
 
-共享暂存按反向 K 流水占用选择。最多四个 K128 槽时可用，逐行 bulk 还要求 `local_return`。GLM 动态共享内存从 187,392 增至 221,184 B。Qwen 五槽已占 212,992 B，继续直接读取 tape 和向量写回。实现见 [共享布局](../src/cuda/blackwell/fused/mma/block_fp8.cuh)、[门控与流水](../src/cuda/blackwell/fused/impls/block_fp8.cuh) 和 [返回通信](../src/cuda/blackwell/fused/impls/backward_comm.cuh)。
+首版按反向 K 流水占用选择 tape 暂存。最多四个 K128 槽时可用，当时逐行 bulk 还要求 `local_return`。GLM 动态共享内存从 187,392 增至 221,184 B。Qwen 五槽已占 212,992 B，首版直接读取 tape 并用向量写回。实现见 [共享布局](../src/cuda/blackwell/fused/mma/block_fp8.cuh)、[门控与流水](../src/cuda/blackwell/fused/impls/block_fp8.cuh) 和 [返回通信](../src/cuda/blackwell/fused/impls/backward_comm.cuh)。
 
 **实测**
 
@@ -235,10 +235,10 @@ BF16 的完整 M256 输出有 256 行 × 256 B，共 64 KiB。BF16 路径增加 
 假设源 token 在节点 A 的 2 号卡，专家在节点 B 的 5 号卡。编号指同一节点内 EP 组的相对序号。
 
 1. 输入按 [NCCL rail](../src/cuda/blackwell/fused/comm/gin.cuh) 从 A2 分发到 B2，B5 在节点内取数。前向保存的 origin 含本节点的 2 号卡以及源节点、行和路由槽的索引。
-2. 返回时 B5 通过节点内映射写 B2 的 mailbox。BF16 和 NVFP4 的反向 dX 使用 bulk TMA。FP8 的 [GIN 分支](../src/cuda/blackwell/fused/impls/block_fp8.cuh) 仍向按 token 排列的槽做向量写，当前 bulk 函数按槽排列。前向的专家结果沿用向量写。
+2. 返回时 B5 通过节点内映射写 B2 的 mailbox。三种精度的反向 dX 均使用 bulk TMA。BF16 和 NVFP4 按槽排列，FP8 的 [GIN 分支](../src/cuda/blackwell/fused/impls/block_fp8.cuh) 按 token 排列。前向的专家结果沿用向量写。
 3. [反向返回](../src/cuda/blackwell/fused/comm/backward_rail.cuh) 在节点内同步后由 B2 按 prefix 打包有效的 dX 和 dGate，跨节点通过 `gin.put` 送往 A2。A2 等到对应信号后合并本地和远端贡献。若源和专家同节点，则直接读取本地槽。[前向返回](../weftmoe/blackwell_multinode.py) 由 Triton 完成打包和最终归约，跨节点走同一条 rail。BF16 和 NVFP4 的双窗口流水也使用这套返回顺序。
 
-TODO 分别标在 FP8 节点内写入和反向发送前的本地打包。后者每行紧跟一个 FP32 dGate，行距为 `2H + 4` 字节，测试 TMA 需处理对齐和排空。跨节点传输仍由 NCCL GIN 负责。BF16 的 GLM、Qwen 以及 NVFP4 的 GLM 模板均编译通过了 `WEFT_USE_GIN` 分支。这里的拓扑依据代码，所有性能数据只覆盖单节点 EP8。
+剩余 TODO 位于反向跨节点发送前的本地打包。这里每行紧跟一个 FP32 dGate，行距为 `2H + 4` 字节，测试 TMA 需处理对齐和排空。跨节点传输仍由 NCCL GIN 负责。BF16 的 GLM、Qwen 以及 NVFP4 的 GLM 模板均编译通过了 `WEFT_USE_GIN` 分支。这里的拓扑依据代码，所有性能数据只覆盖单节点 EP8。
 
 **前向 loader 对照**
 
@@ -271,7 +271,7 @@ TODO 分别标在 FP8 节点内写入和反向发送前的本地打包。后者�
 
 八卡逐位核对前向输出、训练缓存、dX、路由梯度及两组权重梯度。GLM 覆盖三次原生复用和两次同址反向操作数检查，另测偏斜 4,099 tokens、FP32 dW、两个复用周期。独立 GPU 数值检查覆盖 32,768 种非负 BF16 峰值和 16,252,928 个 BF16/尺度组合，均零差异。
 
-Qwen 五级路径的 24 对 BWD 为 28.264 → 28.121 ms，Δ −0.173 ms [−0.200, −0.110]。GLM 的收益只适用于上述已测负载。
+Qwen 五级向量写回路径的 24 对 BWD 为 28.264 → 28.121 ms，Δ −0.173 ms [−0.200, −0.110]。GLM 的收益只适用于上述已测负载。
 
 以下命令可用仓库入口检查相同形状的 BWD。常规 benchmark 会逐样本生成路由，表中的配对实验在全部样本上复用一份固定路由。
 
@@ -284,3 +284,39 @@ WEFTMOE_SM103_DIE_AFFINITY=1 torchrun --standalone --nproc-per-node=8 \
   --token-std-fraction 0 --route-bias-std 0.5 --seed 123 \
   --backward-only --warmups 9 --samples 88
 ```
+
+<a id="fp8-bulk"></a>
+
+## 7. FP8 反向统一使用 bulk TMA 返回 dX
+
+**猜想**
+
+Qwen 五级流水没有额外的 gate/up 双缓冲。若能复用其他暂存区，便可保留五级流水，同时让单机和多机都用逐行 bulk TMA。
+
+**验证与实现**
+
+[FP8 共享内存](../src/cuda/blackwell/fused/mma/block_fp8.cuh) 中的 X 列转换和门控求导共用 32 KiB。使用这块内存的 X 转换在 epilogue 循环前结束。FC2 dGrad 求导和 FC1 dGrad 写回由同一组线程处理不同任务，任务间有 256 线程屏障。dX 的输入来自另一块独立的 swizzle 输出区。这样可将一整块 128 行 × 256 B 的连续 dX 放入同一 union，无需增加共享内存。GLM 四级仍占 221,184 B，Qwen 五级仍占 212,992 B。
+
+[返回函数](../src/cuda/blackwell/fused/impls/backward_comm.cuh) 按布局计算目的地址。设 slot 为原始槽编号，K 为 top-k，C 为容量。单机使用 `(slot % K) * C + slot / K`，FP8 多机直接用 `slot`，以匹配 GIN 按 token 打包的顺序。每个有效行由一个 lane 发起 256 B 的一维 bulk 写回。提交后等完整写入，所有 epilogue 线程会合后才能覆盖共享缓冲。首个通道块照旧单独写 FP32 dGate。前向、跨机打包和网络传输保持原样。
+
+**实测**
+
+本轮机器与前表的 GPU UUID 不同。使用同一份 128K 调优参数，按新 JIT 键绑定，重编译 `ac62984` 和统一版。单机 SM103、EP8、aff1，固定输入和路由，走原生分配。取每次整层 BWD 的八卡最大 CUDA event，逐对交错，第二批反转起始顺序。每批 Qwen 预热 6 对、测 48 对，GLM 预热 5 对、测 32 对。95% 区间由各批内连续 8 对环形分块重采样 5,000 次得到。正数表示变慢。
+
+| 形状与变化 | 对数 | p50（ms） | 配对 Δ（ms） | 配对耗时变化 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen 五级，向量写改为 bulk | 96 | 28.261 → 30.811 | +2.552 [+2.530, +2.568] | +9.031% [+8.934%, +9.116%] |
+| GLM 四级，原有 bulk 改用门控暂存区 | 64 | 91.981 → 93.041 | +1.038 [−0.813, +2.299] | +1.149% [−0.878%, +2.563%] |
+
+Qwen 全部 96 对更慢，融合核窗口的配对 Δ 为 +2.557 ms。GLM 的差异无法与波动区分。本表基准已经包含此前的 epilogue 优化，不能与其他机器测得的首版降幅直接相加。
+
+**能否靠移动等待或减少重排消除 Qwen 的退化？**
+
+每项与 `ac62984` 单独配对。只等共享内存读完、发布前再排空全局写，16 对慢 9.08%。让 TMEM 读出直接写入带 8 个 BF16 填充的连续行，16 对慢 9.16%。两者叠加慢 8.77%。把等待移到下一次覆盖暂存前以及发布前，24 对慢 8.91%。分摊到 8 个 warp 或每个 warp 集中交给一个 lane 发起，四组各 12 对，慢 8.39% 至 9.41%。这些变体都未消除退化，无法把差距单独归给屏障、重排或某一条硬件指令。最终沿用逐轮完整等待。
+
+**正确性与边界**
+
+- 单节点两种 128K 形状均逐位比对前向输出、tape、dX、dGate、dW1、dW2。GLM 另测偏斜 4,099 tokens、FP32 dW、两次输入变化和同址行列操作数复用。
+- 另在单节点八卡上将反向的 `local_return` 设为 0，直接比较 token-major mailbox。按两种形状各跑两轮 4,099 tokens，重排槽号并留出空槽，两臂用不同的哨兵字节预填。每卡分别核对 29,810 和 29,811 个有效槽，dX、dGate 和两组 dW 逐位一致，空槽未被覆盖。这项诊断跳过了跨节点发送和最终合并。
+- 反汇编中，Qwen 反向的 `UBLKCP.G.S` 从一个静态位置增加到两个。两种形状的 FP8 前向以及 GLM 的 BF16 和 NVFP4 反向，执行段和常量段均与 `ac62984` 一致。FP8 的 GLM 四级、Qwen 四级和五级 GIN 模板编译通过。未实测跨节点性能。
+- 八卡运行 `TEST_ZERO_RANK=1 TEST_ROW_SCALES=1 torchrun --standalone --nproc-per-node=8 tests/torchrun_fp8.py` 通过。FP8 生命周期、验证和功能测试共通过 116 项，另有 2 项 SM90 专用测试跳过。

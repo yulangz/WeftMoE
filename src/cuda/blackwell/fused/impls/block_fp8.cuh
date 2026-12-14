@@ -839,19 +839,15 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(r, col));
                 };
                 using Comm = BackwardComm<World, SMs>;
-                // TODO: Benchmark bulk TMA for the node-local hop of FP8 GIN returns.
-                // Its mailbox is token-major, while return_tile_bulk assumes slot-major.
-                if constexpr (Tile::stages_gate_tape) {
-                    if (z.local_return)
-                        Comm::template return_tile_bulk<H, I>(
-                            io, a.partial, row, n, task.valid_m, tid - 256,
-                            reinterpret_cast<uint4 *>(s.gate_tape), read);
-                    else
-                        Comm::template return_tile<H, I, Back, 256>(
-                            io, a.partial, row, n, task.valid_m, tid - 256, false, read);
-                } else
+                if constexpr (Back) {
+                    // GIN packs token-major slots on the local rail peer. Single-node
+                    // combine reads slot-major rows from the original token rank.
+                    Comm::template return_tile_bulk<H, I>(
+                        io, a.partial, row, n, task.valid_m, tid - 256, s.dx_rows, z.local_return, read);
+                } else {
                     Comm::template return_tile<H, I, Back, 256>(
                         io, a.partial, row, n, task.valid_m, tid - 256, z.local_return, read);
+                }
             }
             if constexpr (!Back)
                 if (!Save && tid == 256)

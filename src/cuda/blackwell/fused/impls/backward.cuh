@@ -321,7 +321,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
             auto return_chunk = [&](int first, int count) {
                 BackwardComm<Ranks, SMs>::template return_tile_bulk<N, I>(
                     io, g.partial, row + first, channel, count, epi * 32 + lane,
-                    reinterpret_cast<uint4 *>(s.transpose), [&](int r, int col) {
+                    reinterpret_cast<uint4 *>(s.transpose), true, [&](int r, int col) {
                         return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(first + r, col));
                     });
             };
