@@ -91,12 +91,16 @@ class TensorRuntime:
         build_error = None
         affinity_requested = False
         die_affinity = False
+        affinity_error = None
         if capability[0] == 10:
             try:
                 from . import blackwell_locality as locality
                 from .blackwell_cutlass import native
                 affinity_requested = locality.requested()
-                die_affinity = locality.enabled()
+                die_affinity, affinity_error = locality.status()
+                if affinity_error:
+                    # Bound compiler diagnostics sent over the existing EP handshake.
+                    affinity_error = affinity_error[:1024]
                 if (capability == (10, 3) and self.precision == "fp8" and self.nodes > 1
                         and os.environ.get("WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN") != "1"):
                     raise ValueError("Multi-node SM103 FP8 requires WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1 on all EP ranks")
@@ -111,16 +115,16 @@ class TensorRuntime:
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
             die_affinity=affinity_requested,
         )
-        dist.all_gather_object(requests, (request, build_error, die_affinity), group=group)
+        dist.all_gather_object(requests, (request, build_error, affinity_error), group=group)
         for _, error, _ in requests:
             if error is not None:
                 raise ValueError(f"Blackwell preparation failed: {error}")
         if any(r != request for r, _, _ in requests):
             raise ValueError("EP ranks requested incompatible WeftMoE configurations")
         if die_affinity:
-            unavailable = [i for i, (_, _, ok) in enumerate(requests) if not ok]
+            unavailable = [i for i, (_, _, reason) in enumerate(requests) if reason is not None]
             if unavailable:
-                locality.disable_for_peer(torch.cuda.current_device(), unavailable)
+                locality.disable_for_peer(torch.cuda.current_device(), unavailable, requests[unavailable[0]][2])
                 die_affinity = False
         self.die_affinity = die_affinity
         self.die_local_bf16 = die_affinity and self.precision == "bf16"

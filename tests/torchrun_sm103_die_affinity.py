@@ -1,6 +1,7 @@
 """Compare both SM103 locality modes on the same routes, weights and gradients."""
 
 import os
+import warnings
 
 import torch
 import torch.distributed as dist
@@ -37,7 +38,7 @@ def inject_peer_failure():
         def fail(device):
             raise RuntimeError("injected SM topology failure")
 
-        blackwell_locality._supported.cache_clear()
+        blackwell_locality._probe_failure.cache_clear()
         blackwell_locality.mapping = fail
     return True
 
@@ -74,7 +75,12 @@ def check_peer_fallback(weights, data, experts):
     for precision, reference in expected.items():
         # Exercise the first negotiation independently for every precision.
         blackwell_locality._peer_disabled.clear()
-        actual = run(precision)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            actual = run(precision)
+        if dist.get_rank() != dist.get_world_size() - 1:
+            # The local probe succeeded. The warning must explain the remote failure.
+            assert any("injected SM topology failure" in str(w.message) for w in caught)
         for a, b in zip(actual, reference, strict=True):
             assert torch.isfinite(a).all() and different_bits(a, b).item() == 0
         if not dist.get_rank():

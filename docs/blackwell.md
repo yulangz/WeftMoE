@@ -153,7 +153,11 @@ y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, 
 - `CUDA_HOME` 指向带 13.4 及以上头文件和 nvcc 的 Toolkit。首次构建需要能编译 PyTorch CUDA 扩展的环境，见[安装](#安装)。PyTorch 须提供可用的 `torch.cuda.CUDAPluggableAllocator`、`MemPool` 和 `use_mem_pool`。本机已验证 PyTorch 2.13.0+cu130 搭配 CUDA 13.4 Toolkit 和对应的用户态驱动。
 - 每个进程首次使用一张卡时，在两个域分别试分配并核对归属。即使命中磁盘拓扑缓存也会验证分配。无有效缓存时还要能测出两个稳定的 SM 域。
 
-如果检查失败，WeftMoE 发出包含原因的 `RuntimeWarning`，在本进程内按设备记住回退结果。EP 组在创建 runtime 时协商，有 rank 不支持则全组关闭，并让该进程后续的同卡权重准备沿用普通布局。各 rank 的开关设置须一致。建议先创建 runtime，再准备权重，通过 `runtime.die_affinity` 确认实际模式。已经准备好的权重不会自动转换。切换布局时需要重新创建 runtime 并重新准备权重。显存不足和必需计算后端构建失败仍会报错。
+在构建亲和扩展前，[`_check_driver`](../weftmoe/blackwell_locality.py) 通过 `cuDeviceGetAttribute` 确认设备报告两个 locality domain 且支持内存池。判断依据是实际查询和分配结果。驱动检查失败时，告警给出失败的查询、CUDA 错误名和错误码、进程加载的 `libcuda.so.1` 路径以及 `cuDriverGetVersion` 报告的 Driver API 版本。可在启动 worker 的环境中运行 `python -c 'from weftmoe.blackwell_locality import status; print(status())'` 查看当前卡的探测结果。
+
+例如，Toolkit 已升级到 13.4，但进程仍加载 `/usr/local/cuda-13.0/compat/libcuda.so.580.126.20` 时，本机查询 `CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT` 得到 `CUDA_ERROR_INVALID_VALUE (1)`，Driver API 为 13.0。检查启动环境的 `LD_LIBRARY_PATH`，确保加载支持 CUDA 13.4 locality domain 的驱动库后重启 worker。
+
+如果检查失败，WeftMoE 发出包含原因的 `RuntimeWarning`，在本进程内按设备记住回退结果。EP 组在创建 runtime 时协商，有 rank 不支持则全组关闭。其余 rank 的告警会列出失败的 rank 并附上其中一个的失败原因，后续同卡权重准备沿用普通布局。各 rank 的开关设置须一致。建议先创建 runtime，再准备权重，通过 `runtime.die_affinity` 确认实际模式。已经准备好的权重不会自动转换。切换布局时需要重新创建 runtime 并重新准备权重。显存不足和必需计算后端构建失败仍会报错。
 
 启用后，训练在加载或更新参数后调用 `ready = runtime.prepare_training_weights(w1, w2)`。BF16/NVFP4 的每个 micro-batch 复用 `runtime.forward(x, ids, gates, *ready)`，FP8 调用 `runtime.forward_fp8(x, ids, gates, ready)`；使用 autograd 时传 `moe(runtime, x, ids, gates, w1, w2, prepared_weights=ready)`。prefill 和 decode 共用上文准备的推理权重。三个入口都要求权重事先就位。
 
