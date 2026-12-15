@@ -184,6 +184,9 @@ template <int Ranks, int SMs> struct BackwardComm {
                 cute::tma_store_arrive();
                 if (!channel)
                     return_partial<I>(io, partial, row + worker, slot, peer);
+                // PTX ISA, Async Proxy: bulk completion includes a generic-async proxy fence.
+                // Each issuer waits for the write before s.returned publishes the mailbox.
+                // A .read wait alone would only allow reuse of the shared scratch.
                 ptx::tma_store_wait<0>();
             }
         }
