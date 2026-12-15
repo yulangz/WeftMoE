@@ -36,9 +36,11 @@ def test_dual_weight_pack_matches_both_orientations(scales):
 
 
 def test_die_local_transpose_bytes_and_scale_placement():
-    from weftmoe.blackwell_locality import _native
+    from weftmoe.blackwell_locality import _native, enabled
     from weftmoe.nvfp4 import prepare_training_weights
 
+    if not enabled():
+        pytest.skip("requires CUDA locality domains")
     params = [
         torch.randn(shape, device="cuda", dtype=torch.bfloat16)
         for shape in ((3, 768, 768), (3, 768, 384))
@@ -52,3 +54,30 @@ def test_die_local_transpose_bytes_and_scale_placement():
             assert [_native().ordinal(t.data_ptr()) for t in (low, high)] == [0, 1]
             combined = torch.cat([t.reshape(3, -1) for t in (low, high)], dim=1)
             assert torch.equal(combined, expected.reshape_as(combined))
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_repack_keeps_captured_layout_and_addresses(local, monkeypatch):
+    from weftmoe import blackwell_locality
+    from weftmoe.nvfp4 import prepare_nvfp4_weights
+
+    if local and not blackwell_locality.enabled():
+        pytest.skip("requires CUDA locality domains")
+    params = [torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+              for shape in ((2, 512, 512), (2, 512, 256))]
+    out = prepare_nvfp4_weights(*params, die_local=local)
+    monkeypatch.setattr(blackwell_locality, "enabled", lambda *_: pytest.fail("re-probed during refresh"))
+    params[1].neg_()
+    expected = prepare_nvfp4_weights(*params, die_local=local)
+    refreshed = prepare_nvfp4_weights(*params, out=out)
+    for name in ("fc1", "fc2"):
+        data, sf = getattr(refreshed, name)
+        reference, ref_sf = getattr(expected, name)
+        prev, prev_sf = getattr(out, name)
+        assert data is prev and sf is prev_sf and torch.equal(sf, ref_sf)
+        if local:
+            assert all(torch.equal(a, b) for a, b in zip(data.halves, reference.halves, strict=True))
+        else:
+            assert torch.equal(data, reference)
+    with pytest.raises(ValueError, match="placement"):
+        prepare_nvfp4_weights(*params, die_local=not local, out=out)

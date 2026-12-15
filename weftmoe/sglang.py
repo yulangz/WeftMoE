@@ -80,8 +80,12 @@ def _prepare_fp8_layer(layer):
         if any(p.storage_offset() != 0 or p.numel() * p.element_size()
                != p.untyped_storage().nbytes() for p in parameters):
             raise ValueError("FP8 SGLang residency requires whole expert weight allocations")
-        _fp8_weights[layer.layer_id] = replace(prepare_fp8_weights(
-            layer.w13_weight, layer.w2_weight, training=False), _cache_key=id(layer))
+        # AWEX can request the parameter map before the first model forward.
+        die_local = False
+        if torch.cuda.get_device_capability(layer.w13_weight.device) == (10, 3):
+            die_local = _prefill_runtime(layer, layer.top_k).die_affinity
+        packed = prepare_fp8_weights(*parameters, training=False, die_local=die_local)
+        _fp8_weights[layer.layer_id] = replace(packed, _cache_key=id(layer))
         _fp8_devices[layer.layer_id] = layer.w13_weight.device
         torch.cuda.synchronize(layer.w13_weight.device)
         for p in parameters:
@@ -239,6 +243,26 @@ def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode
     return runtime
 
 
+def _prefill_runtime(layer, top_k):
+    """Agree on the EP layout before allocating any resident expert weights."""
+    global _runtime
+    if _runtime is None:
+        from sglang.srt.distributed import get_tp_group
+
+        group = get_tp_group().device_group
+        world = dist.get_world_size(group)
+        if layer.moe_ep_size != world or layer.moe_tp_size != 1:
+            raise ValueError("WeftMoE SGLang requires EP=TP and expert TP=1")
+        api = worker_api()
+        max_tokens = api.workspace_tokens(decode=False)
+        if not (_rows_are_dp_sharded and api.dp()):
+            max_tokens = (max_tokens + world - 1) // world
+        _runtime = _prepare_runtime(
+            layer, group, top_k, max_tokens, batch_invariant=layer._weftmoe_batch_invariant
+        )
+    return _runtime
+
+
 def participate_idle_layers(model):
     """Join one transport handshake per MoE layer with a single dummy row.
 
@@ -276,13 +300,15 @@ def _prepare_memory_budget(model):
     layers = [layer for layer in model.modules() if isinstance(layer, FusedMoE)]
     if not layers:
         return
-    from . import blackwell_locality
     from .nvfp4 import framework_scales
     nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
-    if nvfp4 or (not _use_fp8() and blackwell_locality.enabled() and torch.cuda.get_device_capability() == (10, 3)):
+    die_local = False
+    if torch.cuda.get_device_capability() == (10, 3):
+        die_local = _prefill_runtime(layers[0], layers[0].top_k).die_affinity
+    if nvfp4 or (not _use_fp8() and die_local):
         scales = framework_scales() if nvfp4 else None
         for layer in layers:
-            _sglang_bf16.prepare_layer(layer, (scales.w1, scales.w2) if scales else None)
+            _sglang_bf16.prepare_layer(layer, (scales.w1, scales.w2) if scales else None, die_local=die_local)
     if nvfp4 and os.environ.get("WEFTMOE_NVFP4_WIRE") == "1":
         nvfp4_parameter_map(model)
     previous_decode = _decode_batch
@@ -469,7 +495,7 @@ def install(*, batch_invariant=True):
     def forward(layer, hidden_states, topk_output):
         from sglang.srt.distributed import get_tp_group
 
-        global _runtime, _decode_runtime, _eager_pending
+        global _decode_runtime, _eager_pending
         group = get_tp_group().device_group
         world = dist.get_world_size(group)
         if layer.moe_ep_size != world or layer.moe_tp_size != 1:
@@ -485,12 +511,7 @@ def install(*, batch_invariant=True):
         capturing = api.capturing()
         rows_are_dp_sharded = _rows_are_dp_sharded and api.dp()
         if _runtime is None:
-            max_tokens = api.workspace_tokens(decode=False)
-            if not rows_are_dp_sharded:
-                max_tokens = (max_tokens + world - 1) // world
-            _runtime = _prepare_runtime(
-                layer, group, topk_output.topk_ids.shape[-1], max_tokens, batch_invariant=batch_invariant
-            )
+            _prefill_runtime(layer, topk_output.topk_ids.shape[-1])
         rank = dist.get_rank(group)
         # Two layouts reach this point:
         #  * replicated tokens (TP attention, or DP attention with the layer

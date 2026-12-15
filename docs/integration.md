@@ -107,7 +107,9 @@ python tools/launch_sglang.py \
   --disable-shared-experts-fusion --language-only
 ```
 
-B300 默认尝试[双 die 亲和](blackwell.md#b300-双-die-亲和)，环境不支持时告警并关闭。actor 和 rollout 使用相同设置。若需关闭，在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=0`。开启时，Megatron 按上文的优化器绑定方式准备计算权重。SGLang 在 KV/Mamba 预算前分配 BF16 或 NVFP4 计算权重，prefill 和 decode 共用地址。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。双 die FP8 使用临时规范行序的接收区，提交时将字节写入两侧常驻分片。
+B300 默认尝试[双 die 亲和](blackwell.md#b300-双-die-亲和)，环境不支持时告警并关闭。其他架构默认静默关闭。actor 和 rollout 使用相同设置。若需关闭，在提交 AReaL SM100 配方前设置 `WEFTMOE_SM103_DIE_AFFINITY=0`。
+
+Megatron 绑定 FP32 master 时和 SGLang 在 KV/Mamba 预算前都先由 runtime 协商 EP 组的权重布局。任一 rank 不支持时，全组使用普通布局，SGLang 不额外分配 BF16 双域副本。prefill 和 decode 共用权重地址，NVFP4 热更新沿用原布局。NVFP4 直传由 AWEX 写入接收区，在传输完成后发布到常驻权重。双 die FP8 使用临时规范行序的接收区，提交时将字节写入两侧常驻分片。
 
 SGLang 将连续写入的 bucket 合并，在下次 eager 推理或 CUDA Graph 回放前刷新常驻权重。显式使用 `canonical_weights()` 时在外层上下文退出时发布，挂起期间的更新在恢复时发布。加载分片失败时，可修复对应分片后继续。
 

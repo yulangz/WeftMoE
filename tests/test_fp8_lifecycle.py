@@ -16,6 +16,35 @@ requires_sm90_fp8 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("local", [False, True])
+def test_bind_masters_negotiates_before_allocation(monkeypatch, fp8, local):
+    from weftmoe import _master_weights, blackwell_locality
+
+    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager.layers = [object()]
+    manager.fp8 = fp8
+    manager.resident_weights = {}
+    manager.master_weights = None
+    calls = []
+
+    def runtime(layer):
+        assert layer is manager.layers[0]
+        calls.append("runtime")
+        return SimpleNamespace(die_affinity=local, die_local_bf16=local and not fp8)
+
+    def bind(adapter, optimizer, *, die_local=False, fp8_die_local=False):
+        assert adapter is manager
+        assert (die_local, fp8_die_local) == (local and not fp8, local and fp8)
+        calls.append("bind")
+
+    manager.get_runtime = runtime
+    monkeypatch.setattr(blackwell_locality, "enabled", lambda: pytest.fail("local probe before collective"))
+    monkeypatch.setattr(_master_weights, "MasterWeights", bind)
+    manager.bind_fp32_masters(object())
+    assert calls == (["runtime", "bind"] if fp8 or local else ["runtime"])
+
+
 @torch.no_grad()
 def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     import weftmoe.fp8 as fp8
@@ -37,6 +66,7 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     manager.packed = {}
     manager.weight_version = 0
     manager.get_runtime = lambda layer: SimpleNamespace(
+        die_affinity=False,
         forward_fp8=lambda x, r, g, weights, **kw: weights
     )
     layer = object()

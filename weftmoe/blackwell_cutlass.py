@@ -346,7 +346,10 @@ class ExpertWorkspace:
         # must span both queues even if CUDA places the first CTAs on one die.
         largest_domain_sms = 2 * ((device_sms // 2 + 1) // 2)
         if self.die_affinity and self.sms <= largest_domain_sms:
-            raise ValueError(f"Die affinity requires compute_sms > {largest_domain_sms} to cover both domains")
+            raise ValueError(
+                f"Die affinity requires compute_sms > {largest_domain_sms} to cover both domains. "
+                "For smaller grids set WEFTMOE_SM103_DIE_AFFINITY=0 on all ranks before preparing weights."
+            )
         layout = self.layout = native().Workspace(
             group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity
         )

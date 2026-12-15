@@ -148,11 +148,13 @@ class MegatronAdapter:
         return self._local_masters or self.master_weights
 
     def bind_fp32_masters(self, optimizer):
-        from .blackwell_locality import enabled
         from ._master_weights import MasterWeights
+        # Runtime construction is collective. A local probe must never decide
+        # whether this rank enters it, even if prepare() was skipped.
+        runtime = self.get_runtime(self.layers[0])
         if self.fp8:
-            self.master_weights = MasterWeights(self, optimizer)
-        elif enabled() and self.get_runtime(self.layers[0]).die_local_bf16:
+            self.master_weights = MasterWeights(self, optimizer, fp8_die_local=runtime.die_affinity)
+        elif runtime.die_local_bf16:
             self.resident_weights.clear()
             self._local_masters = MasterWeights(self, optimizer, die_local=True)
 
@@ -266,7 +268,7 @@ class MegatronAdapter:
             if self._masters is not None:
                 raise RuntimeError("FP32-master FP8 weights are not ready for compute")
             weights = prepare_fp8_weights(*self.pack(parameters), training=True,
-                                          version=self.weight_version)
+                                          version=self.weight_version, die_local=runtime.die_affinity)
             if cacheable:
                 weights = replace(weights, _cache_key=id(layer))
             entry = (versions, weights)

@@ -73,6 +73,12 @@ def enabled(device=None):
         device = device.index
     if device is None and torch.cuda.is_available():
         device = torch.cuda.current_device()
+    # The default applies only to SM103. An explicit request on other GPUs
+    # still goes through the check so the caller sees why it was declined.
+    if "WEFTMOE_SM103_DIE_AFFINITY" not in os.environ and (
+        device is None or torch.cuda.get_device_capability(device) != (10, 3)
+    ):
+        return False
     return device not in _peer_disabled and _supported(device)
 
 

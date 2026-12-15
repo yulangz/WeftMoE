@@ -285,7 +285,7 @@ class TensorRuntime:
         """Publish canonical expert parameters for subsequent train/recompute calls."""
         if self.precision == "fp8" and torch.cuda.get_device_capability(self.stream.device) == (10, 3):
             from .fp8 import prepare_fp8_weights
-            return prepare_fp8_weights(w1, w2, training=self.training)
+            return prepare_fp8_weights(w1, w2, training=self.training, die_local=self.die_affinity)
         if self.precision == "nvfp4":
             from .nvfp4 import prepare_training_weights
             scales = self.nvfp4_scales

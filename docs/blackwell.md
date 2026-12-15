@@ -147,7 +147,7 @@ y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, 
 
 ## B300 双 die 亲和
 
-默认尝试开启。未设置开关和设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 的行为相同。设置 `0` 可跳过探测并使用普通权重布局。其他值会报错。三种精度使用同一套检查。
+默认仅在 SM103 上尝试开启。其他架构默认静默使用普通布局，显式设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 请求开启时才会提示不支持。设置 `0` 可跳过探测并使用普通权重布局。其他值会报错。三种精度使用同一套检查。
 
 - GPU 的计算能力为 SM103。当前进程实际加载的 `libcuda.so.1` 须支持 [CUDA locality domain](https://docs.nvidia.com/cuda/archive/13.4.3/cuda-programming-guide/04-special-topics/locality-domains.html) 内存池和指针归属查询。仅升级 `nvcc` 无法替换已加载的驱动库。
 - `CUDA_HOME` 指向带 13.4 及以上头文件和 nvcc 的 Toolkit。首次构建需要能编译 PyTorch CUDA 扩展的环境，见[安装](#安装)。PyTorch 须提供可用的 `torch.cuda.CUDAPluggableAllocator`、`MemPool` 和 `use_mem_pool`。本机已验证 PyTorch 2.13.0+cu130 搭配 CUDA 13.4 Toolkit 和对应的用户态驱动。
@@ -161,7 +161,7 @@ y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, 
 
 - **前向和 decode**。FC1 将 gate 和 up 分别沿中间通道对半切分，每个 die 内保留 gate 在前、up 在后的行序。FC2 分配连续的输出行。BF16/NVFP4 的 TMA 从对应地址加载，FC1 的配对发生在加载到共享内存时。
 - **反向调度**。三种精度的前向和 FC2/FC1 dGrad 共用列任务划分。每个阶段至少有两个 cluster tile 时，奇数个 tile 的前一组多领一个，调度器跳过空票。前向权重按真实列数对半放置，分界落在一个 cluster 内时，它的两个 CTA 可分别读取两个 die。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。三种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。
-  自定义亲和计算 grid 必须比最大调度域的 SM 数更大。148 SM 均衡为 74/74 时要求 `compute_sms > 74`，整卡 148 和双窗口 144 均满足。
+  自定义亲和计算 grid 必须比最大调度域的 SM 数更大，保证两个域都有机会领取任务。148 SM 均衡为 74/74 时要求 `compute_sms > 74`，整卡 148 和双窗口 144 均满足。直接使用 `ExpertWorkspace` 或 `BlackwellRuntime` 且需要 `compute_sms <= 74` 时，请在创建 runtime 和准备权重前对所有 rank 设置 `WEFTMOE_SM103_DIE_AFFINITY=0`。启用亲和时过小的 grid 会触发 `ValueError`。
 - **BF16 权重**。dGrad 复用前向权重。FC2 沿原 K 顺序读取两个行段，FC1 依次读取 gate 和 up 各自的两个半段。双 SM tile 为 256×256×64。
 - **FP8 权重**。前反向共享两个 die 上的普通行序分片和同一组 32×32 尺度。dGrad 按输出列分工，dW 由整卡计算。
 - **NVFP4 权重**。参数更新时同时生成 W 和 Wᵀ。Wᵀ 按 dGrad 的输出列分到两个 die，分界对齐 256 列，块 scale 与对应权重同域。JIT 按 Wᵀ 的常驻布局将 FC2、FC1 的分界列编入反向 kernel，同一布局跨 batch 复用。dGrad 用 128×256×128 双 SM tile 从对应域读取 Wᵀ。

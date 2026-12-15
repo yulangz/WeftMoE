@@ -21,6 +21,9 @@ def canonical_layer(monkeypatch):
         pytest.skip("die-local weights require SM103")
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA BF16 storage")
+    from weftmoe.blackwell_locality import enabled
+    if not enabled():
+        pytest.skip("requires CUDA locality domains")
     layer = torch.nn.Module()
     for key, shape in (("w13_weight", (8, 512, 512)), ("w2_weight", (8, 512, 256))):
         tensor = torch.randn(shape, device="cuda", dtype=torch.bfloat16)

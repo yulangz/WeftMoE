@@ -55,14 +55,24 @@ def test_opt_out_skips_cuda_and_invalid_flag_is_an_error(probe, monkeypatch):
     assert not probe
 
 
-@pytest.mark.parametrize("failure", ["arch", "torch", "extension", "ordinal", "topology"])
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0)])
+def test_other_architectures_warn_only_on_explicit_request(probe, monkeypatch, capability):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert not locality.enabled()
+    monkeypatch.setenv(FLAG, "1")
+    with pytest.warns(RuntimeWarning, match="requires an SM103"):
+        assert not locality.enabled()
+    assert not probe
+
+
+@pytest.mark.parametrize("failure", ["torch", "extension", "ordinal", "topology"])
 def test_unavailable_warns_once_and_uses_ordinary_layout(probe, monkeypatch, failure):
     def unavailable(*args):
         raise RuntimeError("unsupported")
 
-    if failure == "arch":
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
-    elif failure == "torch":
+    if failure == "torch":
         monkeypatch.delattr(torch.cuda, "MemPool")
     elif failure == "extension":
         monkeypatch.setattr(locality, "_native", unavailable)
