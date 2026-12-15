@@ -95,7 +95,16 @@ def main():
                 raise AssertionError("invalid routes did not fail collectively")
             assert runtime.native.usage()["notify_slots_in_use"] == 0
         print(rank, "TRAINING_ROUTE_REJECTION_PASS", flush=True)
-    output = moe(runtime, x, route.chunk(world)[rank].contiguous(), g, w1, w2)
+    epilogue_test = os.environ.get("TEST_SM103_EPILOGUES") == "1"
+    prepared = None
+    if epilogue_test:
+        # Exercise every 64-row dX chunk, including a partially filled fourth chunk.
+        counts = route.flatten().bincount(minlength=experts)
+        assert torch.all(counts == 256 + 209), counts
+        with torch.no_grad():
+            prepared = runtime.prepare_training_weights(w1, w2)
+    output = moe(runtime, x, route.chunk(world)[rank].contiguous(), g, w1, w2,
+                 prepared_weights=prepared)
     (output.float() * dy.chunk(world)[rank].float()).sum().backward()
     reference = reference_moe(all_x, route, gate, all_w1, all_w2)
     (reference.float() * dy.float()).sum().backward()
@@ -121,6 +130,10 @@ def main():
             actual.float(), expected.float(), rtol=0.02, atol=0.00002
         )
     print(rank, "TENSOR_PARITY_PASS", runtime.native.usage(), flush=True)
+    if epilogue_test:
+        runtime.close()
+        dist.destroy_process_group()
+        return
     if os.environ.get("TEST_STREAM_ORDERED_TRAINING") == "1":
         # Two live tapes, one packing/workspace allocation, reverse Backward.
         # Queue consumers before retiring the handles, as Megatron does.

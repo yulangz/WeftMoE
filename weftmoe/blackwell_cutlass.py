@@ -207,6 +207,7 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
     if fp4:
         fixed += 24 * 1024 + 2 * 16 * 136 * (2 + 2 + 4)
     else:
+        fixed += 64 * 128 * 2  # BF16 dX bulk return scratch, see backward.cuh
         fixed += 8 * (1024 if h % 1024 == 0 else 512 if h % 512 == 0 else 256)
     stages = (232448 - fixed) // stage_bytes
     code = (

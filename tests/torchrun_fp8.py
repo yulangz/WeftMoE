@@ -68,6 +68,26 @@ def check_row_panel(packed, scales, rows):
 
 
 
+def check_backward_tiles(runtime, x, routes, gates, weights, dy, expected):
+    """Run the same tape inputs through the direct and staged gate/up paths."""
+    from unittest.mock import patch
+
+    from weftmoe.blackwell_fp8 import TrainingTile
+
+    for k, stages in ((128, 5), (256, 2)):
+        tape = runtime.forward_fp8(x, routes, gates, weights, weight_grad_dtype=torch.bfloat16)
+        tile = TrainingTile(backward_k=k, backward_stages=stages)
+        with patch.dict(runtime.native.training_profile, {len(dy): tile}):
+            actual = runtime.backward(tape, dy)
+        for name, got, ref in zip(("dx", "dg", "dw1", "dw2"), actual, expected, strict=True):
+            assert got.shape == ref.shape and got.dtype == ref.dtype
+            assert torch.equal(got.contiguous().view(torch.uint8), ref.contiguous().view(torch.uint8)), (
+                name, k, stages, dist.get_rank()
+            )
+        if not dist.get_rank():
+            print("FP8_BACKWARD_TILE_PASS", "K", k, "stages", stages, flush=True)
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
@@ -210,6 +230,8 @@ def main():
                 words = sf.view(-1, 32, 4).transpose(1, 2).reshape(-1)
                 exponents = expected.scales.view(-1, 4).view(torch.int32) >> 23
                 assert torch.equal(words, sum(exponents[:, j] << (8 * j) for j in range(4)))
+            if os.environ.get("TEST_SM103_EPILOGUES") == "1":
+                check_backward_tiles(runtime, x.detach(), local_routes, gates.detach(), local_weights, dy, gradients)
             if not skew:
                 # A single nonfinite in a group poisons all 32 values and its
                 # scale. Read the actual fused dY panel, including routed rows.
