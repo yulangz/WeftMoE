@@ -125,13 +125,12 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
     if args.precision == "fp8":
         from weftmoe.fp8 import prepare_fp8_weights
         weft_packed = prepare_fp8_weights(w1, w2, training=False)
-    elif locality.enabled():
-        if nvfp4:
-            from weftmoe.nvfp4 import prepare_nvfp4_weights
+    elif nvfp4 and (rt.die_affinity or packed is None):
+        from weftmoe.nvfp4 import prepare_nvfp4_weights
 
-            weft_packed = prepare_nvfp4_weights(w1, w2, die_local=True)
-        else:
-            w1, w2 = locality.place_rows((w1, w2))
+        weft_packed = prepare_nvfp4_weights(w1, w2, die_local=rt.die_affinity)
+    elif not nvfp4 and rt.die_affinity:
+        w1, w2 = locality.place_rows((w1, w2))
 
     def run_weft(count, runtime=rt):
         if args.precision == "fp8":
@@ -239,6 +238,7 @@ def measure(args, n, w1, w2, packed, group, mixed_weights=None):
             mode=args.mode,
             batch_invariant=args.batch_invariant,
             weft_kernel="block_fp8" if args.precision == "fp8" else "forward",
+            die_affinity=rt.die_affinity,
             tokens_per_rank=n,
             capacity_per_rank=cap,
             ep=world,

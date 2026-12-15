@@ -89,39 +89,41 @@ class TensorRuntime:
         requests = [None] * self.world
         self.single_node_sm103_inference = not training and self.nodes == 1 and capability == (10, 3)
         build_error = None
+        affinity_requested = False
         die_affinity = False
         if capability[0] == 10:
             try:
                 from . import blackwell_locality as locality
                 from .blackwell_cutlass import native
+                affinity_requested = locality.requested()
                 die_affinity = locality.enabled()
                 if (capability == (10, 3) and self.precision == "fp8" and self.nodes > 1
                         and os.environ.get("WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN") != "1"):
                     raise ValueError("Multi-node SM103 FP8 requires WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1 on all EP ranks")
-                if die_affinity:
-                    if capability != (10, 3):
-                        raise ValueError("Die affinity requires SM103")
-                    device = torch.cuda.current_device()
-                    locality.mapping(device)
                 if self.precision != "fp8" or capability == (10, 3):
                     native()
             except Exception as exc:
                 build_error = str(exc)
-        self.die_affinity = die_affinity
-        self.die_local_bf16 = die_affinity and self.precision == "bf16"
         request = dict(
             key=key, precision=self.precision, nvfp4_scales=nvfp4_scales, capability=capability,
             max_tokens=max_tokens, max_saved=max_saved, batch_invariant=batch_invariant,
             fp8_workspace=fp8_workspace, decode_only=decode_only,
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
-            die_affinity=die_affinity,
+            die_affinity=affinity_requested,
         )
-        dist.all_gather_object(requests, (request, build_error), group=group)
-        if any(r != request for r, _ in requests):
-            raise ValueError("EP ranks requested incompatible WeftMoE configurations")
-        for _, error in requests:
+        dist.all_gather_object(requests, (request, build_error, die_affinity), group=group)
+        for _, error, _ in requests:
             if error is not None:
                 raise ValueError(f"Blackwell preparation failed: {error}")
+        if any(r != request for r, _, _ in requests):
+            raise ValueError("EP ranks requested incompatible WeftMoE configurations")
+        if die_affinity:
+            unavailable = [i for i, (_, _, ok) in enumerate(requests) if not ok]
+            if unavailable:
+                locality.disable_for_peer(torch.cuda.current_device(), unavailable)
+                die_affinity = False
+        self.die_affinity = die_affinity
+        self.die_local_bf16 = die_affinity and self.precision == "bf16"
         if decode_plan is not None:
             raise ValueError("decode_plan is unsupported on this device")
         if nvfp4_scales is not None and self.precision != "nvfp4":

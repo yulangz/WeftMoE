@@ -28,12 +28,15 @@ from weftmoe.runtime import TensorRuntime, moe
 config = dict(group=ep_group, experts=256, top_k=8, hidden=2048, intermediate=512,
               max_tokens=8192, max_rows=8192 * ep_group.size() * 8, batch_invariant=True)
 train = TensorRuntime(**config, training=True, precision="bf16")
-y = moe(train, x, routes, gates, w1, w2)
+weights = train.prepare_training_weights(w1, w2)
+y = moe(train, x, routes, gates, w1, w2, prepared_weights=weights)
 y.float().square().mean().backward()  # 需梯度的输入和参数须已设置 requires_grad
 train.close()  # 各 rank 在最后一次反向后共同关闭
 
+from weftmoe.blackwell import prepare_bf16_weights
+
 infer = TensorRuntime(**config, training=False, precision="bf16")
-y = infer.inference(0, x, routes, gates, w1, w2)
+y = infer.inference(0, x, routes, gates, *prepare_bf16_weights(w1, w2))
 infer.close()
 ```
 
@@ -51,7 +54,7 @@ y.float().square().mean().backward()
 train.close()
 ```
 
-推理使用 `training=False, precision="fp8"` 的 runtime，调用 `forward_fp8(x, routes, gates, weights, retain_backward_state=False).output`。双 die 放置沿用 `WEFTMOE_SM103_DIE_AFFINITY=1`，在准备权重和创建 runtime 前设置。[三种精度的训练性能](benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
+推理使用 `training=False, precision="fp8"` 的 runtime，调用 `forward_fp8(x, routes, gates, weights, retain_backward_state=False).output`。权重放置遵循下文的[双 die 亲和开关](#b300-双-die-亲和)。[三种精度的训练性能](benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
 
 NVFP4 训练只需改为 `precision="nvfp4"`。两次前向与四次反向 GEMM 均使用 E2M1 操作数，每 16 个值共享一个 E4M3 块尺度。源端 X 由 16 个 warp 沿通道量化。训练前向的 dispatch 将行向 X 直接写入专家端保存区，FC1 从同一地址加载。反向在专家端按 16 个 token 重量化生成 dW1 所需的 Xᵀ，分工与 FP8 相同。两种方向都使用 E4M3 的完整尾数。Xᵀ 的非零块使用的最小尺度为 2⁻⁹。对外的激活和专家参数梯度为 BF16，gate 梯度为 FP32。从 `weftmoe.nvfp4` 导入 `NVFP4Scales` 后，可用 `nvfp4_scales=NVFP4Scales(x=..., w1=..., intermediate=..., w2=..., dy=..., dgate_up=...)` 配置，所有 EP rank 使用相同的有限正数。NVFP4 推理可在加载层时预打包权重，跨 batch 复用，权重更新后重新打包。
 
@@ -104,7 +107,7 @@ BF16 和 NVFP4 默认动态领取 FC1、FC2 tile。静态调度给每对 CTA 分
 单机 B300 上可用以下命令分别为训练前向与 prefill 选窗口。两者使用同一权重布局，训练计时包括写出反向所需的中间结果。
 
 ```bash
-torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
+WEFTMOE_SM103_DIE_AFFINITY=0 torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
   --model qwen35b --precision bf16 --capacity 20480 --tokens 512 1024 2048 8192 20480 \
   --waves 16 32 48 64 --output build/forward-profile.json
 export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
@@ -144,11 +147,17 @@ y_decode = nvfp4_runtime.inference_nvfp4(0, x_decode, ids_decode, gates_decode, 
 
 ## B300 双 die 亲和
 
-在创建 runtime 和准备权重前设置 `WEFTMOE_SM103_DIE_AFFINITY=1`。库默认关闭，B300 的 WeftMoE 性能矩阵默认开启。启用需要 CUDA Toolkit 13.4、支持 locality-domain 内存池的用户态驱动，以及带 `torch.cuda.MemPool` 的 PyTorch。三种精度共用本卡的 SM 归属映射。
+默认尝试开启。未设置开关和设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 的行为相同。设置 `0` 可跳过探测并使用普通权重布局。其他值会报错。三种精度使用同一套检查。
+
+- GPU 的计算能力为 SM103。当前进程实际加载的 `libcuda.so.1` 须支持 [CUDA locality domain](https://docs.nvidia.com/cuda/archive/13.4.3/cuda-programming-guide/04-special-topics/locality-domains.html) 内存池和指针归属查询。仅升级 `nvcc` 无法替换已加载的驱动库。
+- `CUDA_HOME` 指向带 13.4 及以上头文件和 nvcc 的 Toolkit。首次构建需要能编译 PyTorch CUDA 扩展的环境，见[安装](#安装)。PyTorch 须提供可用的 `torch.cuda.CUDAPluggableAllocator`、`MemPool` 和 `use_mem_pool`。本机已验证 PyTorch 2.13.0+cu130 搭配 CUDA 13.4 Toolkit 和对应的用户态驱动。
+- 每个进程首次使用一张卡时，在两个域分别试分配并核对归属。即使命中磁盘拓扑缓存也会验证分配。无有效缓存时还要能测出两个稳定的 SM 域。
+
+如果检查失败，WeftMoE 发出包含原因的 `RuntimeWarning`，在本进程内按设备记住回退结果。EP 组在创建 runtime 时协商，有 rank 不支持则全组关闭，并让该进程后续的同卡权重准备沿用普通布局。各 rank 的开关设置须一致。建议先创建 runtime，再准备权重，通过 `runtime.die_affinity` 确认实际模式。已经准备好的权重不会自动转换。切换布局时需要重新创建 runtime 并重新准备权重。显存不足和必需计算后端构建失败仍会报错。
 
 启用后，训练在加载或更新参数后调用 `ready = runtime.prepare_training_weights(w1, w2)`。BF16/NVFP4 的每个 micro-batch 复用 `runtime.forward(x, ids, gates, *ready)`，FP8 调用 `runtime.forward_fp8(x, ids, gates, ready)`；使用 autograd 时传 `moe(runtime, x, ids, gates, w1, w2, prepared_weights=ready)`。prefill 和 decode 共用上文准备的推理权重。三个入口都要求权重事先就位。
 
-首次使用每张卡时，在两个已知归属的显存池上分别测量每个 SM 的依赖读取延迟，取中位数，并检查同一 TPC 的两个 SM 判定一致。进程内按 GPU UUID 和设备号缓存。可选设置 `WEFTMOE_SM103_TOPOLOGY_CACHE=/path/to/cache` 以跨进程复用；文件按主机名、Linux boot ID、GPU UUID、SM 数和探测版本区分，原子写入。重启后自动重测。本机 8 卡复探均与落盘结果一致，扩展和 CUDA context 就绪后，每卡首次探测 144–152 ms，磁盘命中 0.45–0.72 ms。
+首次使用每张卡时，在两个已知归属的显存池上分别测量每个 SM 的依赖读取延迟，取中位数，并检查同一 TPC 的两个 SM 判定一致。进程内按 GPU UUID 和设备号缓存。可选设置 `WEFTMOE_SM103_TOPOLOGY_CACHE=/path/to/cache` 以跨进程复用；文件按主机名、Linux boot ID、GPU UUID、SM 数和探测版本区分，原子写入。重启后自动重测。本机 8 卡复探均与落盘结果一致，此前仅测 SM 映射时，扩展和 CUDA context 就绪后，每卡首次探测 144–152 ms，磁盘命中 0.45–0.72 ms。这组数据不含新增的分配检查。
 
 - **前向和 decode**。FC1 将 gate 和 up 分别沿中间通道对半切分，每个 die 内保留 gate 在前、up 在后的行序。FC2 分配连续的输出行。BF16/NVFP4 的 TMA 从对应地址加载，FC1 的配对发生在加载到共享内存时。
 - **反向调度**。三种精度的前向和 FC2/FC1 dGrad 共用列任务划分。每个阶段至少有两个 cluster tile 时，奇数个 tile 的前一组多领一个，调度器跳过空票。前向权重按真实列数对半放置，分界落在一个 cluster 内时，它的两个 CTA 可分别读取两个 die。可以分成两个队列时，cluster 优先领本组的 256 列 tile，当该阶段的任务总量至少有两波时，本组领空后可以领取对侧任务。开启亲和使用本卡实测并均衡的 SM 映射。三种精度的 dW2、dW1 均由整卡领取，直接写最终梯度。

@@ -7,7 +7,7 @@ import torch.distributed as dist
 
 from torchrun_sm100_training_invariance import batch, different_bits, forward
 from weftmoe.blackwell import prepare_bf16_weights
-from weftmoe.blackwell_locality import _native, mapping
+from weftmoe.blackwell_locality import _native, enabled, mapping
 from weftmoe.fp8 import prepare_fp8_weights
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime, moe
@@ -89,7 +89,8 @@ def main():
     e, h, i, k, n = world.size() * 5, 768, 384, 4, 24
     torch.manual_seed(2306 + world.rank())
     from weftmoe.blackwell_cutlass import ExpertWorkspace
-    os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "1"
+    os.environ.pop("WEFTMOE_SM103_DIE_AFFINITY", None)
+    assert enabled(), "This test requires working SM103 locality domains"
     try:
         ExpertWorkspace(world, e, n, k, h, i, compute_sms=2)
     except ValueError as exc:
@@ -107,7 +108,10 @@ def main():
     for precision in ("bf16", "nvfp4"):
         expected = {}
         for affinity in (0, 1):
-            os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = str(affinity)
+            if affinity:
+                os.environ.pop("WEFTMOE_SM103_DIE_AFFINITY", None)
+            else:
+                os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "0"
             if affinity:
                 domains = mapping(device)
                 assert mapping(device) is domains
@@ -116,7 +120,7 @@ def main():
             packed = (
                 prepare_bf16_weights(*weights)
                 if precision == "bf16"
-                else prepare_nvfp4_weights(*weights, die_local=bool(affinity))
+                else prepare_nvfp4_weights(*weights)
             )
             if affinity:
                 matrices = (
@@ -140,6 +144,7 @@ def main():
                     precision=precision,
                     decode_only=mode == "decode",
                 )
+                assert rt.die_affinity == bool(affinity)
                 if affinity and mode == "training":
                     try:
                         rt.forward(*data[:3], *weights)

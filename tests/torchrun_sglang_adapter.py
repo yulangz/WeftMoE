@@ -254,7 +254,8 @@ def main():
     die_local = adapter._runtime.die_local_bf16
     if adapter._runtime.single_node_sm103_inference and not adapter._use_fp8():
         # This worker owns its weights. Test the serving default and its opt-out.
-        assert die_local == (os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "0") == "1")
+        from weftmoe.blackwell_locality import enabled
+        assert die_local == enabled()
     if die_local:
         storage = (layer.w13_weight, layer.w2_weight)
         views = adapter._sglang_bf16.serving_weights(layer)

@@ -61,6 +61,8 @@ def main():
             precision=precision,
             batch_invariant=True,
         )
+        if rt.die_affinity != bool(mode):
+            raise RuntimeError("Die affinity is unavailable for this comparison")
         runtimes.append((rt, rt.prepare_training_weights(*weights)))
     del weights
     if rank == 0:

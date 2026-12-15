@@ -3,7 +3,9 @@
 import hashlib
 import os
 import re
+import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -13,11 +15,65 @@ import triton
 import triton.language as tl
 
 
-def enabled():
-    value = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "0")
+def requested():
+    value = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "1")
     if value not in ("0", "1"):
         raise ValueError("WEFTMOE_SM103_DIE_AFFINITY must be 0 or 1")
     return value == "1"
+
+
+@cache
+def _supported(device):
+    # A cached SM map can survive a change of user-mode driver. Verify the
+    # actual PyTorch allocator and both locality ordinals even on a cache hit.
+    stage = "CUDA device check"
+    try:
+        if device is None or torch.cuda.get_device_capability(device) != (10, 3):
+            raise RuntimeError("requires an SM103 CUDA device")
+        for api in ("CUDAPluggableAllocator", "MemPool", "use_mem_pool"):
+            if not callable(getattr(torch.cuda, api, None)):
+                raise RuntimeError(f"requires torch.cuda.{api}")
+        stage = "CUDA locality extension"
+        native = _native()
+        stage = "driver and PyTorch locality-domain memory pools"
+        for domain in range(2):
+            sample = empty((1,), torch.uint8, device, domain)
+            if native.ordinal(sample.data_ptr()) != domain:
+                raise RuntimeError(f"unexpected memory domain for allocation on die {domain}")
+        stage = "SM topology probe"
+        mapping(device)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (RuntimeError, ImportError, OSError, AttributeError, TypeError, subprocess.SubprocessError) as exc:
+        warnings.warn(
+            f"WeftMoE SM103 die affinity disabled ({stage} failed on device {device}): {exc}",
+            RuntimeWarning, stacklevel=3,
+        )
+        return False
+    return True
+
+
+_peer_disabled = set()
+
+
+def disable_for_peer(device, ranks):
+    # Weight preparation and workspace construction can happen outside the
+    # runtime. Keep subsequent calls on this device on the same layout.
+    _peer_disabled.add(device)
+    warnings.warn(
+        f"WeftMoE SM103 die affinity disabled on device {device} because EP ranks {ranks} "
+        "could not enable it", RuntimeWarning, stacklevel=2,
+    )
+
+
+def enabled(device=None):
+    if not requested():
+        return False
+    if isinstance(device, torch.device):
+        device = device.index
+    if device is None and torch.cuda.is_available():
+        device = torch.cuda.current_device()
+    return device not in _peer_disabled and _supported(device)
 
 
 @cache

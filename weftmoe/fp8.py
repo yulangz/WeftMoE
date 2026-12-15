@@ -332,7 +332,7 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
     localized = False
     if blackwell:
         from .blackwell_locality import enabled
-        localized = enabled()
+        localized = enabled(device)
     sources, prepared, transposed, valid = [], [], [], []
     with torch.cuda.device(device):
         for kind, w in enumerate((w1, w2)):

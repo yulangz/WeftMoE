@@ -6,6 +6,7 @@ import os
 import torch
 import torch.distributed as dist
 
+from weftmoe.blackwell import prepare_bf16_weights
 from weftmoe.runtime import TensorRuntime
 
 
@@ -48,7 +49,7 @@ def main():
             training=False,
         )
         rows = slice(0, total) if group.size() == 1 else slice(rank * n, (rank + 1) * n)
-        w1, w2 = [w.chunk(group.size())[group.rank()] for w in (first, second)]
+        w1, w2 = prepare_bf16_weights(*(w.chunk(group.size())[group.rank()] for w in (first, second)))
         local = (x[rows], ids[rows], gates[rows])
         y = rt.inference_eager(*local, w1, w2)
         torch.testing.assert_close(rt.inference_eager(*local, w1, w2), y, atol=0, rtol=0)
@@ -96,7 +97,7 @@ def main():
         max_saved=2,
     )
     rt = TensorRuntime(training=True, **runtime_options)
-    local_w = (first.chunk(world)[rank], second.chunk(world)[rank])
+    local_w = rt.prepare_training_weights(first.chunk(world)[rank], second.chunk(world)[rank])
     dy = torch.randn_like(local_x)
     expected = None
     for _ in range(2):

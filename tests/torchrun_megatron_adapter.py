@@ -241,7 +241,8 @@ def main():
         adapter.bind_optimizer(optimizer)
     primary = os.environ.get("TEST_FP32_MASTER") == "1"
     if primary:
-        assert (adapter.fp8 or os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") == "1")
+        from weftmoe.blackwell_locality import enabled
+        assert adapter.fp8 or enabled()
         assert (use_muon or staged_adamw) and reference_adapter
         adapter.bind_fp32_masters(optimizer)
 

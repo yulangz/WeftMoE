@@ -23,7 +23,7 @@ def prepare_bf16_weights(w1, w2):
     from . import blackwell_locality as locality
 
     _validate_expert_weights(w1, w2)
-    return locality.place_rows((w1, w2)) if locality.enabled() else (w1, w2)
+    return locality.place_rows((w1, w2)) if locality.enabled(w1.device) else (w1, w2)
 
 
 @triton.jit
