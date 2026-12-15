@@ -31,10 +31,11 @@ class _StateLoad:
 
 
 class _ExpertWeights:
-    def __init__(self, layer, scales=None):
+    def __init__(self, layer, scales=None, *, die_local=None):
         self.storage = (layer.w13_weight.detach(), layer.w2_weight.detach())
         _validate_expert_weights(*self.storage)
         self.scales = scales
+        self.die_local = die_local
         self.nvfp4 = None
         self.wire_current = False
         self.wire_buffers = None
@@ -86,7 +87,9 @@ class _ExpertWeights:
             locality.place_rows(params, self.local_weights)
         elif not self.wire_current:
             from .nvfp4 import prepare_nvfp4_weights
-            self.nvfp4 = prepare_nvfp4_weights(*params, weight_scales=self.scales, out=self.nvfp4)
+            self.nvfp4 = prepare_nvfp4_weights(
+                *params, weight_scales=self.scales, die_local=self.die_local, out=self.nvfp4
+            )
         for p, buf, same in zip(params, self.storage, inplace):
             if not same:
                 buf.copy_(p)
@@ -104,9 +107,9 @@ class _ExpertWeights:
 
 
 @torch.no_grad()
-def prepare_layer(layer, scales=None):
+def prepare_layer(layer, scales=None, *, die_local=None):
     if layer not in _layers:
-        weights = _ExpertWeights(layer, scales)
+        weights = _ExpertWeights(layer, scales, die_local=die_local)
         weights.publish(layer)
         _layers[layer] = weights
         if not getattr(layer, "_weftmoe_state_hooks", False):

@@ -184,10 +184,16 @@ def prepare_nvfp4_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_local=N
     if len(weight_scales) != 2:
         raise ValueError("Expected two weight scales")
     _validate_scales(weight_scales)
-    if die_local is None:
-        die_local = locality.enabled()
-    if out is not None and tuple(weight_scales) != out.tensor_scales:
-        raise ValueError("Cannot change the scales of captured NVFP4 weights")
+    if out is not None:
+        # Reuse the layout and addresses captured by the serving graph.
+        if tuple(weight_scales) != out.tensor_scales:
+            raise ValueError("Cannot change the scales of captured NVFP4 weights")
+        local = isinstance(out.fc1[0], locality.LocalRows)
+        if isinstance(out.fc2[0], locality.LocalRows) != local or (die_local is not None and die_local != local):
+            raise ValueError("Cannot change the placement of captured NVFP4 weights")
+        die_local = local
+    elif die_local is None:
+        die_local = locality.enabled(w1.device)
     fc1 = _pack_matrix(w1, weight_scales[0], True, die_local, out=out.fc1 if out else None)
     fc2 = _pack_matrix(w2, weight_scales[1], False, die_local, out=out.fc2 if out else None)
     return NVFP4Weights(fc1, fc2, tuple(weight_scales), canonical_rows=True)
@@ -211,7 +217,7 @@ def prepare_training_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_loca
         raise ValueError("Expected two weight scales")
     _validate_scales(weight_scales)
     if die_local is None:
-        die_local = locality.enabled()
+        die_local = locality.enabled(w1.device)
     result = []
     with torch.cuda.device(w1.device):
         ext = quantize_extension(*torch.cuda.get_device_capability(w1.device))

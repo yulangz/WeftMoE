@@ -133,7 +133,19 @@ def main():
     dy = torch.randn_like(x) * 0.03
     originals = [layer.forward for layer in model]
     adapter = MegatronAdapter([ddp if ddp is not None else model], max_tokens=max(32, capacity))
-    adapter.prepare()
+    inject_failure = os.environ.get("TEST_SM103_PEER_FAILURE") == "1"
+    if inject_failure:
+        from torchrun_sm103_die_affinity import inject_peer_failure
+
+        assert adapter.fp8 and os.environ.get("TEST_FP32_MASTER") == "1"
+        if not inject_peer_failure():
+            adapter.close()
+            parallel_state.destroy_model_parallel()
+            dist.destroy_process_group()
+            return
+        # Bind masters before prepare() to exercise the lazy collective.
+    else:
+        adapter.prepare()
     if os.environ.get("TEST_UNBOUND") == "1":
         # Keep the runtime resident across both an unhooked step and a checkpoint load.
         import copy
@@ -241,9 +253,15 @@ def main():
         adapter.bind_optimizer(optimizer)
     primary = os.environ.get("TEST_FP32_MASTER") == "1"
     if primary:
-        assert (adapter.fp8 or os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") == "1")
+        from weftmoe.blackwell_locality import enabled
+        assert adapter.fp8 or enabled()
         assert (use_muon or staged_adamw) and reference_adapter
         adapter.bind_fp32_masters(optimizer)
+        if inject_failure:
+            from weftmoe.fp8 import FP8Tensor
+            assert not adapter.runtime.die_affinity
+            assert all(isinstance(w, FP8Tensor) for pair in adapter.master_weights.weights.values() for w in pair)
+            print(dist.get_rank(), "MEGATRON_FP8_MASTER_FALLBACK_PASS", flush=True)
 
     def clear_gradients():
         optimizer.zero_grad() if (use_muon or staged_adamw) else optimizer.zero_grad(set_to_none=True)

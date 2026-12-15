@@ -1,9 +1,12 @@
 """SM103 weight placement, SM topology probing and domain scheduling on CUDA 13.4."""
 
+import ctypes
 import hashlib
 import os
 import re
+import subprocess
 import tempfile
+import warnings
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -13,11 +16,129 @@ import triton
 import triton.language as tl
 
 
-def enabled():
-    value = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "0")
+def requested():
+    value = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "1")
     if value not in ("0", "1"):
         raise ValueError("WEFTMOE_SM103_DIE_AFFINITY must be 0 or 1")
     return value == "1"
+
+
+def _driver_description(driver):
+    # Resolve the symbol in this process. The CUDA toolkit and the host's
+    # nvidia-smi can both differ from the user-mode driver loaded by PyTorch.
+    class DlInfo(ctypes.Structure):
+        _fields_ = [("path", ctypes.c_char_p), ("base", ctypes.c_void_p),
+                    ("symbol", ctypes.c_char_p), ("address", ctypes.c_void_p)]
+
+    path = "libcuda.so.1"
+    if not hasattr(driver, "cuDriverGetVersion"):
+        return f"{path} (missing cuDriverGetVersion)"
+    info = DlInfo()
+    try:
+        symbol = ctypes.cast(driver.cuDriverGetVersion, ctypes.c_void_p)
+        if ctypes.CDLL(None).dladdr(symbol, ctypes.byref(info)) and info.path:
+            path = os.path.realpath(os.fsdecode(info.path))
+    except (AttributeError, OSError, ctypes.ArgumentError):
+        pass
+    version = ctypes.c_int()
+    rc = driver.cuDriverGetVersion(ctypes.byref(version))
+    if rc:
+        return f"{path} (cuDriverGetVersion failed with CUDA error {rc})"
+    return f"{path} (CUDA Driver API {version.value // 1000}.{version.value % 1000 // 10})"
+
+
+def _check_driver(driver, device):
+    # Stable CUdevice_attribute values from cuda.h. Query the actual feature
+    # before JIT, even when installed headers or Python bindings predate it.
+    for attr, name, expected in (
+        (149, "CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT", 2),
+        (115, "CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED", 1),
+    ):
+        value = ctypes.c_int()
+        rc = driver.cuDeviceGetAttribute(ctypes.byref(value), attr, device)
+        if rc:
+            error = ctypes.c_char_p()
+            driver.cuGetErrorName(rc, ctypes.byref(error))
+            status = error.value.decode() if error.value else "CUDA error"
+            raise RuntimeError(
+                f"cuDeviceGetAttribute({name}) returned {status} ({rc}). "
+                "Check LD_LIBRARY_PATH and load a libcuda.so.1 with CUDA 13.4 locality-domain support"
+            )
+        if value.value != expected:
+            raise RuntimeError(f"{name}={value.value}, required {expected}")
+
+
+@cache
+def _probe_failure(device):
+    # A cached SM map can survive a change of user-mode driver. Verify the
+    # actual PyTorch allocator and both locality ordinals even on a cache hit.
+    stage = "CUDA device check"
+    driver = None
+    try:
+        if device is None or torch.cuda.get_device_capability(device) != (10, 3):
+            raise RuntimeError("requires an SM103 CUDA device")
+        for api in ("CUDAPluggableAllocator", "MemPool", "use_mem_pool"):
+            if not callable(getattr(torch.cuda, api, None)):
+                raise RuntimeError(f"requires torch.cuda.{api}")
+        stage = "CUDA driver locality check"
+        driver = ctypes.CDLL("libcuda.so.1")
+        _check_driver(driver, device)
+        stage = "CUDA locality extension"
+        native = _native()
+        for domain in range(2):
+            stage = f"locality pool allocation on die {domain} (cuMemPoolCreate / cuMemAllocFromPoolAsync)"
+            sample = empty((1,), torch.uint8, device, domain)
+            stage = "cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL)"
+            actual = native.ordinal(sample.data_ptr())
+            if actual != domain:
+                raise RuntimeError(f"allocation on die {domain} reported locality domain {actual}")
+        stage = "SM topology probe"
+        mapping(device)
+    except torch.cuda.OutOfMemoryError:
+        raise
+    except (RuntimeError, ImportError, OSError, AttributeError, TypeError, subprocess.SubprocessError) as exc:
+        reason = f"{stage} failed on device {device}: {exc}"
+        if driver is not None and stage != "SM topology probe":
+            reason += f". Loaded {_driver_description(driver)}"
+        warnings.warn(f"WeftMoE SM103 die affinity disabled: {reason}", RuntimeWarning, stacklevel=3)
+        return reason
+    return None
+
+
+_peer_disabled = {}
+
+
+def disable_for_peer(device, ranks, reason):
+    # Weight preparation and workspace construction can happen outside the
+    # runtime. Keep subsequent calls on this device on the same layout.
+    cause = f"EP ranks {ranks} could not enable it. First failure on rank {ranks[0]}: {reason}"
+    _peer_disabled[device] = cause
+    warnings.warn(f"WeftMoE SM103 die affinity disabled on device {device}: {cause}",
+                  RuntimeWarning, stacklevel=2)
+
+
+def status(device=None):
+    """Return effective affinity and the reason for an automatic fallback, if any."""
+    if not requested():
+        return False, None
+    if isinstance(device, torch.device):
+        device = device.index
+    if device is None and torch.cuda.is_available():
+        device = torch.cuda.current_device()
+    # The default applies only to SM103. An explicit request on other GPUs
+    # still goes through the check so the caller sees why it was declined.
+    if "WEFTMOE_SM103_DIE_AFFINITY" not in os.environ and (
+        device is None or torch.cuda.get_device_capability(device) != (10, 3)
+    ):
+        return False, None
+    if device in _peer_disabled:
+        return False, _peer_disabled[device]
+    reason = _probe_failure(device)
+    return reason is None, reason
+
+
+def enabled(device=None):
+    return status(device)[0]
 
 
 @cache
@@ -32,7 +153,8 @@ def _native():
     )
     if version is None or int(version[1]) < 13040:
         raise RuntimeError(
-            "SM103 die affinity requires CUDA 13.4+ headers in CUDA_HOME"
+            "SM103 die affinity requires CUDA 13.4+ headers in CUDA_HOME. "
+            f"Found CUDA_VERSION={version[1] if version else 'unknown'} in {header}"
         )
     return load(
         name=f"weft_locality_{digest}",

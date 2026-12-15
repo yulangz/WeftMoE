@@ -21,8 +21,10 @@ class MasterWeights:
 
     die_local = False
 
-    def __init__(self, adapter, optimizer, *, die_local=False):
+    def __init__(self, adapter, optimizer, *, die_local=False, fp8_die_local=False):
         self.die_local = die_local
+        # Reuse the original EP decision on resume, when the runtime can be suspended.
+        self.fp8_die_local = fp8_die_local
         self.adapter = adapter
         self.optimizer = optimizer
         self.bindings = {}
@@ -163,10 +165,8 @@ class MasterWeights:
         if self.die_local:
             from .blackwell_locality import LocalRows
             return tuple(LocalRows.allocate(shape, torch.bfloat16, self.device.index) for shape in shapes)
-        if self.adapter.fp8 and torch.cuda.get_device_capability(self.device) == (10, 3):
-            from .blackwell_locality import enabled
-            if enabled():
-                return tuple(LocalFP8Weight.allocate(shape, i == 0, self.device) for i, shape in enumerate(shapes))
+        if self.fp8_die_local:
+            return tuple(LocalFP8Weight.allocate(shape, i == 0, self.device) for i, shape in enumerate(shapes))
         if torch.cuda.get_device_capability(self.device) == (10, 3):
             return tuple(_storage(shape, 32, self.device) for shape in shapes)
         row = [_storage(shape, 128, self.device) for shape in shapes]

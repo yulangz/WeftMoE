@@ -36,7 +36,7 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 
 ### Blackwell / SM103
 
-B300 的 BF16、blockwise FP8 和 NVFP4 在 prefill、decode 及 CUDA Graph 回放中共用前向调度。B300 的训练前向、prefill 和 decode 使用普通行序的专家权重，使用 CUDA 13.4+ 可设置 `WEFTMOE_SM103_DIE_AFFINITY=1` 启用双 die 亲和放置。[启动与热更新](docs/integration.md) · [三种精度的训练性能](docs/benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
+B300 的 BF16、blockwise FP8 和 NVFP4 在 prefill、decode 及 CUDA Graph 回放中共用前向调度。B300 默认尝试[双 die 亲和放置](docs/blackwell.md#b300-双-die-亲和)。环境不支持时发出警告并使用普通权重布局。设置 `WEFTMOE_SM103_DIE_AFFINITY=0` 可跳过探测。[启动与热更新](docs/integration.md) · [三种精度的训练性能](docs/benchmarks-sm100.md#ep8-每卡-128k-训练的双-die-亲和)
 
 每节点 8 张 B300，机内 NVLink，跨机每卡双 400 Gb/s RoCE。下表的 BF16/NVFP4 使用 CUDA 13.0、PyTorch 2.13.0+cu130、NCCL 2.29.7。FP8 单机测试使用 CUDA 13.4、Triton 3.7.1 和 NCCL 2.31.2。
 

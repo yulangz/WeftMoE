@@ -304,10 +304,11 @@ def _seal_weights(weights, version, sources=(), *, cache_key=0):
 @torch.no_grad()
 def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
                         w2: torch.Tensor | FP8Tensor, *, training: bool = True,
-                        version: int = 0) -> PreparedFP8Weights:
+                        version: int = 0, die_local: bool | None = None) -> PreparedFP8Weights:
     """Prepare outside the MoE call, from BF16/FP32 or prequantized weights.
 
     On SM103 training and inference share W and its block scales.
+    Pass the negotiated runtime placement when preparing weights for an EP group.
     On SM90 training quantization emits W and W.T together, using the same FP8 bytes
     and block scales. SM103 converts imported non-power-of-two block scales
     and their FP8 bytes once during preparation.
@@ -332,7 +333,7 @@ def prepare_fp8_weights(w1: torch.Tensor | FP8Tensor,
     localized = False
     if blackwell:
         from .blackwell_locality import enabled
-        localized = enabled()
+        localized = enabled(device) if die_local is None else die_local
     sources, prepared, transposed, valid = [], [], [], []
     with torch.cuda.device(device):
         for kind, w in enumerate((w1, w2)):

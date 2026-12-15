@@ -110,7 +110,6 @@ def main(*, blackwell=False):
     args = parser.parse_args(namespace=training_defaults)
     resolve_model(args)
     if blackwell and args.numbered_domain_map and (args.backend != "weft" or
-            os.environ.get("WEFTMOE_SM103_DIE_AFFINITY") != "1" or
             os.environ.get("WORLD_SIZE") != os.environ.get("LOCAL_WORLD_SIZE")):
         parser.error("--numbered-domain-map requires single-node WeftMoE with die affinity enabled")
     if blackwell and args.resident_nvfp4_weights and (args.backend != "weft" or args.precision != "fp4"):
@@ -258,6 +257,8 @@ def main(*, blackwell=False):
                 batch_invariant=args.batch_invariant if blackwell else True,
                 fp8_workspace=args.fp8 and os.environ.get("TEST_FP8_COMPACT", "1") == "1")
             if blackwell and args.numbered_domain_map:
+                if not runtime.die_affinity:
+                    parser.error("--numbered-domain-map requires working die affinity")
                 owner = runtime.native if args.fp8 else runtime.native.buffer
                 sm = torch.arange(owner.domains.numel(), device=owner.domains.device)
                 owner.domains = ((sm // 2) % 2).to(torch.uint8)

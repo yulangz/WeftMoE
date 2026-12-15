@@ -75,6 +75,13 @@ def main():
         set_dp_buffer_len(0, 0, True)
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
     from sglang.srt.layers.moe.topk import StandardTopKOutput
+    inject_failure = os.environ.get("TEST_SM103_PEER_FAILURE") == "1"
+    if inject_failure:
+        from torchrun_sm103_die_affinity import inject_peer_failure
+
+        if not inject_peer_failure():
+            dist.destroy_process_group()
+            return
     model_capture_mode = api.capture_mode
     original_forward = FusedMoE.forward
     adapter.install()
@@ -184,6 +191,17 @@ def main():
     else:
         raise AssertionError("SGLang pool sizing hook did not run")
     print(rank, "SGLANG_MEMORY_BUDGET_PASS", flush=True)
+    if inject_failure:
+        assert not adapter._runtime.die_affinity
+        holder = adapter._sglang_bf16._layers.get(layer)
+        if adapter._runtime.precision == "nvfp4":
+            assert all(isinstance(w[0], torch.Tensor) for w in (holder.nvfp4.fc1, holder.nvfp4.fc2))
+        elif adapter._use_fp8():
+            from weftmoe.fp8 import FP8Tensor
+            assert isinstance(adapter._fp8_weights[layer.layer_id].w1, FP8Tensor)
+        else:
+            assert holder is None, "Unused die-local BF16 weights retained before KV sizing"
+        print(rank, "SGLANG_EP_FALLBACK_PASS", flush=True)
     if os.environ.get("WEFTMOE_NVFP4") == "1":
         from weftmoe.nvfp4 import framework_scales, pack_expert_matrix
         from weftmoe.blackwell_locality import LocalRows
@@ -254,7 +272,8 @@ def main():
     die_local = adapter._runtime.die_local_bf16
     if adapter._runtime.single_node_sm103_inference and not adapter._use_fp8():
         # This worker owns its weights. Test the serving default and its opt-out.
-        assert die_local == (os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "0") == "1")
+        from weftmoe.blackwell_locality import enabled
+        assert die_local == enabled()
     if die_local:
         storage = (layer.w13_weight, layer.w2_weight)
         views = adapter._sglang_bf16.serving_weights(layer)

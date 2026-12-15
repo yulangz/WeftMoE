@@ -1,16 +1,90 @@
 """Compare both SM103 locality modes on the same routes, weights and gradients."""
 
 import os
+import warnings
 
 import torch
 import torch.distributed as dist
 
 from torchrun_sm100_training_invariance import batch, different_bits, forward
 from weftmoe.blackwell import prepare_bf16_weights
-from weftmoe.blackwell_locality import _native, mapping
+from weftmoe.blackwell_locality import _native, enabled, mapping
 from weftmoe.fp8 import prepare_fp8_weights
 from weftmoe.nvfp4 import prepare_nvfp4_weights
 from weftmoe.runtime import TensorRuntime, moe
+
+
+def supported_on_all_ranks():
+    ready = torch.tensor(int(enabled()), device="cuda")
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    if not ready.item():
+        if not dist.get_rank():
+            print("SKIP: requires working SM103 locality domains on every rank")
+        return False
+    return True
+
+
+def inject_peer_failure():
+    """Simulate one unavailable GPU after verifying the rest can use affinity."""
+    from weftmoe import blackwell_locality
+
+    if dist.get_world_size() < 2:
+        print("SKIP: peer failure requires multiple ranks")
+        return False
+    os.environ.pop("WEFTMOE_SM103_DIE_AFFINITY", None)
+    if not supported_on_all_ranks():
+        return False
+    if dist.get_rank() == dist.get_world_size() - 1:
+        def fail(device):
+            raise RuntimeError("injected SM topology failure")
+
+        blackwell_locality._probe_failure.cache_clear()
+        blackwell_locality.mapping = fail
+    return True
+
+
+def check_peer_fallback(weights, data, experts):
+    from weftmoe import blackwell_locality
+    from weftmoe.fp8 import FP8Tensor
+
+    x, routes, _, dy = data
+
+    def run(precision):
+        rt = TensorRuntime(
+            group=dist.group.WORLD, experts=experts, top_k=routes.size(1),
+            hidden=x.size(1), intermediate=weights[1].size(2),
+            max_tokens=len(x), max_rows=routes.numel() * dist.get_world_size(),
+            training=True, precision=precision,
+        )
+        assert not rt.die_affinity and not enabled()
+        packed = rt.prepare_training_weights(*weights)
+        if precision == "fp8":
+            assert isinstance(packed.w1, FP8Tensor) and not rt.native.die_affinity
+        else:
+            assert not rt.native.buffer.die_affinity
+            assert all(isinstance(w.forward[0] if precision == "nvfp4" else w, torch.Tensor) for w in packed)
+        tape = forward(rt, data, weights, packed)
+        values = tuple(t.clone() for t in (tape.output, *rt.backward(tape, dy)))
+        rt.close()
+        return values
+
+    os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "0"
+    expected = {p: run(p) for p in ("bf16", "fp8", "nvfp4")}
+    if not inject_peer_failure():
+        raise AssertionError("SM103 locality unavailable before fault injection")
+    for precision, reference in expected.items():
+        # Exercise the first negotiation independently for every precision.
+        blackwell_locality._peer_disabled.clear()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            actual = run(precision)
+        if dist.get_rank() != dist.get_world_size() - 1:
+            # The local probe succeeded. The warning must explain the remote failure.
+            assert any("injected SM topology failure" in str(w.message) for w in caught)
+        for a, b in zip(actual, reference, strict=True):
+            assert torch.isfinite(a).all() and different_bits(a, b).item() == 0
+        if not dist.get_rank():
+            print(f"{precision}: peer fallback matches opt-out for output and four gradients", flush=True)
 
 
 def check_refresh(weights):
@@ -89,7 +163,10 @@ def main():
     e, h, i, k, n = world.size() * 5, 768, 384, 4, 24
     torch.manual_seed(2306 + world.rank())
     from weftmoe.blackwell_cutlass import ExpertWorkspace
-    os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "1"
+    os.environ.pop("WEFTMOE_SM103_DIE_AFFINITY", None)
+    if not supported_on_all_ranks():
+        dist.destroy_process_group()
+        return
     try:
         ExpertWorkspace(world, e, n, k, h, i, compute_sms=2)
     except ValueError as exc:
@@ -107,7 +184,10 @@ def main():
     for precision in ("bf16", "nvfp4"):
         expected = {}
         for affinity in (0, 1):
-            os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = str(affinity)
+            if affinity:
+                os.environ.pop("WEFTMOE_SM103_DIE_AFFINITY", None)
+            else:
+                os.environ["WEFTMOE_SM103_DIE_AFFINITY"] = "0"
             if affinity:
                 domains = mapping(device)
                 assert mapping(device) is domains
@@ -116,7 +196,7 @@ def main():
             packed = (
                 prepare_bf16_weights(*weights)
                 if precision == "bf16"
-                else prepare_nvfp4_weights(*weights, die_local=bool(affinity))
+                else prepare_nvfp4_weights(*weights)
             )
             if affinity:
                 matrices = (
@@ -140,6 +220,7 @@ def main():
                     precision=precision,
                     decode_only=mode == "decode",
                 )
+                assert rt.die_affinity == bool(affinity)
                 if affinity and mode == "training":
                     try:
                         rt.forward(*data[:3], *weights)
@@ -224,6 +305,8 @@ def main():
     if not world.rank():
         print("fp8: odd-width training/prefill match with affinity on/off; backward replay matches", flush=True)
     check_refresh(weights)
+    if world.size() > 1:
+        check_peer_fallback(weights, data, e)
     dist.destroy_process_group()
 
 
