@@ -83,6 +83,8 @@ infer.close()
 
 单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
 
+BF16 的 dGrad 和 dW 都使用 M256/K64 和两个累加槽。dGrad 使用四级流水。每个 CTA 完成 dY 收集和 dX 写回后，加载 warp 可以将这两块暂存区和原操作数区一起复用于五级 dW 流水。切换时操作数使用独立的屏障，TMEM 累加槽的迭代计数延续。通信 warp 仍可与 dW 并行执行 combine。
+
 三种精度的 dW 都按专家检查输入就绪。每个加载 warp 的 lane 分摊该 tile 所需的 128-token 面板，检查完所有面板后一起同步，再执行异步可见性 fence，随后进入连续 TMA 加载。需要等待的输入只依赖先前已领取的 dGrad 任务或独立转换。BF16 的 X 已由前向保存，可直接读取。
 
 融合反向与前向共用 SwiGLU 计算。NVFP4 和 FP8 从 FP32 重建值直接沿 token 维量化 U 供 dW2 使用，dGateUp 先舍入到 BF16，再沿两个方向量化。

@@ -27,5 +27,10 @@ torchrun --standalone --nproc-per-node=8 tests/torchrun_sm100_training_invarianc
 TEST_SM103_EPILOGUES=1 TEST_TOKENS=465 TEST_EXPERTS=32 TEST_TOP_K=4 \
     TEST_HIDDEN=1024 TEST_INTERMEDIATE=512 TEST_ROUTE_SKEW=0 \
     torchrun --standalone --nproc-per-node=8 tests/torchrun_tensor_runtime.py
+# Exercise a partial dW2 column pair and a 256-byte dY gather
+# before the CTA reuses that scratch for the five-stage dW ring.
+TEST_SM103_EPILOGUES=1 TEST_TOKENS=465 TEST_EXPERTS=32 TEST_TOP_K=4 \
+    TEST_HIDDEN=768 TEST_INTERMEDIATE=384 TEST_ROUTE_SKEW=0 \
+    torchrun --standalone --nproc-per-node=8 tests/torchrun_tensor_runtime.py
 # NVFP4 reuses the transpose buffer. Check each gradient against rounded FP32 GEMMs.
 torchrun --standalone --nproc-per-node=8 tests/torchrun_sm100_nvfp4_backward.py --tokens 257

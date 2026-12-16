@@ -202,20 +202,21 @@ def _compile(code, device, smem, sms, *, gin=False):
 @cache
 def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False):
     m, k = (128, 128) if fp4 else (256, 64)
-    stage_bytes = (m // 2 + 128) * (k // 2 if fp4 else 2 * k) + (16 * k if fp4 else 8) + 16
-    fixed = 2048 + m * 128 * 2
     if fp4:
-        fixed += 24 * 1024 + 2 * 16 * 136 * (2 + 2 + 4)
+        stage_bytes = (m // 2 + 128) * (k // 2) + 16 * k + 16
+        fixed = 2048 + m * 128 * 2 + 24 * 1024 + 2 * 16 * 136 * (2 + 2 + 4)
+        stages = (232448 - fixed) // stage_bytes
+        smem = fixed + stages * stage_bytes
     else:
-        fixed += 64 * 128 * 2  # BF16 dX bulk return scratch, see backward.cuh
-        fixed += 8 * (1024 if h % 1024 == 0 else 512 if h % 512 == 0 else 256)
-    stages = (232448 - fixed) // stage_bytes
+        # The four dGrad stages share storage with the five-stage BF16
+        # weight-gradient tile. backward.cuh checks the complete allocation.
+        stages, smem = 4, 232448
     code = (
         '#include "fused/impls/backward.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
         f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left}>; }}\n"
     )
-    return _compile(code, device, fixed + stages * stage_bytes, sms, gin=gin), m, k
+    return _compile(code, device, smem, sms, gin=gin), m, k
 
 
 def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=()):
