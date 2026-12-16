@@ -124,7 +124,7 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &s, Pipeline &pipe
             const uint32_t b = weight_base + stage * sizeof(s.smem_b[0]) / 16;
             if constexpr (BlockFP8) {
                 static_assert(K == 128 && M % 16 == 0);
-                if (TransposeWeight && !task.is_wgrad())
+                if (TransposeWeight && M != 256 && !task.is_wgrad())
                     issue_block_fp8<true, M>(s, stage * k_tiles + part, acc, block != 0, task.get_umma_aligned_valid_m());
                 else
                     issue_block_fp8<false, M>(s, stage * k_tiles + part, acc, block != 0, task.get_umma_aligned_valid_m());

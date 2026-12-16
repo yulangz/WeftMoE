@@ -31,6 +31,19 @@ CUTLASS_DEVICE void store_gradient_rows(const cute::TmaDescriptor *desc, cutlass
     cute::tma_store_arrive();
 }
 
+// Every producer of these panels is a prior dGrad task or an independent
+// input conversion. A dW loader can therefore acquire the whole reduction
+// before issuing its first TMA. Distribute the checks over the loader warp.
+CUTLASS_DEVICE void acquire_wgrad_panels(const uint32_t *ready, const sched::TaskInfo &task, unsigned target) {
+    ready += task.pool_block_idx / 128;
+    for (unsigned b = ptx::get_lane_idx(); b < task.shape_k / 128; b += 32) {
+        while (ptx::ld_acq(ready + b) < target) {
+        }
+    }
+    __syncwarp();
+    ptx::fence_async_global();
+}
+
 // The scheduler warp reserves both dW phases from one monotonic counter.
 template <int H, int I, int E, int M> CUTLASS_DEVICE sched::TaskInfo claim_wgrad(const int *ends, uint32_t *counter) {
     constexpr int rows2 = (H + M - 1) / M, cols2 = (I + 255) / 256, rows1 = (2 * I + M - 1) / M,
@@ -67,13 +80,13 @@ CUTLASS_DEVICE void schedule_backward(Scheduler &scheduler, const uint8_t *domai
 
 // All three backward formats and the block-FP8 forward kernel issue work through
 // the same 16 warps. The operand loader and epilogue own their precision-specific layouts.
-template <ExpertFormat Format, int M, int K, int Stages, bool Back,
-          class Scheduler, class Storage, class Pipe, class Load, class Reserve, class Epilogue, class Combine>
+template <ExpertFormat Format, int M, int K, int Stages, bool Back, bool PublishReturn = true,
+          class Scheduler, class Storage, class Pipe, class Load, class Reserve, class Epilogue, class Combine, class Barrier>
 CUTLASS_DEVICE void run_expert_pipeline(Scheduler &scheduler, Storage &s, Pipe &pipe, Load load,
-                                        Reserve reserve, Epilogue epilogue, Combine combine) {
+                                        Reserve reserve, Epilogue epilogue, Combine combine, Barrier &returned) {
     const int warp = cutlass::canonical_warp_idx_sync();
     if (warp < 4) {
-        s.returned.wait(0);
+        returned.wait(0);
         combine();
     } else if (warp < 6) {
         unsigned stage = 0, phase = 0;
@@ -89,15 +102,17 @@ CUTLASS_DEVICE void run_expert_pipeline(Scheduler &scheduler, Storage &s, Pipe &
         sched::TaskInfo task;
         bool published = false;
         while (scheduler.get_next_task(task)) {
-            if constexpr (Back) {
+            if constexpr (Back && PublishReturn) {
                 if (task.is_wgrad() && !published) {
-                    s.returned.arrive();
+                    returned.arrive();
                     published = true;
                 }
             }
             epilogue(task);
         }
-        if (!published) s.returned.arrive();
+        if constexpr (PublishReturn)
+            if (!published)
+                returned.arrive();
     }
 }
 

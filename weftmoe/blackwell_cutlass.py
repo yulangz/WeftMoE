@@ -258,7 +258,7 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
     dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
     partial = gates.new_empty((rows, i // 128))
-    counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128) + int(b.fp4), device=device, dtype=torch.int32)
+    counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128), device=device, dtype=torch.int32)
     dx = dy.new_empty(dy.shape)
     dg = gates.new_empty((len(dy), topk))
     base = b.buffer.data_ptr()

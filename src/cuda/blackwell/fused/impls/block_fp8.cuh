@@ -572,19 +572,60 @@ template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m
     }
 }
 
+// Both dW schedules use the same K order and output layout. Each CTA
+// owns 128 output columns. Release TMEM before the asynchronous store.
+template <int H, int I, bool DWFloat>
+CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const sched::TaskInfo &task,
+                                const Args &a, const Maps &maps, uint32_t tmem, unsigned &iteration) {
+    constexpr int rows = std::remove_reference_t<decltype(tile)>::rows;
+    constexpr int slots = rows == 256 ? 1 : 2;
+    const int tid = threadIdx.x;
+    const bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
+    const int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
+    const int n = (task.n_cluster_idx * 2 + side()) * 128;
+    const int dest = task.local_expert_idx * h + task.m_block_idx * rows;
+    if constexpr (!DWFloat) {
+        if (tid == 256)
+            cute::tma_store_wait<0>();
+        ptx::sync_aligned(256, 1);
+    }
+    const unsigned acc = iteration % slots;
+    pipe.tmem_full_barriers[acc].wait((iteration++ / slots) & 1);
+    ptx::tcgen05_after_thread_sync();
+    scheduler.release_task_info();
+    if constexpr (DWFloat) {
+        auto *dst = reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1);
+        if (n < w)
+            store_accum(tmem, acc * rows, rows, dst + int64_t(dest) * w + n, w);
+    } else {
+        read_gradient_tile<false, rows>(tile.output, acc, rows / 2, tid / 32 % 4, tid % 32, 1.f,
+                                        (tid - 256) / 128 * (rows / 2));
+        ptx::tcgen05_before_thread_sync();
+    }
+    pipe.tmem_empty_barriers[acc].arrive(0u);
+    if constexpr (!DWFloat) {
+        ptx::sync_aligned(256, 1);
+        if (tid == 256 && n < w)
+            store_gradient_rows<rows>(fc2 ? &maps.dw2 : &maps.dw1, tile.output, n, dest, rows);
+    }
+}
+
 template <int H, int I, int E, int Top, int World, bool Back, bool DWFloat, bool Affinity,
           int SMs, int Ring, int M, bool Save, int KTiles = 1, int Depth = 0>
 __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                                                            const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail) {
     extern __shared__ __align__(1024) uint8_t storage[];
-    using Tile = Storage<M, Back, KTiles, Depth>;
+    using Shared = Storage<M, Back, KTiles, Depth>;
+    using Tile = typename Shared::Tile;
+    constexpr bool wide = Back && wide_wgrad<H>;
     constexpr int stages = Tile::stages;
     // Two M256 accumulators would consume all 512 TMEM columns, leaving none for scales.
     constexpr int accumulators = M == 256 ? 1 : 2;
     constexpr auto tmem_cols = utils::get_num_aligned_tmem_cols<accumulators * M + 4 + Tile::sf_rows / 32>();
-    static_assert(sizeof(Tile) <= 229376 && (!Back || M == 128));
+    static_assert(sizeof(Shared) <= 229376 && (!Back || M == 128));
     static_assert(E * World <= 2048);
-    auto &s = *reinterpret_cast<Tile *>(storage);
+    auto &shared = *reinterpret_cast<Shared *>(storage);
+    auto &s = shared.main;
     int tid = threadIdx.x, warp = tid / 32;
     // The warmup, reservation, cluster task publication and dW tail are shared
     // with the BF16/NVFP4 pipeline. Only the operands and the epilogue differ.
@@ -598,25 +639,21 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     layout::Workspace workspace(sym.get_base_ptr(), World, E * World, z.cap / Top, Top, 0);
     sched::MegaMoEScheduler<M, 128, 128, schedule.first, H, schedule.second, Back ? 2 * I : I, E, SMs, World, 1, schedule.domains, false, false,
                             0>
-        scheduler(workspace, s.tasks_full, s.tasks_empty, s.tasks);
+        scheduler(workspace, shared.pipe.tasks_full, shared.pipe.tasks_empty, shared.pipe.tasks);
     if (tid < 4)
-        s.pull[tid].init(1);
-    if (tid < stages) {
-        s.full_barriers[tid].init(4 * KTiles);
-        s.empty_barriers[tid].init(1);
-    }
-    if (tid < 2) {
-        s.tasks_full[tid].init(1);
-        s.tasks_empty[tid].init(512);
-        s.tmem_full_barriers[tid].init(1);
-        s.tmem_empty_barriers[tid].init(512);
+        shared.pull[tid].init(1);
+    shared.pipe.init(tid, KTiles);
+    if constexpr (wide) {
+        shared.dw.init(tid, 1);
+        if (!tid)
+            shared.transition.init(1);
     }
     if (!tid)
-        s.returned.init(256);
+        shared.returned.init(256);
     cutlass::arch::fence_barrier_init();
     cute::cluster_sync();
     if (warp == 8)
-        cute::TMEM::Allocator2Sm().allocate(tmem_cols, &s.tmem);
+        cute::TMEM::Allocator2Sm().allocate(tmem_cols, &shared.tmem);
     cute::cluster_sync();
     const int blocks = z.blocks;
     auto *activated = reinterpret_cast<uint32_t *>(a.ready), *pulled = activated + blocks,
@@ -665,10 +702,10 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     }
     if (warp < 4) {
         if constexpr (!Back) {
-            dispatch<H, I, E, Top, World, SMs, Ring, M, Save>(a, z, scheduler, s, sym, pulled, first_empty);
+            dispatch<H, I, E, Top, World, SMs, Ring, M, Save>(a, z, scheduler, shared, sym, pulled, first_empty);
         } else {
-            gather_dy_rows<H, Top>(s, a, z, pulled);
-            prepare_columns<H, 128>(s.dy, a.dy, a.dyt, blocks, columns, pulled);
+            gather_dy_rows<H, Top>(shared, a, z, pulled);
+            prepare_columns<H, 128>(shared.dy, a.dy, a.dyt, blocks, columns, pulled);
         }
     }
     if constexpr (Back) {
@@ -678,11 +715,14 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             if (warp >= 8)
                 prepare_columns<H, 256>(s.x_rows, a.x, a.xt, blocks, x_columns);
         } else if (warp < 4) {
-            prepare_columns<H, 128>(s.dy, a.x, a.xt, blocks, x_columns);
+            prepare_columns<H, 128>(shared.dy, a.x, a.xt, blocks, x_columns);
         }
     }
-    auto load_task = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
-        bool dw = task.is_wgrad(), producer = task.block_phase == sched::BlockPhase::Linear1;
+    auto load_panel = [&](auto &tile, auto &pipe, const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
+        using Data = std::remove_reference_t<decltype(tile)>;
+        constexpr int parts = Data::k_tiles;
+        const bool dw = wide ? Data::rows == 256 : task.is_wgrad();
+        const bool producer = task.block_phase == sched::BlockPhase::Linear1;
         int begin = dw ? task.pool_block_idx / 128 : 0, m = task.pool_block_idx;
         int sf_tile = !Back && !Save ? Pool::block(m) : m;
         int data_row = Save ? (task.local_expert_idx ? a.ends[task.local_expert_idx - 1] : 0) +
@@ -700,80 +740,64 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             }
             ptx::fence_async_global();
         }
-        auto *ready = activated;
-        unsigned target = 2 * first;
-        // Most dW tiles reach a fully published expert. Acquire its K panels once
-        // while preserving per-panel waits for dW overlapping the last dGrad tiles.
-        bool all_ready = false;
         if (dw) {
             bool dw2 = task.block_phase == sched::BlockPhase::Weight2;
-            if ((warp == 4) == dw2) {
-                ready = dw2 ? columns : x_columns;
-                target = H / 128;
-            }
-            bool ok = true;
-            for (unsigned b = threadIdx.x % 32; b < task.shape_k / 128; b += 32)
-                ok &= ptx::ld_acq(ready + begin + b) >= target;
-            all_ready = __all_sync(~0u, ok);
-            if (all_ready) {
-                __syncwarp();
-                ptx::fence_async_global();
-            }
+            if ((warp == 4) == dw2)
+                acquire_wgrad_panels(dw2 ? columns : x_columns, task, H / 128);
+            else
+                acquire_wgrad_panels(activated, task, 2 * first);
         }
         for (unsigned b = 0; b < task.shape_k / 128; ++b) {
             int k = begin + b;
-            if (dw) {
-                if (!all_ready) {
-                    while (ptx::ld_acq(ready + k) < target) {
-                    }
-                    ptx::fence_async_global();
-                }
-            } else if constexpr (masked) {
+            if constexpr (masked) {
                 if (!producer && warp == 4) {
                     dependency.wait(b);
                     ptx::fence_async_global();
                 }
             }
-            unsigned part = b % KTiles;
+            unsigned part = b % parts;
             if (!part)
-                s.empty_barriers[stage].wait(phase ^ 1);
-            load<Back, H, I>(s, maps, a, task, k, stage * KTiles + part, warp == 5, data_row, sf_tile);
+                pipe.empty_barriers[stage].wait(phase ^ 1);
+            load<Back, H, I>(tile, pipe, maps, a, task, k, stage * parts + part, warp == 5, data_row, sf_tile);
             __syncwarp();
-            if constexpr (KTiles == 2) {
+            if constexpr (parts == 2) {
                 if (!part && b + 1 < task.shape_k / 128)
                     continue;
                 // An expert with an odd number of K128 panels has a one-atom tail.
                 if (!part && threadIdx.x % 32 == 0)
-                    s.full_barriers[stage].arrive(0u);
+                    pipe.full_barriers[stage].arrive(0u);
             }
-            if (++stage == stages) {
+            if (++stage == Data::stages) {
                 stage = 0;
                 phase ^= 1;
             }
         }
     };
+    auto load_task = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
+        load_panel(s, shared.pipe, task, stage, phase);
+    };
     auto reserve = [&]() {
-        if constexpr (Back)
+        if constexpr (wide)
+            scheduler.template mainloop<I, H>(a.domains, a.ends, counters, [] { return sched::TaskInfo{}; });
+        else if constexpr (Back)
             schedule_backward<H, I, E, 128>(scheduler, a.domains, a.ends, counters, dw_cursor);
         else
             scheduler.template mainloop<first_width, H>(a.domains);
     };
     unsigned iter = 0;
     auto epilogue = [&](const sched::TaskInfo &task) {
-        bool dw = task.is_wgrad(), producer = task.block_phase == sched::BlockPhase::Linear1;
+        if constexpr (Back && !wide) {
+            if (task.is_wgrad()) {
+                store_wgrad<H, I, DWFloat>(s, shared.pipe, scheduler, task, a, maps, shared.tmem, iter);
+                return;
+            }
+        }
+        const bool producer = task.block_phase == sched::BlockPhase::Linear1;
         int m = task.pool_block_idx, e = task.local_expert_idx;
         int row = Save ? (e ? a.ends[e - 1] : 0) + task.m_block_idx * M : m * M;
         int n = (task.n_cluster_idx * 2 + side()) * 128;
         if (!Back && producer)
             n = task.n_cluster_idx * 128;
-        if constexpr (Back && !DWFloat)
-            if (dw) {
-                // Scratch can be overwritten once the previous store has
-                // read it. The final wait still completes all global writes.
-                if (tid == 256)
-                    cute::tma_store_wait<0>();
-                ptx::sync_aligned(256, 1);
-            }
         if constexpr (Tile::stages_gate_tape) {
             if (producer && n < I)
                 prefetch_gate_stripe<I>(s, a, m, n, 0);
@@ -787,41 +811,19 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             }
         }
         unsigned acc = iter % accumulators;
-        s.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
+        shared.pipe.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
         ptx::tcgen05_after_thread_sync();
         scheduler.release_task_info();
-        auto read_bf16 = [&]() {
-            unsigned first_row = (tid - 256) / 128 * (M / 2);
-            int valid = max(0, min(int(task.valid_m) - int(first_row), M / 2));
-            read_gradient_tile<false, M>(s.output, acc, valid, (tid / 32) % 4, tid % 32, 1.f, first_row);
-            ptx::tcgen05_before_thread_sync();
-        };
-        if constexpr (DWFloat) {
-            if (dw) {
-                bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
-                int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
-                auto *dst = reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1);
-                if (n < w)
-                    store_accum(s, acc * M, task.valid_m, dst + (int64_t(e) * h + task.m_block_idx * M) * w + n, w);
-            } else
-                read_bf16();
-        } else
-            read_bf16();
-        s.tmem_empty_barriers[acc].arrive(0u);
+        unsigned first_row = (tid - 256) / 128 * (M / 2);
+        int valid = max(0, min(int(task.valid_m) - int(first_row), M / 2));
+        read_gradient_tile<false, M>(s.output, acc, valid, warp % 4, tid % 32, 1.f, first_row);
+        ptx::tcgen05_before_thread_sync();
+        shared.pipe.tmem_empty_barriers[acc].arrive(0u);
         if constexpr (Tile::stages_gate_tape)
             if (producer && n < I)
                 wait_gate_tape();
         ptx::sync_aligned(256, 1);
-        if (dw) {
-            bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
-            int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
-            if (n < w) {
-                if (!DWFloat && tid == 256) {
-                    store_gradient_rows<M>(fc2 ? &maps.dw2 : &maps.dw1, s.output, n,
-                                           e * h + task.m_block_idx * M, task.valid_m);
-                }
-            }
-        } else if (producer) {
+        if (producer) {
             if constexpr (Back) {
                 if (n < I)
                     backward_gate<I>(s, a, m, n);
@@ -884,13 +886,47 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         }
 #endif
     };
-    run_expert_pipeline<ExpertFormat::BlockFP8, M, 128, stages, Back>(scheduler, s, s, load_task, reserve,
-                                                                     epilogue, combine);
+    run_expert_pipeline<ExpertFormat::BlockFP8, M, 128, stages, Back>(scheduler, s, shared.pipe, load_task,
+                                                                     reserve, epilogue, combine, shared.returned);
+    if constexpr (wide) {
+        if (warp >= 4) {
+            // Both CTAs must drain the dGrad pipeline before either starts to
+            // overwrite shared operands. Warps 0-3 can combine concurrently.
+            cutlass::arch::fence_view_async_shared();
+            ptx::sync_unaligned(384, 5);
+            if (tid == 128)
+                shared.transition.arrive(1u - side());
+            shared.transition.wait(0);
+            ptx::sync_unaligned(384, 5);
+            ptx::tcgen05_after_thread_sync();
+            auto &data = shared.wide;
+            auto &pipe = shared.dw;
+            decltype(scheduler) next(workspace, pipe.tasks_full, pipe.tasks_empty, pipe.tasks);
+            auto fetch = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
+                load_panel(data, pipe, task, stage, phase);
+            };
+            auto claim = [&]() {
+                while (true) {
+                    pipe.tasks_empty[next.sched_stage_idx].wait(next.sched_phase ^ 1);
+                    auto task = claim_wgrad<H, I, E, 256>(a.ends, dw_cursor);
+                    next.publish_task(task);
+                    if (!task.is_valid())
+                        break;
+                }
+            };
+            unsigned dw_iter = 0;
+            auto store = [&](const sched::TaskInfo &task) {
+                store_wgrad<H, I, DWFloat>(data, pipe, next, task, a, maps, shared.tmem, dw_iter);
+            };
+            run_expert_pipeline<ExpertFormat::BlockFP8, 256, 128, WideTile::stages, true, false>(
+                next, data, pipe, fetch, claim, store, [] {}, shared.returned);
+        }
+    }
     if constexpr (Back && !DWFloat)
         if (tid == 256)
             ptx::tma_store_wait<0>();
     cute::cluster_sync();
     if (warp == 8)
-        cute::TMEM::Allocator2Sm().free(s.tmem, tmem_cols);
+        cute::TMEM::Allocator2Sm().free(shared.tmem, tmem_cols);
 }
 } // namespace weftmoe::sm100::block_fp8

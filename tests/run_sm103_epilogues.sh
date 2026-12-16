@@ -11,6 +11,14 @@ for width in 512 768; do
         TEST_HIDDEN=2048 TEST_INTERMEDIATE=$width \
         torchrun --standalone --nproc-per-node=8 tests/torchrun_fp8.py
 done
+# With skew, each active expert gets 4340 tokens (34 K128 panels).
+# Exercise the second warp pass over readiness flags, a partial N tile,
+# and both dW schedules, including H not divisible by 256.
+for hidden in 1024 1152; do
+    TEST_SM103_EPILOGUES=1 TEST_TOKENS=641 TEST_ZERO_RANK=1 \
+        TEST_HIDDEN=$hidden TEST_INTERMEDIATE=384 \
+        torchrun --standalone --nproc-per-node=8 tests/torchrun_fp8.py
+done
 # BF16 M256 reuses 64 rows of scratch four times. Replay after an intervening batch.
 torchrun --standalone --nproc-per-node=8 tests/torchrun_sm100_training_invariance.py \
     --precision bf16 --hidden 1024 --intermediate 512 --experts 32

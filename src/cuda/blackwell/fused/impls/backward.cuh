@@ -130,9 +130,9 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     auto *dy_ready = activation_ready + blocks;
     auto *dw_ticket = dy_ready + blocks;
 
-    auto *dyt_ready = FP4 ? dw_ticket + 2 : nullptr;
+    auto *dyt_ready = FP4 ? dw_ticket + 1 : nullptr;
     auto *x_ready = FP4 ? dyt_ready + blocks : nullptr;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + (FP4 ? 4 : 2) * blocks + int(FP4); j += gridDim.x * blockDim.x)
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + (FP4 ? 4 : 2) * blocks; j += gridDim.x * blockDim.x)
         counters[j] = 0;
     layout::Workspace workspace{};
     workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(io.peers[io.rank]);
@@ -148,8 +148,6 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                 reinterpret_cast<void *>(io.dy_peers[io.rank] + io.x_offset), quant.dy_t, io.rows, quant.sdy,
                 s.gather_scratch, quant.dy, [&](int row) { return comm.template dy_source<N>(row); }, s.gather_barriers,
                 dy_ready, dyt_ready);
-            if (!threadIdx.x)
-                ptx::red_add_rel(dw_ticket + 1, 1u);
             if constexpr (2 * I >= N)
                 prepare_fp4_x<N, 128, 3>(io, quant.x_t, reinterpret_cast<FP4XRow *>(s.gather_scratch), x_ready);
         } else {
@@ -185,36 +183,16 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                 wait_ready(dy_ready + r / 128, dy_count);
         if (!fc2 && !dw && loader == 0)
             wait_ready(activation_ready + row / 128, fc2_ready_count);
-        bool all_activation_ready = false, all_dy_ready = false;
-
-        if (dw && loader == int(dw_fc2)) {
-            bool ready = true;
-            for (int k = lane * 128; k < task.shape_k; k += 32 * 128)
-                ready &= ptx::ld_acq(activation_ready + (task.pool_block_idx + k) / 128) >= fc2_ready_count;
-            all_activation_ready = __all_sync(0xffffffff, ready);
-            if (all_activation_ready)
-                ptx::fence_async_global();
+        if (dw) {
+            if (loader == int(dw_fc2))
+                acquire_wgrad_panels(activation_ready, task, fc2_ready_count);
+            else if (dw_fc2)
+                acquire_wgrad_panels(FP4 ? dyt_ready : dy_ready, task, dy_count);
+            else if constexpr (FP4)
+                acquire_wgrad_panels(x_ready, task, dy_count);
         }
-        if constexpr (FP4)
-            if (dw_fc2 && loader == 0) {
-                all_dy_ready = ptx::ld_acq(dw_ticket + 1) == SMs;
-                if (all_dy_ready)
-                    ptx::fence_async_global();
-            }
 
         for (int k = 0; k < task.shape_k; k += K) {
-
-            if (k % 128 == 0) {
-                auto block = (task.pool_block_idx + k) / 128;
-                if constexpr (FP4)
-                    if (dw && !dw_fc2 && loader == 1)
-                        wait_ready(x_ready + block, dy_count);
-                if (dw_fc2 && loader == 0 && !all_dy_ready)
-                    wait_ready((FP4 ? dyt_ready : dy_ready) + block, dy_count);
-                if (dw && loader == int(dw_fc2) && !all_activation_ready)
-                    wait_ready(activation_ready + block, fc2_ready_count);
-            }
-
             s.pipe.empty_barriers[stage].wait(phase ^ 1);
             if (cute::elect_one_sync()) {
                 auto *barrier = &s.pipe.full_barriers[stage];
@@ -347,7 +325,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
 #endif
     };
     constexpr auto format = FP4 ? ExpertFormat::NVFP4 : ExpertFormat::BF16;
-    run_expert_pipeline<format, M, K, Stages, true>(scheduler, s, s.pipe, load, reserve, epilogue, combine);
+    run_expert_pipeline<format, M, K, Stages, true>(scheduler, s, s.pipe, load, reserve, epilogue, combine, s.returned);
     if (warp == epi_warp)
         ptx::tma_store_wait<0>();
     cute::cluster_sync();

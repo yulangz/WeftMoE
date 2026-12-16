@@ -44,7 +44,9 @@ FP8 使用 E4M3FN，激活按 1×32、权重按 32×32 量化，尺度向上取�
 
 训练时，源端将 X 和 dY 沿通道量化，连同尺度发给专家。前向保存 FC1 收到的行向 X，反向在专家端沿 token 重量化 Xᵀ 和 dYᵀ，分别供 dW1、dW2 使用。NVFP4 在专家端从原始 BF16 dY 独立量化两个方向。
 
-FP8 训练前向和 prefill 默认按预计的每专家 token 数选 M，达到 256 时选 M256，小批量可选 16、32、64、128、192、240。反向默认 M128/K128、四级流水。三种精度的 16-warp 反向主 kernel 先预热 FC2 dGrad，再交错领取 FC2、FC1 dGrad，随后领取 dW2、dW1。通信可与 dW 重叠。
+FP8 训练前向和 prefill 默认按预计的每专家 token 数选 M，达到 256 时选 M256，小批量可选 16、32、64、128、192、240。FP8 dGrad 默认 M128/K128、四级流水。三种精度的 16-warp 反向主 kernel 先预热 FC2 dGrad，再交错领取 FC2、FC1 dGrad，随后领取 dW2、dW1。通信可与 dW 重叠。
+
+FP8 的 dW2、dW1 分别沿 H、2I 分块。若 H 是 256 的倍数，两者都能整分，编译时选择 M256/K128、四级流水。每个双 CTA cluster 排空本地 dGrad 后，在同一 kernel 内复用操作数和输出缓冲区，使用独立的 dW 屏障。通信 warp 不参与切换。此时训练配置的 `backward_k` 和 `backward_stages` 只控制 dGrad。若 H 只能按 128 整分，dW 与 dGrad 共用 M128 流水和配置。
 
 ```python
 train = TensorRuntime(**config, training=True, precision="fp8")
@@ -79,7 +81,9 @@ infer.close()
 
 训练 tape 按本 rank 的实际接收行数和专家对齐填充后分配。Blackwell 的 `forward_async` 在确定 tape 大小时会读取一次 GPU 计数，CPU 可能等待之前排队的工作。NVFP4 训练用一次量化同时生成 W 和 Wᵀ，各自沿 GEMM 的 K 轴计算块尺度。每次参数更新后调用一次 `packed = runtime.prepare_training_weights(w1, w2)`，同一版本的 microbatch 和重算都可复用 `*packed`。关闭 die 亲和时也可直接传 BF16 参数，此时保存反向状态的前向会打包两份权重，反向直接读 tape 中的 Wᵀ。推理只需前向权重。
 
-单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1；每个 dW tile 按 128 个 token 检查输入就绪。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
+单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
+
+三种精度的 dW 都按专家检查输入就绪。每个加载 warp 的 lane 分摊该 tile 所需的 128-token 面板，检查完所有面板后一起同步，再执行异步可见性 fence，随后进入连续 TMA 加载。需要等待的输入只依赖先前已领取的 dGrad 任务或独立转换。BF16 的 X 已由前向保存，可直接读取。
 
 融合反向与前向共用 SwiGLU 计算。NVFP4 和 FP8 从 FP32 重建值直接沿 token 维量化 U 供 dW2 使用，dGateUp 先舍入到 BF16，再沿两个方向量化。
 
