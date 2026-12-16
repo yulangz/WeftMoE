@@ -7,13 +7,12 @@ namespace weftmoe::sm100::decode {
 
 // Slot ordinals are private to a source rank and support repeated expert IDs.
 template <bool SingleCTA, uint32_t Experts, uint32_t TopK, uint32_t Ranks,
-          uint32_t SMs, uint32_t Threads, uint32_t BarrierIdx, uint32_t GridSyncIdx>
-CUTLASS_DEVICE void dispatch(const layout::MegaMoEBuffer& buffer,
+          uint32_t SMs, uint32_t Threads, uint32_t BarrierIdx, uint32_t GridSyncIdx, class Id>
+CUTLASS_DEVICE void dispatch(const layout::Workspace& ws, const Id* routes,
                              const layout::SymBuffer<Ranks>& sym, uint32_t tokens,
                              uint32_t* counts, uint32_t epoch) {
     constexpr uint32_t owned = Experts / Ranks;
     const uint32_t tid = threadIdx.x, cta = blockIdx.x;
-    const auto& ws = buffer.workspace;
     auto sync = [] { __barrier_sync_count(BarrierIdx, Threads); };
     // Short traces use a single shared histogram. For longer traces, assign
     // disjoint slots to CTAs and reserve contiguous ordinals per warp/expert.
@@ -23,7 +22,7 @@ CUTLASS_DEVICE void dispatch(const layout::MegaMoEBuffer& buffer,
         for (uint32_t start = first - (tid % 32); start < tokens * TopK; start += stride) {
             const uint32_t slot = start + tid % 32;
             const uint32_t e = slot < tokens * TopK
-                ? buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[slot] : Experts;
+                ? routes[slot] : Experts;
             const uint32_t valid = __ballot_sync(0xffffffff, e < Experts);
             if (e < Experts) {
                 uint32_t ordinal;
@@ -115,40 +114,42 @@ CUTLASS_DEVICE void wait_for_owners(const layout::Workspace& ws, uint32_t epoch)
 
 // A warp reduces 256 adjacent BF16 columns. Short batches can use many
 // warps per token, without a serial TMA load/barrier pair for every slot.
-template <uint32_t Hidden, uint32_t TopK, uint32_t Owned, uint32_t SMs, uint32_t Warps>
+template <uint32_t Hidden, uint32_t TopK, uint32_t Owned, uint32_t SMs, uint32_t Warps, uint32_t Groups>
 CUTLASS_DEVICE void combine(const layout::MegaMoEBuffer& buffer, void* output,
                             uint32_t tokens, uint32_t warp, uint32_t epoch) {
     constexpr uint32_t columns = 32 * 8;
-    static_assert(Hidden % columns == 0);
+    static_assert(Hidden % columns == 0 && Groups > 0 && Groups <= Hidden / columns);
     const uint32_t lane = ptx::get_lane_idx();
-    for (uint32_t piece = warp * SMs + blockIdx.x; piece < tokens * (Hidden / columns);
+    for (uint32_t piece = warp * SMs + blockIdx.x; piece < tokens * Groups;
          piece += Warps * SMs) {
-        const uint32_t token = piece / (Hidden / columns);
-        const uint32_t vector = piece % (Hidden / columns) * 32 + lane;
+        const uint32_t token = piece / Groups;
         const int e = lane < TopK ? buffer.input_topk_idx_buffer.get_base_ptr<int64_t>()[token * TopK + lane] : -1;
         const uint32_t mask = __ballot_sync(0xffffffff, e >= 0);
         const auto* ready = buffer.workspace.get_combine_ready_grid_idx_ptr(e >= 0 ? e / Owned : 0);
         comm::wait_until([&] { return __all_sync(0xffffffff, e < 0 || ptx::ld_acq_sys(ready) == epoch); },
                          [&] { printf("WeftMoE decode combine timeout: token=%u\n", token); });
         __syncwarp();
-        float2 acc[4] = {};
-        #pragma unroll
-        for (uint32_t slot = 0; slot < TopK; ++slot) {
-            if (mask & (1u << slot)) {
-                auto ptr = buffer.combine_token_buffer.get_rank_buffer(slot).get_data_buffer(token).get_base_ptr<uint4>();
-                const uint4 v = ptx::ld_evict_first(ptr + vector);
-                const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&v);
-                #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    ptx::accumulate(acc[j], pairs[j]);
+        for (uint32_t col = piece % Groups; col < Hidden / columns; col += Groups) {
+            const uint32_t vector = col * 32 + lane;
+            float2 acc[4] = {};
+            #pragma unroll
+            for (uint32_t slot = 0; slot < TopK; ++slot) {
+                if (mask & (1u << slot)) {
+                    auto ptr = buffer.combine_token_buffer.get_rank_buffer(slot).get_data_buffer(token).get_base_ptr<uint4>();
+                    const uint4 v = ptx::ld_evict_first(ptr + vector);
+                    const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&v);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        ptx::accumulate(acc[j], pairs[j]);
+                }
             }
+            uint4 out;
+            auto* pairs = reinterpret_cast<nv_bfloat162*>(&out);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                pairs[j] = __float22bfloat162_rn(acc[j]);
+            static_cast<uint4*>(output)[static_cast<size_t>(token) * (Hidden / 8) + vector] = out;
         }
-        uint4 out;
-        auto* pairs = reinterpret_cast<nv_bfloat162*>(&out);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            pairs[j] = __float22bfloat162_rn(acc[j]);
-        static_cast<uint4*>(output)[static_cast<size_t>(token) * (Hidden / 8) + vector] = out;
     }
 }
 

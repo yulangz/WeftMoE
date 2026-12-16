@@ -38,6 +38,7 @@ template <
     bool kFastMath,
     bool kSave = false,
     uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, uint32_t kForwardWaveBlocks = 0, bool kDieAffinity = false,
+    uint32_t kCombineGroups = 0, bool kBounded = false, uint32_t kActiveRingTokens = kNumRingTokens,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -48,7 +49,7 @@ template <
     uint32_t kNumEpilogueWarpgroups = kNumEpilogueWarps / 4,
     uint32_t kNumThreads = kNumDispatchThreads + kNumNonEpilogueThreads + kNumEpilogueThreads,
     uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
-    uint32_t kNumRingBlocks = kNumRingTokens / BLOCK_M,
+    uint32_t kNumRingBlocks = kActiveRingTokens / BLOCK_M,
     typename task_info_t = sched::TaskInfo
 >
 CUTLASS_GLOBAL __launch_bounds__(kNumThreads, 1) void
@@ -106,7 +107,8 @@ routed_bf16(void* y,
     );
     const auto workspace = buffer.workspace;
 
-    using Pool = layout::RowPool<(kDecodeCapacity != 0), BLOCK_M, kNumRingTokens>;
+    static_assert(kActiveRingTokens <= kNumRingTokens && kActiveRingTokens % BLOCK_M == 0);
+    using Pool = layout::RowPool<(kDecodeCapacity != 0), BLOCK_M, kActiveRingTokens>;
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
 
     // Data types
@@ -234,15 +236,16 @@ routed_bf16(void* y,
     cudaGridDependencySynchronize();
 
     // Task scheduler
-    static_assert(!kDecodeCapacity || kNumRingTokens >=
-        uint64_t(kDecodeCapacity) * kNumRanks * kNumTopk + kNumExpertsPerRank * (BLOCK_M - 1));
+    static_assert(!kDecodeCapacity || kNumRingBlocks >= layout::worst_case_blocks(
+        int64_t(kDecodeCapacity) * kNumRanks * kNumTopk, kNumExpertsPerRank, BLOCK_M));
     auto scheduler = sched::MegaMoEScheduler<
         BLOCK_M, BLOCK_N, BLOCK_K,
         columns.first, L1_SHAPE_K,
         columns.second, L2_SHAPE_K,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
-        kNumRingBlocks, columns.domains, (kDecodeCapacity != 0), kStaticRaster, kForwardWaveBlocks>(
+        kNumRingBlocks, kBounded && !kDieAffinity ? 1 : columns.domains, (kDecodeCapacity != 0),
+        kStaticRaster, kForwardWaveBlocks, kBounded>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,
@@ -291,7 +294,8 @@ routed_bf16(void* y,
         if (warp_idx < kNumDispatchWarps)
             decode::dispatch<kSingleDispatchCTA, kNumExperts, kNumTopk, kNumRanks, kNumSMs,
                          kNumDispatchThreads, kDispatchBarrierIdx, kDispatchGridSyncIndex>(
-                buffer, sym_buffer, num_tokens, shared_storage.expert_token_count, epoch);
+                workspace, buffer.input_topk_idx_buffer.get_base_ptr<int64_t>(), sym_buffer, num_tokens,
+                shared_storage.expert_token_count, epoch);
         // Compute warps can already be waiting here while dispatch uses barrier 0.
         __barrier_sync(15);
         scheduler.decode_counts = shared_storage.expert_token_count;
@@ -504,6 +508,15 @@ routed_bf16(void* y,
                 while (ptx::ld_acq(ptr) != num_expected_tokens);
             }
 
+            if constexpr (kBounded) {
+                // A fast domain can reach FC2 before the other domain has
+                // retired the previous generation. Its old mask may alias
+                // the expected parity two wraps later.
+                const auto generation = Pool::generation(pool_block_idx);
+                if (task_info.block_phase == sched::BlockPhase::Linear2 && generation > 0)
+                    while (ptx::ld_acq(workspace.get_l2_empty_count_ptr(ring_block_idx)) <
+                           generation * (L2_SHAPE_N / BLOCK_N)) {}
+            }
             L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), Pool::generation(pool_block_idx));
 
             // Issue TMA
@@ -956,14 +969,11 @@ routed_bf16(void* y,
         // Barrier with dispatch warps, so that they can do clean workspace
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
-        if constexpr (kDecodeCapacity) {
-            decode::combine<kHidden, kNumTopk, kNumExpertsPerRank, kNumSMs, kNumEpilogueWarps>(
+        if constexpr (kCombineGroups) {
+            decode::combine<kHidden, kNumTopk, kNumExpertsPerRank, kNumSMs, kNumEpilogueWarps, kCombineGroups>(
                 buffer, y, num_tokens, epilogue_warp_idx, epoch);
-            return;
-        }
-
-        // Iterate over all token chunks, 1 token 1 topk latency: ~3 us
-        for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
+        } else for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx;
+                    token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
             const uint32_t token_idx = token_chunk_idx / kNumChunks;
             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
 

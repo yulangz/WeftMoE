@@ -123,9 +123,23 @@ export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
 
 本仓库的 B300 EP8 训练前向实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
 
+### 前向 ring 容量和有界交错调度
+
+B300 每个本地工作区的两个激活 ring **合计最多 3 GiB**，包括 FC1 输入、FC2 输入、配套 scale，以及 BF16/NVFP4 随槽存放的路由权重。输入区、源索引、通信 mailbox、就绪信号和训练 tape 另计。FP8 保存反向状态时按实际路由分配完整激活。长序列的总显存仍会增长。
+
+容量取常规交错调度的在途块数估计与短批最坏路由需求的较大值，再按预算向下限制。计算时使用逻辑 `max_tokens`。令 `S = min(max_tokens, 512) × 本地 EP 数 × top_k`，`a = min(S, 本地专家数)`。允许重复专家 ID 时，最坏情况需要 `a + (S - a) // M` 块，因为每位非空专家的第一块只需要一条路由，额外一块需要再增加 M 条。BF16/NVFP4 的不同 M 共用 1920 行对齐的 ring。FP8 按实际 M 单独计算，计入每块 scale 行向上对齐到 128 的开销。
+
+预留行数和循环使用的行数可以不同。短批直接寻址可用全部预留空间。流式路径只在在途块数估计对应的前缀内循环，避免为满足短批最坏路由而拉长长批的复用距离。物理布局、scale 步长和 mailbox 地址保持不变。
+
+若预算截断了常规容量，且本卡实际收到的 M 块数超过物理槽数 R，动态调度器使用 `BOUNDED_INTERLEAVED`。每个调度域先发 L 块 FC1，再逐块发 FC1(i+L) 和 FC2(i)，最后排空 L 块 FC2。L 取较小阶段约四波的块数，最多为 `R // 2`。这样 FC2(i) 的领取顺序早于 FC1(i+R)。跨域完成次序仍由原有的槽释放计数和 panel 就绪信号保证，BF16/NVFP4 在绕回时还会先检查上一代 FC2 已释放，再读复用的奇偶 mask。显式静态窗口仍受 ring 深度限制。
+
 ### 单机推理
 
 B300 的 BF16、FP8 和 NVFP4 使用同一套 prefill/decode 调度。按最大的每卡输入 token 数设置 `max_tokens`，各个 CUDA Graph bucket 在捕获前预热一次。`decode_only=True` 在 SM103 上也走普通推理路径。
+
+单机推理的 dispatch 协议按全组一致的容量选择。若 `max_tokens <= 512` 且每一种候选 M 都能容纳最坏路由，使用短批源目录和直接行寻址，省去 ring 的槽等待和释放。否则保留循环复用。给同一个长序列 runtime 提交 64 行时，各 rank 的实际输入长度可以不同，不能只根据本卡长度更换集体协议。
+
+combine 按本卡实际 token 数和隐藏宽度 H 独立选择。H 是 256 的倍数时，1–64 行每行最多 16 个 warp，65–128 行最多 8 个，均不超过 `H // 256`。每个 warp 检查一次 owner 就绪状态，按组数跨步归并 256 列条带，各列的 FP32 累加顺序不变。其他形状沿用原归并。该规则对 BF16、FP8 和 NVFP4 相同，保存训练状态的前向及反向沿用原归并。
 
 单机 SM103 的 BF16 和 NVFP4 推理可在模型加载或更新时准备权重，prefill 和 decode 共用同一份。
 

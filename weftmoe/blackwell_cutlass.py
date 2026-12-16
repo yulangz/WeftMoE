@@ -81,6 +81,13 @@ def quantize_extension(major, minor):
 FORWARD_TILES = (16, 32, 64, 128, 192, 240)
 
 
+def combine_groups(tokens, hidden):
+    """Striped inference reduction. Zero selects the native long-batch path."""
+    if not 0 < tokens <= 128 or hidden % 256:
+        return 0
+    return min(16 if tokens <= 64 else 8, hidden // 256)
+
+
 def tile_m(ranks, experts, rows, topk):
     expected = rows * ranks * topk / experts
     if expected <= 24:
@@ -97,7 +104,8 @@ def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
 
 
 @cache
-def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0, die_affinity=False):
+def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0,
+            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0):
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
     store = 8 if m == 16 else 16 if m <= 64 else 32 if m <= 192 else 24 if fp4 else 40
     store2 = 8 if fp4 and m == 240 else store
@@ -144,7 +152,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     args.append(int(save))
     if fp4:
         args.append(int(exact))
-    args.extend([0, 0, 0, forward_wave_blocks, int(die_affinity)])
+    args.extend([decode_capacity, 0, 0, forward_wave_blocks, int(die_affinity), groups, int(bounded), active_ring or ring])
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -354,6 +362,7 @@ class ExpertWorkspace:
         layout = self.layout = native().Workspace(
             group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity
         )
+        self.logical_capacity = capacity
         cap = self.num_max_tokens_per_rank = layout.capacity
         self.forward_tuning = {}
         self.forward_wave_blocks = None
@@ -401,10 +410,13 @@ class ExpertWorkspace:
             return self.forward_wave_blocks
         return self.forward_tuning.get((save, rows), 0)
 
+    def ring_rows(self, save):
+        return self.layout.ring if not save and self.layout.full else self.layout.active_ring
+
     def forward_profile_key(self, save):
         shape = sm103_key(self.sms, self.group.size(), self.num_experts, self.hidden,
                           self.intermediate_hidden, self.num_topk, "nvfp4" if self.fp4 else "bf16")
-        return f"{shape}-ring{self.layout.ring}-save{int(save)}"
+        return f"{shape}-ring{self.ring_rows(save)}-save{int(save)}"
 
     def destroy(self):
         self.handle = self.buffer = self.x = self.x_sf = self.topk_idx = self.topk_weights = None
@@ -413,6 +425,12 @@ class ExpertWorkspace:
 def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0)):
     b = workspace
     rows = y.size(0)
+    if rows > b.logical_capacity:
+        raise ValueError("Submitted more rows than the prepared MoE capacity")
+    # All ranks agree on the dispatch protocol even if they select different
+    # M tiles. Combine is local and can use the actual submitted row count.
+    decode_capacity = b.logical_capacity if not saved and b.layout.full else 0
+    active_ring = b.ring_rows(bool(saved))
     m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
     wave = b.forward_wave(rows, bool(saved))
     local = None
@@ -435,7 +453,8 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         m,
         bool(saved),
         b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
-        min(wave, b.layout.ring // m) if wave else 0, b.die_affinity,
+        min(wave, active_ring // m) if wave else 0, b.die_affinity,
+        decode_capacity, 0 if saved else combine_groups(rows, b.hidden), b.layout.bounded and not decode_capacity, active_ring,
     )
     extra = [0, 0]
     if local:

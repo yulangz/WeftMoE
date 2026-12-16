@@ -3,7 +3,7 @@
 
 #include "backward_wgrad.cuh"
 #include "backward_comm.cuh"
-#include "fused/comm/dispatch.cuh"
+#include "fused/scheduler/decode.cuh"
 
 namespace weftmoe::sm100::block_fp8 {
 
@@ -175,20 +175,22 @@ CUTLASS_DEVICE void pull_forward(auto &s, const Args &a, const Sizes &z, unsigne
     __syncwarp();
 }
 
-template <int H, int I, int E, int Top, int World, int SMs, int Ring, int M, bool Save, class Scheduler>
+template <int H, int I, int E, int Top, int World, int SMs, int Ring, int M, bool Save, bool Decode, class Scheduler>
 CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler, auto &s,
                              const layout::SymBuffer<World> &sym, uint32_t *ready, uint32_t *empty) {
-    auto *counts = s.counts;
-    if constexpr (!Save) {
-        for (int i = threadIdx.x; i < E * World; i += 128)
-            counts[i] = 0;
-        ptx::sync_aligned(128, 3);
+    if constexpr (!Decode) {
+        auto *counts = s.counts;
+        if constexpr (!Save) {
+            for (int i = threadIdx.x; i < E * World; i += 128)
+                counts[i] = 0;
+            ptx::sync_aligned(128, 3);
+        }
+        layout::BF16Checkpoint checkpoint{a.ordinals, a.bounds};
+        comm::dispatch_training<E * World, Top, World, SMs, 128, 3, 0, Save>(scheduler.workspace, a.routes, sym,
+                                                                             z.tokens, counts, checkpoint);
+        comm::nvlink_barrier<World, SMs, 128, 0, 42>(
+            scheduler.workspace, sym, blockIdx.x, threadIdx.x, [] { ptx::sync_aligned(128, 3); }, false, true);
     }
-    layout::BF16Checkpoint checkpoint{a.ordinals, a.bounds};
-    comm::dispatch_training<E * World, Top, World, SMs, 128, 3, 0, Save>(scheduler.workspace, a.routes, sym,
-                                                                         z.tokens, counts, checkpoint);
-    comm::nvlink_barrier<World, SMs, 128, 0, 42>(
-        scheduler.workspace, sym, blockIdx.x, threadIdx.x, [] { ptx::sync_aligned(128, 3); }, false, true);
     scheduler.fetch_expert_recv_count();
     int warp = blockIdx.x * 4 + threadIdx.x / 32;
     unsigned phase = 0;
@@ -211,13 +213,16 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
             }
         }
     comm::PullCursor<World> cursor;
-    for (unsigned t = warp; cursor.template locate_round_robin<M, E>(scheduler, t); t += SMs * 4) {
+    for (unsigned t = warp; ; t += SMs * 4) {
+        if constexpr (Decode && E <= 32 && World <= 32) {
+            if (!decode::locate(scheduler, t, cursor)) break;
+        } else if (!cursor.template locate_round_robin<M, E>(scheduler, t)) break;
         unsigned e = cursor.current_expert_idx, src = cursor.current_rank_in_expert_idx;
         unsigned logical = cursor.expert_pool_block_offset * M + cursor.token_idx_in_expert;
         int slot = *scheduler.workspace.get_src_token_topk_idx_ptr(e, src, cursor.token_idx_in_rank);
         unsigned row = Save ? (e ? a.ends[e - 1] : 0) + cursor.token_idx_in_expert : logical;
-        using Pool = layout::RowPool<Save, M, Ring * M>;
-        if constexpr (!Save) {
+        using Pool = layout::RowPool<Save || Decode, M, Ring * M>;
+        if constexpr (!Save && !Decode) {
             unsigned target = Pool::generation(logical / M) * (2 * I / 128);
             while (ptx::ld_acq(empty + Pool::block(logical / M)) < target) {
             }
@@ -611,7 +616,8 @@ CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const s
 }
 
 template <int H, int I, int E, int Top, int World, bool Back, bool DWFloat, bool Affinity,
-          int SMs, int Ring, int M, bool Save, int KTiles = 1, int Depth = 0>
+          int SMs, int Ring, int M, bool Save, int KTiles = 1, int Depth = 0,
+          int DecodeCapacity = 0, int Groups = 1, bool Bounded = false>
 __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                                                            const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail) {
     extern __shared__ __align__(1024) uint8_t storage[];
@@ -637,8 +643,11 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     for (int r = 0; r < World; ++r)
         sym.offsets[r] = a.peer[r] - a.peer[z.rank];
     layout::Workspace workspace(sym.get_base_ptr(), World, E * World, z.cap / Top, Top, 0);
-    sched::MegaMoEScheduler<M, 128, 128, schedule.first, H, schedule.second, Back ? 2 * I : I, E, SMs, World, 1, schedule.domains, false, false,
-                            0>
+    constexpr bool Decode = DecodeCapacity != 0;
+    static_assert(!Decode || (!Back && !Save && Ring >= layout::worst_case_blocks(int64_t(DecodeCapacity) * World * Top, E, M)));
+    static_assert(!Bounded || (!Back && !Save && !Decode));
+    sched::MegaMoEScheduler<M, 128, 128, schedule.first, H, schedule.second, Back ? 2 * I : I, E, SMs, World,
+                            Ring, Bounded && !Affinity ? 1 : schedule.domains, Decode, false, 0, Bounded>
         scheduler(workspace, shared.pipe.tasks_full, shared.pipe.tasks_empty, shared.pipe.tasks);
     if (tid < 4)
         shared.pull[tid].init(1);
@@ -659,7 +668,7 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     auto *activated = reinterpret_cast<uint32_t *>(a.ready), *pulled = activated + blocks,
          *columns = pulled + blocks,
          *x_columns = columns + blocks, *counters = x_columns + (Back ? blocks : 0), *dw_cursor = counters + 4;
-    using Pool = layout::RowPool<false, M, Ring * M>;
+    using Pool = layout::RowPool<Decode, M, Ring * M>;
     constexpr bool masked = !Back && I <= 4096;
     using Dependency = sched::L2KBlockDependency<masked ? 2 * I : 256, 128, 128>;
     auto *mask = reinterpret_cast<uint64_t *>(a.ready + ((3 * blocks + 7) & ~1));
@@ -700,9 +709,20 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
 #endif
         }
     }
+    if constexpr (Decode) {
+        // The source histogram aliases the row staging buffers. The receive
+        // directory must remain valid until the scheduler has read it.
+        // Every FP8 replay zeroes the control page before the peer barrier.
+        __shared__ unsigned received[E];
+        if (warp < 4)
+            decode::dispatch<false, E * World, Top, World, SMs, 128, 3, 0>(
+                workspace, a.routes, sym, z.tokens, received, 1u);
+        __syncthreads();
+        scheduler.decode_counts = received;
+    }
     if (warp < 4) {
         if constexpr (!Back) {
-            dispatch<H, I, E, Top, World, SMs, Ring, M, Save>(a, z, scheduler, shared, sym, pulled, first_empty);
+            dispatch<H, I, E, Top, World, SMs, Ring, M, Save, Decode>(a, z, scheduler, shared, sym, pulled, first_empty);
         } else {
             gather_dy_rows<H, Top>(shared, a, z, pulled);
             prepare_columns<H, 128>(shared.dy, a.dy, a.dyt, blocks, columns, pulled);
@@ -829,14 +849,14 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                     backward_gate<I>(s, a, m, n);
             } else {
                 int physical = Save ? m : Pool::block(m);
-                if constexpr (!Save) {
+                if constexpr (!Save && !Decode) {
                     unsigned target = Pool::generation(m) * 2 * ((H + 255) / 256);
                     while (ptx::ld_acq(second_empty + physical) < target) {
                     }
                 }
                 forward_gate<I, M>(s, a, row, Save ? row : physical * M, physical, n,
                                             task.valid_m);
-                if (!Save && tid == 256)
+                if (!Save && !Decode && tid == 256)
                     ptx::red_add_rel(first_empty + physical, 1u);
             }
             ptx::fence_async_global();
@@ -870,14 +890,14 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
                 }
             }
             if constexpr (!Back)
-                if (!Save && tid == 256)
+                if (!Save && !Decode && tid == 256)
                     ptx::red_add_rel(second_empty + Pool::block(m), 1u);
         }
         ptx::sync_aligned(256, 1);
     };
     auto combine = [&]() {
         if (z.local_return) {
-            BackwardComm<World, SMs>(io, z.directory).template combine<H, E * World, Back>();
+            BackwardComm<World, SMs>(io, z.directory).template combine<H, E * World, Back, Groups>();
         }
 #ifdef WEFT_USE_GIN
         else if constexpr (Back) {

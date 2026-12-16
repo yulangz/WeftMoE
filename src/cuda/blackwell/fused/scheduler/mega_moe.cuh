@@ -91,7 +91,29 @@ CUTLASS_HOST_DEVICE constexpr int get_num_max_live_pool_blocks(
     return cute::min(num_total_m_blocks, num_live_blocks_after_warmup + frontier_growth + wave_margin);
 }
 
-// Computation phase for the current block
+// BOUNDED_INTERLEAVED. Each domain advances one monotonically increasing
+// ticket stream. Fill L FC1 blocks, issue FC1(i+L) and FC2(i) together,
+// then drain the last L FC2 blocks. At most L+1 M blocks have been
+// issued to FC1 and not yet fully issued to FC2 in each stream.
+// Claims are not completion events: the ordinary slot credits and panel
+// dependencies still protect readers across CTAs and across domains.
+struct InterleavedTile {
+    bool first;
+    uint32_t block, column;
+};
+
+template <uint32_t A, uint32_t B>
+CUTLASS_HOST_DEVICE constexpr InterleavedTile interleaved_tile(uint32_t ticket, uint32_t blocks, uint32_t lead) {
+    if (ticket < lead * A)
+        return {true, ticket / A, ticket % A};
+    ticket -= lead * A;
+    const uint32_t body = (blocks - lead) * (A + B);
+    if (ticket >= body)
+        return {false, blocks - lead + (ticket - body) / B, (ticket - body) % B};
+    const uint32_t i = ticket / (A + B), col = ticket % (A + B);
+    return col < A ? InterleavedTile{true, i + lead, col} : InterleavedTile{false, i, col - A};
+}
+
 enum class BlockPhase : uint32_t {
     None = 0,
     Linear1 = 1,
@@ -182,7 +204,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumExpertsPerRank,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster, uint32_t kForwardWaveBlocks,
-          uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
+          bool kBounded = false, uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
           uint32_t kNumL1Clusters = kNumL1BlockNs / 2,
@@ -414,7 +436,25 @@ struct MegaMoEScheduler {
         return true;
     }
 
+    CUTLASS_DEVICE task_info_t next_bounded_task(const uint32_t* counters) {
+        constexpr uint32_t a = kNumL1Clusters / kNumLocalityDomains, b = kNumL2Clusters / kNumLocalityDomains;
+        // Keep several waves of FC1 in flight, but never issue FC1(i+R)
+        // before FC2(i) has a lower ticket. Even R=1 is a valid schedule.
+        constexpr uint32_t waves = math::constexpr_ceil_div(4u * (kNumSMs / 2), cute::min(kNumL1Clusters, kNumL2Clusters));
+        constexpr uint32_t lead = cute::min(kNumRingBlocks / 2, waves);
+        uint32_t ticket, domain;
+        if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain))
+            return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
+        const auto tile = interleaved_tile<a, b>(ticket, num_total_m_blocks, lead);
+        if (tile.first)
+            return create_task(BlockPhase::Linear1, tile.block, domain * a + tile.column, L1_SHAPE_N, L1_SHAPE_K);
+        return create_task(BlockPhase::Linear2, tile.block, domain * b + tile.column, L2_SHAPE_N, L2_SHAPE_K);
+    }
+
     CUTLASS_DEVICE task_info_t get_next_task(const uint32_t* first, const uint32_t* second) {
+        if constexpr (kBounded)
+            if (num_total_m_blocks > kNumRingBlocks)
+                return next_bounded_task(first);
         uint32_t m_block_idx, n_cluster_idx;
         while (true) {
             if (num_sched_l1_waves != kNumSchedL1WavesDone and num_sched_l1_waves) {

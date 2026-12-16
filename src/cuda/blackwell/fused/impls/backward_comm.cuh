@@ -191,7 +191,8 @@ template <int Ranks, int SMs> struct BackwardComm {
             }
         }
     }
-    template <int H, int Experts, bool ReturnGate = true> CUTLASS_DEVICE void combine() {
+    template <int H, int Experts, bool ReturnGate = true, int Groups = 1> CUTLASS_DEVICE void combine() {
+        static_assert(Groups > 0 && (Groups == 1 || (!ReturnGate && H % 256 == 0)));
         // Publish all of this rank's return stores before any peer reads its slots.
         const uint32_t epoch = ptx::ld_acq(workspace.get_launch_epoch_ptr()) + 1u;
         comm::grid_sync<SMs, 0>(workspace, blockIdx.x, tid, [] { ptx::sync_aligned(128, 3); });
@@ -203,7 +204,8 @@ template <int Ranks, int SMs> struct BackwardComm {
         auto base = io.peers[io.rank];
         auto *mailbox = reinterpret_cast<const cutlass::bfloat16_t *>(base + io.dx_offset);
         auto *gate = reinterpret_cast<const float *>(base + io.dg_offset);
-        for (int row = blockIdx.x * 4 + tid / 32; row < io.tokens; row += SMs * 4) {
+        for (int task = blockIdx.x * 4 + tid / 32; task < io.tokens * Groups; task += SMs * 4) {
+            const int row = task / Groups;
             const int lane = tid % 32;
             int e = Experts;
             if (lane < io.topk) {
@@ -226,7 +228,7 @@ template <int Ranks, int SMs> struct BackwardComm {
                 if (lane < io.topk)
                     io.dg[row * io.topk + lane] = e < Experts ? gate[row * io.topk + pos] : 0;
             }
-            for (int c = lane * 8; c < H; c += 32 * 8) {
+            for (int c = (task % Groups) * 256 + lane * 8; c < H; c += Groups * 256) {
                 float sums[8] = {};
                 for (int s = 0; s < live; ++s) {
                     alignas(16) cutlass::bfloat16_t vals[8];
