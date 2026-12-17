@@ -42,7 +42,7 @@ def test_activation_budget(host, shape, capacity):
         return active + (routes - active) // m
 
     for fp4 in (False, True):
-        ws = host.Workspace(*args, fp4, 0, True)
+        ws = host.Workspace(*args, fp4, 0, True, min(capacity, 512))
         assert ws.full == (capacity <= 512)
         assert ws.ring % 1920 == 0
         assert 0 < ws.active_ring <= ws.ring and ws.active_ring % 1920 == 0
@@ -59,7 +59,7 @@ def test_activation_budget(host, shape, capacity):
         if shape[0] == 2048 and capacity == 64:
             assert ws.ring == 13440  # logical input bound, independent of 1920-row input stride
     for m in (*bc.FORWARD_TILES, 256):
-        blocks, bounded, full, active_blocks = host.fp8_ring(*args, True, m)
+        blocks, bounded, full, active_blocks = host.fp8_ring(*args, True, m, min(capacity, 512))
         assert 0 < active_blocks <= blocks
         if h == 4096 and capacity == 8192 and m == 256:
             assert active_blocks * m == 3840
@@ -82,3 +82,47 @@ def test_interleaved_dependencies(host, tmp_path):
         str(Path(__file__).with_name("test_sm103_interleaved.cpp")), "-o", str(exe)
     ], check=True)
     subprocess.run([exe], check=True)
+
+
+@pytest.mark.parametrize("requested", [0, 128, 640, 8192])
+def test_shared_ring(host, requested):
+    args = (8, 288, 8192, 8, 4096, 2048, 148)
+    for fp4 in (False, True):
+        ws = host.Workspace(*args, fp4, 0, True, requested)
+        assert ws.active_ring == 3840
+        if requested == 0:
+            assert ws.ring == ws.active_ring
+        blocks = {m: ws.ring // m for m in bc.FORWARD_TILES}
+        plan = bc.DecodePlan(8, 8, 36, blocks, requested, False)
+        assert plan.capacity() == 0
+        if requested == 8192:
+            assert 0 < plan.limit < requested
+        else:
+            assert plan.limit == requested
+        with plan.batch(plan.limit):
+            assert plan.capacity() == plan.limit
+            with plan.batch(plan.limit + 1):
+                assert plan.capacity() == 0
+            if requested:
+                with pytest.raises(ValueError):
+                    plan.capacity(plan.limit + 1)
+                assert plan.capacity(plan.limit) == plan.limit
+        assert plan.capacity() == 0
+
+    for m in (*bc.FORWARD_TILES, 256):
+        count, _, full, live = host.fp8_ring(*args, True, m, requested)
+        plan = bc.DecodePlan(8, 8, 36, {m: count}, requested, False)
+        assert full == (plan.limit == args[2])
+        if not requested:
+            assert count == live
+        elif requested <= 640:
+            assert plan.limit == requested
+
+
+def test_decode_plan_all_tiles():
+    # One tile can run out of blocks before every expert has one.
+    plan = bc.DecodePlan(8, 4, 64, {16: 100, 128: 63}, 128, False)
+    assert plan.limit == 1
+    plan = bc.DecodePlan(8, 4, 64, {16: 64, 128: 65}, 128, False)
+    assert plan.limit == 2
+    assert bc.DecodePlan(8, 4, 64, {16: 64}, 2, True).capacity() == 2

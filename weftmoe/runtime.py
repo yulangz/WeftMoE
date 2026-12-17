@@ -37,6 +37,7 @@ class TensorRuntime:
         input_layout: str = "dp",
         interconnect: str | None = None,
         decode_only: bool = False,
+        decode_max_tokens: int | None = None,
         fp8_workspace: bool = False,
         precision: str | None = None,
         nvfp4_scales=None,
@@ -111,7 +112,7 @@ class TensorRuntime:
         request = dict(
             key=key, precision=self.precision, nvfp4_scales=nvfp4_scales, capability=capability,
             max_tokens=max_tokens, max_saved=max_saved, batch_invariant=batch_invariant,
-            fp8_workspace=fp8_workspace, decode_only=decode_only,
+            fp8_workspace=fp8_workspace, decode_only=decode_only, decode_max_tokens=decode_max_tokens,
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
             die_affinity=affinity_requested,
         )
@@ -121,6 +122,13 @@ class TensorRuntime:
                 raise ValueError(f"Blackwell preparation failed: {error}")
         if any(r != request for r, _, _ in requests):
             raise ValueError("EP ranks requested incompatible WeftMoE configurations")
+        if decode_max_tokens is not None and (
+            type(decode_max_tokens) is not int or not 0 <= decode_max_tokens <= max_tokens
+        ):
+            raise ValueError("decode_max_tokens must be between zero and max_tokens")
+        if decode_max_tokens and (training or capability != (10, 3)):
+            raise ValueError("Explicit decode capacity requires SM103 inference")
+        self.decode_max_tokens = 0 if training or self.nodes != 1 else decode_max_tokens
         if die_affinity:
             unavailable = [i for i, (_, _, reason) in enumerate(requests) if reason is not None]
             if unavailable:
@@ -145,7 +153,7 @@ class TensorRuntime:
                 args = (group, experts, top_k, hidden, intermediate, max_tokens,
                         self.stream, training, max_saved, die_affinity)
                 if self.nodes == 1:
-                    self.native = BlockFP8Runtime(*args)
+                    self.native = BlockFP8Runtime(*args, decode_max_tokens=self.decode_max_tokens)
                 else:
                     from .blackwell_fp8_gin import MultiNodeFP8Runtime
                     self.native = MultiNodeFP8Runtime(*args, self.nodes)
@@ -176,7 +184,7 @@ class TensorRuntime:
                 from .blackwell import BlackwellRuntime
                 from .nvfp4 import NVFP4Runtime
                 backend = NVFP4Runtime if nvfp4 else BlackwellRuntime
-                self.native = backend(*args)
+                self.native = backend(*args, decode_max_tokens=self.decode_max_tokens)
             elif max_tokens >= 4096:
                 from .blackwell_pipeline import PipelinedMultiNodeRuntime
                 self.native = PipelinedMultiNodeRuntime(*args, nodes=self.nodes, nvfp4=nvfp4)
@@ -454,6 +462,18 @@ class TensorRuntime:
     def drain(self):
         """Finish the pending training call before inspecting or releasing leases."""
         self.native.drain_training()
+
+    def decode_batch(self, max_local_rows: int):
+        """Select SM103 dispatch for a collective batch, including graph padding.
+
+        Every rank supplies the SAME upper bound on rows per rank. Zero and
+        oversized bounds select streaming. Graphs retain their capture choice.
+        """
+        if not self.single_node_sm103_inference:
+            raise ValueError("decode_batch requires single-node SM103 inference")
+        if type(max_local_rows) is not int or max_local_rows < 0:
+            raise ValueError("max_local_rows must be a nonnegative integer")
+        return self.native.decode_plan.batch(max_local_rows)
 
     def inference(self, layer, x, routes, gates, w1, w2):
         self._check(x, routes, gates, w1, w2)

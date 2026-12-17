@@ -137,6 +137,13 @@ with canonical_weights(recover=True):
 
 SGLang 在计算 KV/Mamba 容量前预热推理工作区。B300 的 prefill 和 decode 共用一份工作区。FP8 在同一阶段完成量化、释放 BF16 专家 storage，并将持久显存计入 KV 预算。
 
+单机 B300 的 `max_tokens` 限制每卡总输入，`decode_max_tokens` 单独规划短批直接寻址。BF16 和 NVFP4 共用常驻 ring。FP8 共用对称通信区和权重，激活及 scale 按所选 M 和协议申请临时张量，图捕获会固定各图的临时地址。3 GiB 预算仅覆盖单个本地工作区的两段激活 ring。
+
+- SGLang 0.5.20 在 KV 分配前按配置估算上界。DP attention 按每个 worker 的请求池和图桶上限计算，TP 复制输入按 EP 数向上取整分片。计算时计入 eager 对齐、投机验证宽度、可变 draft 上限和分支扩展。没有显式请求数时用已知的图桶，二者均未知时保留流式协议。
+- 捕获 decode 或 TARGET_VERIFY 时按图桶和实际每请求宽度选协议。DP 各卡可能回放不同桶时按整组图的最大行数决定。eager DP 读取已有的全组 CPU 行数，包含 padding。混合 prefill、无法确定全组阶段或行数、超出直接寻址容量时走流式路径。无需额外的逐层跨卡协商。
+- Megatron 训练及重算将短批预留设为 0。训练 tape 和通信区仍按训练配置分配。
+
+
 FP8 rollout 在初次加载后量化并释放该层 BF16 GPU storage。后续 AWEX 更新直接接收训练侧
 FP8 权重字节（uint8 view）和 FP32 block scale，不恢复 BF16，不重新量化。
 直传要求两端使用相同的 scale 网格。对形状为 `[E, N, K]` 的专家权重，SM103 接收 `[E, N/32, K/32]`，SM90 接收 `[E, N/128, K/128]`。AReaL 生成每个专家的 AWEX 元数据时应读取 `weight.scales.shape[-2:]`。SM90 actor 到 SM103 rollout 的原样直传不受支持。导入 128×128 block 的 checkpoint 时，使用 `prepare_fp8_weights` 展开 scale。

@@ -330,9 +330,11 @@ class NVFP4Runtime(BlackwellRuntime):
 
     def __init__(
         self, group, experts, top_k, hidden, intermediate, capacity, stream, training=False, max_saved=1, *, compute_sms=None,
+        decode_max_tokens=None,
     ):
         super().__init__(
             group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, fp4=True, compute_sms=compute_sms,
+            decode_max_tokens=decode_max_tokens,
         )
         self.scales = NVFP4Scales()
         if training:

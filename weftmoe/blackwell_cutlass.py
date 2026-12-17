@@ -7,6 +7,8 @@ import math
 import os
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +81,38 @@ def quantize_extension(major, minor):
 
 
 FORWARD_TILES = (16, 32, 64, 128, 192, 240)
+
+
+class DecodePlan:
+    """One collective protocol decision across all possible local M choices."""
+
+    def __init__(self, ranks, topk, owned, blocks, requested, automatic):
+        # Invert worst_case_blocks. Until every expert has a slot, one
+        # additional route may require a whole new block.
+        def capacity(m, count):
+            routes = count if count < owned else (count - owned + 1) * m + owned - 1
+            return routes // (ranks * topk)
+
+        fit = min(capacity(m, count) for m, count in blocks.items())
+        self.limit = min(requested, fit)
+        self._bound = ContextVar("weftmoe_decode_bound", default=requested if automatic else 0)
+
+    @contextmanager
+    def batch(self, max_local_rows):
+        token = self._bound.set(max_local_rows)
+        try:
+            yield
+        finally:
+            self._bound.reset(token)
+
+    def capacity(self, rows=0):
+        bound = self._bound.get()
+        if not 0 < bound <= self.limit:
+            return 0
+        if rows > bound:
+            raise ValueError("MoE rows exceed the collective decode bound")
+        # Keep the JIT key stable across buckets using the same dispatch.
+        return self.limit
 
 
 def combine_groups(tokens, hidden):
@@ -340,6 +374,7 @@ class ExpertWorkspace:
         *,
         fp4=False,
         compute_sms=None,
+        decode_max_tokens=None,
     ):
         import torch.distributed._symmetric_memory as symm
 
@@ -360,7 +395,12 @@ class ExpertWorkspace:
                 "For smaller grids set WEFTMOE_SM103_DIE_AFFINITY=0 on all ranks before preparing weights."
             )
         layout = self.layout = native().Workspace(
-            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity
+            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity,
+            -1 if decode_max_tokens is None else decode_max_tokens,
+        )
+        self.decode_plan = DecodePlan(
+            group.size(), topk, experts // group.size(), {m: layout.ring // m for m in FORWARD_TILES},
+            capacity if decode_max_tokens is None else decode_max_tokens, decode_max_tokens is None and layout.full,
         )
         self.logical_capacity = capacity
         cap = self.num_max_tokens_per_rank = layout.capacity
@@ -411,7 +451,7 @@ class ExpertWorkspace:
         return self.forward_tuning.get((save, rows), 0)
 
     def ring_rows(self, save):
-        return self.layout.ring if not save and self.layout.full else self.layout.active_ring
+        return self.layout.ring if not save and self.decode_plan.capacity() else self.layout.active_ring
 
     def forward_profile_key(self, save):
         shape = sm103_key(self.sms, self.group.size(), self.num_experts, self.hidden,
@@ -429,7 +469,7 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         raise ValueError("Submitted more rows than the prepared MoE capacity")
     # All ranks agree on the dispatch protocol even if they select different
     # M tiles. Combine is local and can use the actual submitted row count.
-    decode_capacity = b.logical_capacity if not saved and b.layout.full else 0
+    decode_capacity = 0 if saved else b.decode_plan.capacity(rows)
     active_ring = b.ring_rows(bool(saved))
     m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
     wave = b.forward_wave(rows, bool(saved))

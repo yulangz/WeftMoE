@@ -6,7 +6,7 @@ import os
 import functools
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 import torch
@@ -31,6 +31,8 @@ _dp_layout_patched = False
 _rows_are_dp_sharded = False
 _eager_pending = None
 _decode_batch = None
+_phase_batch = None
+_capture_rows = None
 _graph_inputs = {}
 _fp8_weights = {}
 _fp8_devices = {}
@@ -41,18 +43,52 @@ _fp8_initial_pool = None
 
 
 @contextmanager
-def _batch_phase(decode):
-    global _decode_batch
-    previous, _decode_batch = _decode_batch, decode
+def _batch_phase(decode, batch=None, *, capture_rows=None):
+    global _decode_batch, _phase_batch, _capture_rows
+    previous = _decode_batch, _phase_batch, _capture_rows
+    _decode_batch, _phase_batch, _capture_rows = decode, batch, capture_rows
     try:
         yield
     finally:
-        _decode_batch = previous
+        _decode_batch, _phase_batch, _capture_rows = previous
 
 
 def _is_decode_batch(batch):
     mode = batch.global_forward_mode or batch.forward_mode
     return not batch.is_extend_in_batch and (mode.is_decode() or mode.is_idle())
+
+
+def _collective_decode_rows(local_rows, dp_sharded):
+    """Return the same per-rank row bound on every EP peer, or zero.
+
+    Read eager CPU counts at the layer, after ModelRunner has applied MLP
+    padding. A captured graph owns its padded shape even on a smaller replay.
+    """
+    if _capture_rows is not None:
+        return _capture_rows if dp_sharded or not _capture_rows else local_rows
+    batch = _phase_batch
+    if batch is None:
+        return local_rows if _decode_batch and not dp_sharded else 0
+    mode = batch.global_forward_mode or batch.forward_mode
+    verify = getattr(mode, "is_target_verify", lambda: False)()
+    if not (_decode_batch or verify):
+        return 0
+    if not dp_sharded:
+        return local_rows
+    # TARGET_VERIFY is also classified as EXTEND. With an ambiguous global
+    # phase, all peers (including idle peers) must choose streaming.
+    if batch.is_extend_in_batch and batch.global_forward_mode is None:
+        return 0
+    counts = batch.global_num_tokens_cpu
+    return max(1, max(counts)) if counts else 0
+
+
+def _capture_bound(runner, size, dp):
+    # Without MLP gather, DP peers may replay different local buckets.
+    # Use a common bound for that entire graph family in this case.
+    if dp and not runner.require_mlp_tp_gather:
+        return runner.max_num_token
+    return size * runner.captured_req_width
 
 
 def _use_fp8():
@@ -218,7 +254,8 @@ def refresh_nvfp4_weights(version):
     publish_nvfp4_weights(None, from_wire=False)
 
 
-def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode_only=False):
+def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode_only=False,
+                     decode_max_tokens=None):
     global _stream
     if _stream is None:
         _stream = torch.cuda.Stream()
@@ -233,6 +270,7 @@ def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode
         hidden=layer.hidden_size,
         intermediate=layer.w2_weight.shape[-1],
         max_tokens=max_tokens,
+        decode_max_tokens=decode_max_tokens,
         max_rows=max_tokens * top_k * 2 + layer.num_local_experts * 128,
         training=False,
         stream=_stream,
@@ -243,7 +281,7 @@ def _prepare_runtime(layer, group, top_k, max_tokens, *, batch_invariant, decode
     return runtime
 
 
-def _prefill_runtime(layer, top_k):
+def _prefill_runtime(layer, top_k, runner=None):
     """Agree on the EP layout before allocating any resident expert weights."""
     global _runtime
     if _runtime is None:
@@ -254,12 +292,24 @@ def _prefill_runtime(layer, top_k):
         if layer.moe_ep_size != world or layer.moe_tp_size != 1:
             raise ValueError("WeftMoE SGLang requires EP=TP and expert TP=1")
         api = worker_api()
-        max_tokens = api.workspace_tokens(decode=False)
+        if torch.cuda.get_device_capability() == (10, 3):
+            max_tokens, decode_tokens = api.shared_tokens(runner)
+            max_tokens = max(max_tokens, decode_tokens)
+        else:
+            max_tokens, decode_tokens = api.workspace_tokens(decode=False), None
         if not (_rows_are_dp_sharded and api.dp()):
             max_tokens = (max_tokens + world - 1) // world
+            if decode_tokens is not None:
+                decode_tokens = (decode_tokens + world - 1) // world
         _runtime = _prepare_runtime(
-            layer, group, top_k, max_tokens, batch_invariant=layer._weftmoe_batch_invariant
+            layer, group, top_k, max_tokens, batch_invariant=layer._weftmoe_batch_invariant,
+            decode_max_tokens=decode_tokens,
         )
+        if _runtime.single_node_sm103_inference:
+            logging.getLogger(__name__).info(
+                "WeftMoE shared input capacity %d rows per rank, decode requested %d, direct limit %d",
+                max_tokens, decode_tokens, _runtime.native.decode_plan.limit,
+            )
     return _runtime
 
 
@@ -273,25 +323,26 @@ def participate_idle_layers(model):
     result is discarded and the logits path afterwards is shared with every
     rank.
     """
-    from sglang.srt.layers.moe.topk import StandardTopKOutput
-
     for layer in model.layers:
         experts = getattr(getattr(layer, "mlp", None), "experts", None)
         if experts is None:
             continue
-        top_k = experts.top_k
-        device = experts.w13_weight.device
-        hidden = experts.hidden_size
-        x = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
-        ids = torch.arange(top_k, dtype=torch.int32, device=device).reshape(1, top_k)
-        weights = torch.zeros((1, top_k), dtype=torch.float32, device=device)
-        topk = StandardTopKOutput(weights, ids.clone(), None)
-        # Call the installed adapter forward (bound to this layer).
-        experts.forward(x, topk)
+        experts.forward(*_idle_inputs(experts))
+
+
+def _idle_inputs(experts):
+    from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+    top_k = experts.top_k
+    device = experts.w13_weight.device
+    x = torch.zeros((1, experts.hidden_size), dtype=torch.bfloat16, device=device)
+    ids = torch.arange(top_k, dtype=torch.int32, device=device).reshape(1, top_k)
+    weights = torch.zeros((1, top_k), dtype=torch.float32, device=device)
+    return x, StandardTopKOutput(weights, ids, None)
 
 
 @torch.no_grad()
-def _prepare_memory_budget(model):
+def _prepare_memory_budget(model, runner=None):
     """Prepare compute weights and inference workspaces before SGLang sizes KV."""
     global _decode_batch, _eager_pending
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -304,7 +355,7 @@ def _prepare_memory_budget(model):
     nvfp4 = os.environ.get("WEFTMOE_NVFP4") == "1"
     die_local = False
     if torch.cuda.get_device_capability() == (10, 3):
-        die_local = _prefill_runtime(layers[0], layers[0].top_k).die_affinity
+        die_local = _prefill_runtime(layers[0], layers[0].top_k, runner).die_affinity
     if nvfp4 or (not _use_fp8() and die_local):
         scales = framework_scales() if nvfp4 else None
         for layer in layers:
@@ -374,7 +425,7 @@ def install(*, batch_invariant=True):
 
     @functools.wraps(original_runner_forward)
     def runner_forward(self, forward_batch, *args, **kwargs):
-        with _batch_phase(_is_decode_batch(forward_batch)):
+        with _batch_phase(_is_decode_batch(forward_batch), forward_batch):
             return original_runner_forward(self, forward_batch, *args, **kwargs)
 
     api.model_runner.forward = runner_forward
@@ -388,12 +439,25 @@ def install(*, batch_invariant=True):
 
         api.prefill_capture.capture = prefill_capture
 
+    decode_runner = api.replay[0]
+    if api.prefill_capture is not None and hasattr(decode_runner, "capture_one_shape"):
+        original_capture_shape = decode_runner.capture_one_shape
+
+        @functools.wraps(original_capture_shape)
+        def capture_shape(self, size, *args, **kwargs):
+            mode = self.capture_forward_mode
+            rows = _capture_bound(self, size, api.dp()) if mode.is_decode() or mode.is_target_verify() else 0
+            with _batch_phase(bool(rows), capture_rows=rows):
+                return original_capture_shape(self, size, *args, **kwargs)
+
+        decode_runner.capture_one_shape = capture_shape
+
     pool_cls, pool_method = api.pool
     original_init_memory_pool = getattr(pool_cls, pool_method)
 
     @functools.wraps(original_init_memory_pool)
     def init_memory_pool(self, *args, **kwargs):
-        _prepare_memory_budget(self.model)
+        _prepare_memory_budget(self.model, self)
         return original_init_memory_pool(self, *args, **kwargs)
 
     setattr(pool_cls, pool_method, init_memory_pool)
@@ -506,10 +570,15 @@ def install(*, batch_invariant=True):
         ):
             raise ValueError("WeftMoE SGLang requires unquantized BF16 experts")
         tokens, hidden = hidden_states.shape
-        if tokens == 0:
-            return torch.empty_like(hidden_states)
-        capturing = api.capturing()
         rows_are_dp_sharded = _rows_are_dp_sharded and api.dp()
+        if tokens == 0:
+            if not rows_are_dp_sharded or torch.cuda.get_device_capability() != (10, 3):
+                return torch.empty_like(hidden_states)
+            # Other DP peers may have work. Join dispatch and return without
+            # reading an empty top-k tensor or exposing the dummy output.
+            x, topk = _idle_inputs(layer)
+            return forward(layer, x, topk)[:0]
+        capturing = api.capturing()
         if _runtime is None:
             _prefill_runtime(layer, topk_output.topk_ids.shape[-1])
         rank = dist.get_rank(group)
@@ -592,34 +661,38 @@ def install(*, batch_invariant=True):
                     layer, group, k, capacity, batch_invariant=batch_invariant, decode_only=True
                 )
             runtime = _decode_runtime
-        if runtime.precision == "nvfp4":
-            output = runtime.inference_nvfp4(layer.layer_id, x, routes, gates, _sglang_bf16.serving_weights(layer))
-        elif _use_fp8():
-            prepared = _prepare_fp8_layer(layer)
-            if _eager_pending is not None:
-                _eager_pending.native.drain_eager_inference()
-                _eager_pending = None
-            if capturing:
-                output = runtime.inference_fp8(layer.layer_id, x, routes, gates, prepared)
-            else:
-                output = runtime.forward_fp8(
-                    x, routes, gates, prepared, synchronize=False,
-                    retain_backward_state=False).output
-                _eager_pending = runtime
-        else:
-            weights = (_sglang_bf16.serving_weights(layer) if runtime.die_affinity
-                       else (layer.w13_weight, layer.w2_weight))
-            inputs = (x, routes, gates, *weights)
-            if capturing:
+        phase = nullcontext()
+        if runtime.single_node_sm103_inference:
+            phase = runtime.decode_batch(_collective_decode_rows(local_tokens, rows_are_dp_sharded))
+        with phase:
+            if runtime.precision == "nvfp4":
+                output = runtime.inference_nvfp4(layer.layer_id, x, routes, gates, _sglang_bf16.serving_weights(layer))
+            elif _use_fp8():
+                prepared = _prepare_fp8_layer(layer)
                 if _eager_pending is not None:
                     _eager_pending.native.drain_eager_inference()
                     _eager_pending = None
-                output = runtime.inference(layer.layer_id, *inputs)
+                if capturing:
+                    output = runtime.inference_fp8(layer.layer_id, x, routes, gates, prepared)
+                else:
+                    output = runtime.forward_fp8(
+                        x, routes, gates, prepared, synchronize=False,
+                        retain_backward_state=False).output
+                    _eager_pending = runtime
             else:
-                if _eager_pending is not None and _eager_pending is not runtime:
-                    _eager_pending.native.drain_eager_inference()
-                output = runtime.inference_eager_async(*inputs, layer=layer.layer_id)
-                _eager_pending = runtime
+                weights = (_sglang_bf16.serving_weights(layer) if runtime.die_affinity
+                           else (layer.w13_weight, layer.w2_weight))
+                inputs = (x, routes, gates, *weights)
+                if capturing:
+                    if _eager_pending is not None:
+                        _eager_pending.native.drain_eager_inference()
+                        _eager_pending = None
+                    output = runtime.inference(layer.layer_id, *inputs)
+                else:
+                    if _eager_pending is not None and _eager_pending is not runtime:
+                        _eager_pending.native.drain_eager_inference()
+                    output = runtime.inference_eager_async(*inputs, layer=layer.layer_id)
+                    _eager_pending = runtime
         if not sharded_rows:
             # Every row in this rank's batch is complete already.
             return output
@@ -741,7 +814,9 @@ def patch_dp_attention_layout():
         input_deepstack_embeds=None,
     ):
         # Capture can invoke the model directly without ModelRunner.forward.
-        with _batch_phase(_is_decode_batch(forward_batch)):
+        phase = (_batch_phase(_is_decode_batch(forward_batch), forward_batch)
+                 if _decode_batch is None else nullcontext())
+        with phase:
             return run_lm_forward(
                 self, input_ids, positions, forward_batch, input_embeds,
                 pp_proxy_tensors, input_deepstack_embeds,

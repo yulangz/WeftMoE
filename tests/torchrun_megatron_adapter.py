@@ -146,6 +146,8 @@ def main():
         # Bind masters before prepare() to exercise the lazy collective.
     else:
         adapter.prepare()
+        if torch.cuda.get_device_capability() == (10, 3) and adapter.runtime.nodes == 1:
+            assert adapter.runtime.native.decode_plan.limit == 0
     if os.environ.get("TEST_UNBOUND") == "1":
         # Keep the runtime resident across both an unhooked step and a checkpoint load.
         import copy

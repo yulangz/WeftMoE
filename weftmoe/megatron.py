@@ -292,6 +292,7 @@ class MegatronAdapter:
                 hidden=cfg.hidden_size,
                 intermediate=cfg.moe_ffn_hidden_size,
                 max_tokens=self.max_tokens,
+                decode_max_tokens=0,
                 max_rows=self.max_tokens * cfg.moe_router_topk * 2
                 + layer.num_local_experts * 128,
                 training=True,

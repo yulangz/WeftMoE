@@ -191,6 +191,66 @@ def main():
     else:
         raise AssertionError("SGLang pool sizing hook did not run")
     print(rank, "SGLANG_MEMORY_BUDGET_PASS", flush=True)
+    if adapter._runtime.single_node_sm103_inference:
+        import inspect
+        from unittest.mock import patch
+        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from weftmoe import blackwell_cutlass, blackwell_fp8
+
+        # Observe the actual JIT arguments, including on a DP peer with no work.
+        runtime = adapter._runtime
+        limit = runtime.native.decode_plan.limit
+        assert 0 < limit <= runtime.decode_max_tokens <= runtime.max_tokens
+        module, name = ((blackwell_fp8, "_cluster_kernel") if adapter._use_fp8()
+                        else (blackwell_cutlass, "_kernel"))
+        kernel = getattr(module, name)
+        seen = []
+
+        def trace(*args, **kwargs):
+            seen.append(inspect.signature(kernel).bind(*args, **kwargs).arguments["decode_capacity"])
+            return kernel(*args, **kwargs)
+
+        counts = [tokens] * world
+        if dp_attention and world > 1:
+            counts[0] = 0
+        n = counts[rank]
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE if n else ForwardMode.IDLE,
+                                global_forward_mode=None, is_extend_in_batch=False,
+                                global_num_tokens_cpu=counts)
+        inputs = x[:n], StandardTopKOutput(gates[:n], ids[:n], None)
+        with patch.object(module, name, trace):
+            with adapter._batch_phase(False):
+                slow = layer(*inputs).clone()
+            with adapter._batch_phase(adapter._is_decode_batch(batch), batch):
+                fast = layer(*inputs)
+            assert torch.equal(fast, slow)
+            bound = tokens if dp_attention else (tokens + world - 1) // world
+            assert seen == [0, limit if bound <= limit else 0], seen
+            if dp_attention:
+                batch.global_num_tokens_cpu = [limit + 1] * world
+                with adapter._batch_phase(True, batch):
+                    assert torch.equal(layer(*inputs), slow)
+                assert seen[-1] == 0
+        if modern:
+            # Exercise the installed SGLang hook up to attention input setup.
+            # TARGET_VERIFY pads a 4-request graph to 4 * 5 token rows.
+            def capture_prepare(bs, *, stream_idx, num_tokens):
+                assert bs == 4 and num_tokens == 20
+                assert adapter._collective_decode_rows(1, True) == num_tokens
+                raise PoolReady()
+
+            probe_runner = SimpleNamespace(
+                capture_forward_mode=ForwardMode.TARGET_VERIFY, captured_req_width=5,
+                ragged_verify_mode=False, require_mlp_tp_gather=True, capture_prepare=capture_prepare,
+            )
+            try:
+                api.replay[0].capture_one_shape(probe_runner, 4, None)
+            except PoolReady:
+                pass
+            else:
+                raise AssertionError("Decode capture hook did not run")
+            assert adapter._collective_decode_rows(1, True) == 0
+        print(rank, "SGLANG_SHARED_DECODE_PASS", limit, seen, flush=True)
     if inject_failure:
         assert not adapter._runtime.die_affinity
         holder = adapter._sglang_bf16._layers.get(layer)
@@ -207,7 +267,7 @@ def main():
         from weftmoe.blackwell_locality import LocalRows
         scales = framework_scales()
         model_runner = SimpleNamespace()
-        with adapter._batch_phase(True):
+        with adapter._batch_phase(True, capture_rows=tokens):
             reference = layer(x, topk)
             nonzero = reference.count_nonzero()
             if not dp_attention:
@@ -318,7 +378,7 @@ def main():
         dist.all_reduce(actual)
     check_output(actual, expected)
     def capture():
-        with model_capture_mode():
+        with model_capture_mode(), adapter._batch_phase(True, capture_rows=tokens):
             layer(x, topk)
             assert adapter._runtime.max_tokens > 64
             assert (adapter._decode_runtime or adapter._runtime).max_tokens >= (tokens + world - 1) // world

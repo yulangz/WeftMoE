@@ -45,7 +45,12 @@ static int align_up(int n, int a) { return (n + a - 1) / a * a; }
 // Per rank, both circular activation buffers including their scales and any
 // ring-resident routing weights. Mailboxes, directories and tapes are separate.
 constexpr int64_t kRingBytes = 3LL << 30;
-constexpr int kShortTokens = 512;
+// The default keeps standalone short inference runtimes automatic. Framework
+// integrations pass a separate, collective bound (zero for training).
+static int decode_rows(int cap, int requested) {
+    WEFT_HOST_ASSERT(requested >= -1 && requested <= cap);
+    return requested < 0 ? (cap <= 512 ? cap : 0) : requested;
+}
 
 // Reserve enough room for the short path, without lengthening the active
 // reuse distance of a streaming workload whose natural live set is smaller.
@@ -53,24 +58,26 @@ struct RingBlocks {
     int64_t live, target;
 };
 
-static RingBlocks target_blocks(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool affinity, int m) {
+static RingBlocks target_blocks(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool affinity, int m, int decode) {
     WEFT_HOST_ASSERT(ranks > 0 && experts > 0 && cap > 0 && topk > 0 && m > 0 && sms >= 2 && h > 0 && i > 0);
     const auto routes = int64_t(cap) * ranks * topk;
     const auto blocks = math::ceil_div(routes, int64_t(m)) + experts / ranks;
     WEFT_HOST_ASSERT(blocks * m < (1LL << 31));
     const auto live = sched::get_num_max_live_pool_blocks(int(blocks), sms, h, i, affinity);
-    const auto floor = layout::worst_case_blocks(int64_t(std::min(cap, kShortTokens)) * ranks * topk, experts / ranks, m);
+    const auto floor = layout::worst_case_blocks(int64_t(decode) * ranks * topk, experts / ranks, m);
     return {live, std::max<int64_t>(live, floor)};
 }
 
-static auto fp8_ring(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool affinity, int m) {
-    const auto [live, target] = target_blocks(ranks, experts, cap, topk, h, i, sms, affinity, m);
+static auto fp8_ring(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool affinity, int m,
+                     int requested = -1) {
+    const int decode = decode_rows(cap, requested);
+    const auto [live, target] = target_blocks(ranks, experts, cap, topk, h, i, sms, affinity, m, decode);
     // Block FP8 uses a distinct allocation per M. Gate and origins use logical indices.
     const auto limit = kRingBytes / (int64_t(h + i) * (m + align_up(m, 128) / 32));
     WEFT_HOST_ASSERT(limit > 0);
     const int blocks = std::min<int64_t>(target, limit);
     const auto worst = layout::worst_case_blocks(int64_t(cap) * ranks * topk, experts / ranks, m);
-    return std::make_tuple(blocks, live > limit, cap <= kShortTokens && worst <= blocks,
+    return std::make_tuple(blocks, live > limit, decode == cap && worst <= blocks,
                            int(std::min<int64_t>(live, limit)));
 }
 
@@ -79,7 +86,8 @@ struct Workspace {
     bool fp4, bounded = false, full = false;
     int64_t bytes;
     std::array<Ptr, 8> offsets;
-    Workspace(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool fp4, int decode_m, bool affinity = false)
+    Workspace(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool fp4, int decode_m, bool affinity = false,
+              int requested = -1)
         : ranks(ranks), experts(experts), capacity(align_up(cap, decode_m ? 16 : layout::kLCMCandidateBlockM)), topk(topk), h(h),
           i(i), fp4(fp4) {
         if (decode_m) {
@@ -103,16 +111,17 @@ struct Workspace {
             const int64_t row_bytes = int64_t(h + i) * (fp4 ? 1 : 2) + sizeof(float);
             const auto limit = std::min<int64_t>(signals, kRingBytes / row_bytes) / align * align;
             WEFT_HOST_ASSERT(limit > 0);
+            const int decode = decode_rows(cap, requested);
             int64_t target = 0, live = 0;
             for (int m : layout::kCandidateBlockM) {
-                const auto plan = target_blocks(ranks, experts, cap, topk, h, i, sms, affinity, m);
+                const auto plan = target_blocks(ranks, experts, cap, topk, h, i, sms, affinity, m, decode);
                 target = std::max(target, m * plan.target);
                 live = std::max(live, m * plan.live);
             }
             bounded = live > limit;
             active_ring = align_up(int(std::min(live, limit)), align);
             ring = align_up(int(std::min(target, limit)), align);
-            full = cap <= kShortTokens;
+            full = decode == cap;
             for (int m : layout::kCandidateBlockM)
                 full &= layout::worst_case_blocks(int64_t(cap) * ranks * topk, experts / ranks, m) <= ring / m;
         }
@@ -493,7 +502,9 @@ struct Kernel {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     using namespace weftmoe::sm100;
 
-    mod.def("fp8_ring", &fp8_ring);
+    mod.def("fp8_ring", &fp8_ring, py::arg("ranks"), py::arg("experts"), py::arg("cap"), py::arg("topk"),
+            py::arg("h"), py::arg("i"), py::arg("sms"), py::arg("affinity"), py::arg("m"),
+            py::arg("decode_max_tokens") = -1);
     mod.def("live_pool_blocks", &sched::get_num_max_live_pool_blocks, py::arg("blocks"), py::arg("sms"),
             py::arg("hidden"), py::arg("intermediate"), py::arg("affinity") = false);
     mod.attr("dispatch_signal_bytes") = offsetof(layout::MegaMoESignals, l1_full_count);
@@ -501,6 +512,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     py::class_<Workspace>(mod, "Workspace")
         .def(py::init<int, int, int, int, int, int, int, bool, int>())
         .def(py::init<int, int, int, int, int, int, int, bool, int, bool>())
+        .def(py::init<int, int, int, int, int, int, int, bool, int, bool, int>())
         .def_readonly("capacity", &Workspace::capacity)
         .def_readonly("ring", &Workspace::ring)
         .def_readonly("active_ring", &Workspace::active_ring)

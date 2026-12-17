@@ -83,6 +83,7 @@ class BlackwellRuntime:
 
     def __init__(
         self, group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, *, fp4=False, compute_sms=None,
+        decode_max_tokens=None,
     ):
         from .blackwell_cutlass import ExpertWorkspace, launch
 
@@ -103,8 +104,9 @@ class BlackwellRuntime:
             top_k,
             hidden,
             intermediate,
-            fp4=fp4, compute_sms=compute_sms,
+            fp4=fp4, compute_sms=compute_sms, decode_max_tokens=0 if training else decode_max_tokens,
         )
+        self.decode_plan = self.buffer.decode_plan
         self.strided_dy = training
 
         if training:
