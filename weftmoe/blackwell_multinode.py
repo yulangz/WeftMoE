@@ -199,6 +199,7 @@ class MultiNodeRuntime(NodeTransport, BlackwellRuntime):
             training,
             max_saved,
             compute_sms=compute_sms,
+            decode_max_tokens=0,  # The local team is part of a multi-node dispatch.
         )
         self.nvfp4 = self.buffer.fp4
         payload = _wire_row_bytes(hidden, self.nvfp4, False)

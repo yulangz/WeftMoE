@@ -128,7 +128,7 @@ class TensorRuntime:
             raise ValueError("decode_max_tokens must be between zero and max_tokens")
         if decode_max_tokens and (training or capability != (10, 3)):
             raise ValueError("Explicit decode capacity requires SM103 inference")
-        self.decode_max_tokens = 0 if training or self.nodes != 1 else decode_max_tokens
+        self.decode_max_tokens = decode_max_tokens if self.single_node_sm103_inference else 0
         if die_affinity:
             unavailable = [i for i, (_, _, reason) in enumerate(requests) if reason is not None]
             if unavailable:

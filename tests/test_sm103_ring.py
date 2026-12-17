@@ -126,3 +126,60 @@ def test_decode_plan_all_tiles():
     plan = bc.DecodePlan(8, 4, 64, {16: 64, 128: 65}, 128, False)
     assert plan.limit == 2
     assert bc.DecodePlan(8, 4, 64, {16: 64}, 2, True).capacity() == 2
+
+
+@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+@pytest.mark.parametrize("decode_only", [False, True])
+@pytest.mark.parametrize("capability, expected", [((10, 0), 0), ((10, 3), None)])
+def test_short_inference_protocol(monkeypatch, precision, decode_only, capability, expected):
+    """Only single-node SM103 inference may pass automatic sizing to the backend."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+    import torch.distributed as dist
+    from weftmoe import blackwell_locality
+    from weftmoe.runtime import TensorRuntime
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(dist, "all_gather_object", lambda out, obj, group: out.__setitem__(0, obj))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "mock")
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: None)
+    monkeypatch.setattr(blackwell_locality, "requested", lambda: False)
+    monkeypatch.setattr(blackwell_locality, "status", lambda: (False, None))
+    monkeypatch.setattr(bc, "native", lambda: None)
+    workspace = Mock()
+    monkeypatch.setattr(bc, "ExpertWorkspace", workspace)
+    args = dict(group=object(), stream=SimpleNamespace(device=0), experts=16, top_k=4, hidden=2048,
+                intermediate=512, max_tokens=64, max_rows=256, training=False, precision=precision,
+                decode_only=decode_only)
+    runtime = TensorRuntime(**args)
+    assert workspace.call_args.kwargs["decode_max_tokens"] == expected
+    if capability == (10, 0):
+        with pytest.raises(ValueError, match="SM103"):
+            runtime.decode_batch(64)
+        with pytest.raises(ValueError, match="SM103"):
+            TensorRuntime(**args, decode_max_tokens=64)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+def test_multi_node_child_always_streams(monkeypatch, fp4):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import torch
+    from weftmoe.blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime, NodeTransport
+
+    class StopBeforeAllocation(Exception):
+        pass
+
+    monkeypatch.setattr(NodeTransport, "init_team", lambda self, group, nodes: setattr(self, "local_group", group))
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: None)
+    workspace = Mock(side_effect=StopBeforeAllocation)
+    monkeypatch.setattr(bc, "ExpertWorkspace", workspace)
+    backend = NVFP4MultiNodeRuntime if fp4 else MultiNodeRuntime
+    with pytest.raises(StopBeforeAllocation):
+        backend(object(), 32, 4, 2048, 512, 64, SimpleNamespace(device=0), False, 1, nodes=2)
+    assert workspace.call_args.kwargs["decode_max_tokens"] == 0
