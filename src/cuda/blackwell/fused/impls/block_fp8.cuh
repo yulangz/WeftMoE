@@ -605,8 +605,8 @@ CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const s
     } else {
         read_gradient_tile<false, rows>(tile.output, acc, rows / 2, tid / 32 % 4, tid % 32, 1.f,
                                         (tid - 256) / 128 * (rows / 2));
-        ptx::tcgen05_before_thread_sync();
     }
+    ptx::tcgen05_before_thread_sync();
     pipe.tmem_empty_barriers[acc].arrive(0u);
     if constexpr (!DWFloat) {
         ptx::sync_aligned(256, 1);
