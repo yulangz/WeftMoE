@@ -57,15 +57,15 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 
 | 模型 | 精度 | 64 (µs) | 256 (µs) | 8K (ms) |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B | BF16 | 65.6 / 104.2 | 78.0 / 150.4 | 1.14 / 1.65 |
-| Qwen4-35B | FP8 | 88.3 / 86.1 | 114.1 / 117.5 | 1.62 / 1.61 |
-| Qwen4-35B | NVFP4 | 42.0 / 84.1 | 61.2 / 124.4 | 0.98 / 2.68† |
-| Qwen3.8-Max¹ | BF16 | 924.4 / 1015.0 | 1051.8 / 1408.0 | 7.66 / 10.49 |
-| Qwen3.8-Max¹ | FP8 | 556.8 / 569.1 | 725.5 / 836.3‡ | 6.03 / 7.28 |
-| Qwen3.8-Max¹ | NVFP4 | 286.9 / 405.9 | 337.5 / 657.6 | 3.72 / 13.13†‡ |
-| GLM-5.3-Flash | BF16 | 309.6 / 360.2 | 332.1 / 457.0‡ | 2.52 / 4.37 |
-| GLM-5.3-Flash | FP8 | 232.6 / 218.1 | 271.1 / 281.8‡ | 2.25 / 3.40 |
-| GLM-5.3-Flash | NVFP4 | 112.4 / 179.0 | 129.8 / 267.6‡ | 1.38 / 5.68†‡ |
+| Qwen4-35B | BF16 | 63.1 / 104.2 | 74.7 / 150.4 | 1.14 / 1.65 |
+| Qwen4-35B | FP8 | 85.2 / 86.1 | 114.5 / 117.5 | 1.62 / 1.61 |
+| Qwen4-35B | NVFP4 | 41.3 / 84.1 | 61.7 / 124.4 | 0.98 / 2.68† |
+| Qwen3.8-Max¹ | BF16 | 917.5 / 1015.0 | 1044.1 / 1408.0 | 7.66 / 10.49 |
+| Qwen3.8-Max¹ | FP8 | 557.6 / 569.1 | 729.2 / 836.3‡ | 6.03 / 7.28 |
+| Qwen3.8-Max¹ | NVFP4 | 286.7 / 405.9 | 338.3 / 657.6 | 3.72 / 13.13†‡ |
+| GLM-5.3-Flash | BF16 | 297.0 / 360.2 | 330.3 / 457.0‡ | 2.52 / 4.37 |
+| GLM-5.3-Flash | FP8 | 223.0 / 218.1 | 263.3 / 281.8‡ | 2.25 / 3.40 |
+| GLM-5.3-Flash | NVFP4 | 112.7 / 179.0 | 129.5 / 267.6‡ | 1.38 / 5.68†‡ |
 
 - † SGLang 的 NVFP4 prefill 采用 Low Latency，按 8×1K 执行并拼接输出。WeftMoE 单次执行 8K。
 - ‡ SGLang 在相同输入下重复执行，至少一次输出超出自身参考值的容差（atol 2e−5，rtol 0.025）。
@@ -92,7 +92,8 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 <details>
 <summary>测试配置与采样方法</summary>
 
-- WeftMoE 开启[双 die 亲和](docs/blackwell.md#b300-双-die-亲和)与 `batch_invariant`。沿用离线选定的配置，每卡长度 ≤1K 时使用 512 的调优结果，超过 1K 至 32K 使用 16K 的结果，超过 32K 使用 64K 的结果。推理工作区按 prefill 最大 8K、decode 最大 256 配置。
+- WeftMoE 开启[双 die 亲和](docs/blackwell.md#b300-双-die-亲和)与 `batch_invariant`。按每卡 token 数离线调优。≤512 用 256 调优，513 至 32K 用 16K 调优，超过 32K 用 64K 调优。推理工作区按 prefill 最大 8K、decode 最大 256 配置。
+- 短桶推理的 M×K 按 BF16、FP8、NVFP4 排列。35B 为 128×64、64×256、64×256，Max 为 192×64、192×128、128×256，GLM 为 128×64、192×128、128×256。
 - SGLang 0.5.20 的 BF16 和 FP8 使用 DeepGEMM，NVFP4 使用 FlashInfer CuTe DSL。decode 使用 DeepEP Low Latency，BF16 和 FP8 的 prefill 使用 Normal。
 - Megatron-Core 0.19.0 使用 TP1、Flex dispatcher、Transformer Engine 2.20.2 GroupedMLP 和 `moe_act` 重算，关闭梯度累加融合。FP8 训练中 WeftMoE 使用 blockwise FP8，Megatron 使用 MXFP8。NVFP4 使用各自的量化配方，WeftMoE 训练使用默认张量尺度，未做模型精度对比。
 - DeepEP 1.2.1 的 Normal 通信在 35B 和 GLM 上用 128 SM。Max 使用支持 H8192 的单机构建，TMA 每 warp 暂存区由 8192 增至 8320 字节。Max 的 BF16、FP8 prefill 和 256K 训练用 120 SM，8K 和 64K 训练取 96、120 SM 中较低的中位数。
