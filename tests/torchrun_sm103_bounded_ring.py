@@ -1,0 +1,100 @@
+"""EP8 GPU regression for bounded FC1/FC2 tickets and ring generation reuse."""
+
+import os
+from functools import partial
+from unittest.mock import patch
+
+import torch
+import torch.distributed as dist
+
+from weftmoe import blackwell_cutlass as bc
+from weftmoe.fp8 import prepare_fp8_weights
+from weftmoe.nvfp4 import prepare_nvfp4_weights
+from weftmoe.runtime import TensorRuntime
+
+
+@torch.no_grad()
+def check(precision, rank, device):
+    world = dist.group.WORLD
+    n, h, i, k, experts = 641, 2048, 512, 4, 32
+    owned = experts // world.size()
+    args = dict(group=world, experts=experts, top_k=k, hidden=h, intermediate=i,
+                max_tokens=n, max_rows=n * k * world.size(), training=False,
+                precision=precision, decode_max_tokens=0)
+    reference = TensorRuntime(**args)
+    # Restrict only the second runtime's layout. The same JIT, routing and
+    # synchronization code runs as when a production ring exceeds 3 GiB.
+    host = bc.native()
+    name = "fp8_ring" if precision == "fp8" else "Workspace"
+    budget = (10 if precision == "bf16" else 5) << 20
+    with patch.object(host, name, partial(getattr(host, name), _test_ring_bytes=budget)):
+        bounded = TensorRuntime(**args)
+
+    affinity = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "1") == "1"
+    assert reference.die_affinity == bounded.die_affinity == affinity
+
+    def layout(rt):
+        native = rt.native
+        assert native.decode_plan.limit == 0
+        if precision == "fp8":
+            m = native.tile_m(n)
+            return m, native.active_rings[m], m in native.bounded
+        buffer = native.buffer
+        assert buffer.forward_wave(n, False) == 0
+        m = bc.tile_m(world.size(), experts, n, k)
+        return m, buffer.ring_rows(False) // m, buffer.layout.bounded
+
+    m, slots, clipped = layout(bounded)
+    ref_m, ref_slots, ref_clipped = layout(reference)
+    assert m == ref_m and clipped and not ref_clipped
+    # Route every input to all four experts of one owner. Each expert has
+    # a partial last tile. Exercise multiple wraps and both mask parities.
+    count = n * world.size()
+    blocks = owned * ((count + m - 1) // m)
+    assert count % m and 3 * slots < blocks <= ref_slots, (slots, blocks, ref_slots)
+    torch.manual_seed(8381 + rank)
+    w1 = torch.randn(owned, 2 * i, h, dtype=torch.bfloat16, device=device) * 0.03
+    w2 = torch.randn(owned, h, i, dtype=torch.bfloat16, device=device) * 0.03
+    if precision == "fp8":
+        packed = prepare_fp8_weights(w1, w2, training=False, die_local=affinity)
+    elif precision == "nvfp4":
+        packed = prepare_nvfp4_weights(w1, w2, die_local=affinity)
+    else:
+        packed = reference.prepare_training_weights(w1, w2)
+
+    x = torch.randn(n, h, dtype=torch.bfloat16, device=device) * 0.03
+    gates = torch.rand(n, k, device=device).softmax(-1)
+    routes = torch.empty(n, k, dtype=torch.int32, device=device)
+
+    def run(rt):
+        if precision == "fp8":
+            return rt.inference_fp8(0, x, routes, gates, packed)
+        if precision == "nvfp4":
+            return rt.inference_nvfp4(0, x, routes, gates, packed)
+        return rt.inference(0, x, routes, gates, *packed)
+
+    for owner in (0, world.size() - 1, 0):
+        x.mul_(-0.875)
+        routes.copy_(torch.arange(k, device=device) + owner * owned)
+        expected = run(reference).clone()
+        actual = run(bounded)
+        ok = torch.isfinite(expected).all() & expected.ne(0).any()
+        ok &= (actual.view(torch.uint8) == expected.view(torch.uint8)).all()
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN)
+        assert ok.item(), (precision, owner, affinity)
+
+    if rank == 0:
+        print("BOUNDED_RING_PASS", precision, "affinity", affinity, "M", m,
+              "blocks", blocks, "slots", slots, "reference", ref_slots, flush=True)
+    bounded.close()
+    reference.close()
+
+
+if __name__ == "__main__":
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device)
+    assert dist.get_world_size() == 8 and torch.cuda.get_device_capability() == (10, 3)
+    for precision in ("bf16", "nvfp4", "fp8"):
+        check(precision, dist.get_rank(), device)
+    dist.destroy_process_group()

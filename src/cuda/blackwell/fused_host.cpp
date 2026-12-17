@@ -44,7 +44,9 @@ static int align_up(int n, int a) { return (n + a - 1) / a * a; }
 
 // Per rank, both circular activation buffers including their scales and any
 // ring-resident routing weights. Mailboxes, directories and tapes are separate.
+// Only the low-level layout bindings accept a smaller budget for wraparound tests.
 constexpr int64_t kRingBytes = 3LL << 30;
+
 // The default keeps standalone short inference runtimes automatic. Framework
 // integrations pass a separate, collective bound (zero for training).
 static int decode_rows(int cap, int requested) {
@@ -69,11 +71,12 @@ static RingBlocks target_blocks(int ranks, int experts, int cap, int topk, int h
 }
 
 static auto fp8_ring(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool affinity, int m,
-                     int requested = -1) {
+                     int requested = -1, int64_t budget = kRingBytes) {
+    WEFT_HOST_ASSERT(budget > 0 && budget <= kRingBytes);
     const int decode = decode_rows(cap, requested);
     const auto [live, target] = target_blocks(ranks, experts, cap, topk, h, i, sms, affinity, m, decode);
     // Block FP8 uses a distinct allocation per M. Gate and origins use logical indices.
-    const auto limit = kRingBytes / (int64_t(h + i) * (m + align_up(m, 128) / 32));
+    const auto limit = budget / (int64_t(h + i) * (m + align_up(m, 128) / 32));
     WEFT_HOST_ASSERT(limit > 0);
     const int blocks = std::min<int64_t>(target, limit);
     const auto worst = layout::worst_case_blocks(int64_t(cap) * ranks * topk, experts / ranks, m);
@@ -87,9 +90,10 @@ struct Workspace {
     int64_t bytes;
     std::array<Ptr, 8> offsets;
     Workspace(int ranks, int experts, int cap, int topk, int h, int i, int sms, bool fp4, int decode_m, bool affinity = false,
-              int requested = -1)
+              int requested = -1, int64_t budget = kRingBytes)
         : ranks(ranks), experts(experts), capacity(align_up(cap, decode_m ? 16 : layout::kLCMCandidateBlockM)), topk(topk), h(h),
           i(i), fp4(fp4) {
+        WEFT_HOST_ASSERT(budget > 0 && budget <= kRingBytes);
         if (decode_m) {
             // Every source slot can land on this owner, including duplicates.
             // Account for per-expert tail padding and every smaller tile the
@@ -109,7 +113,7 @@ struct Workspace {
             constexpr int signals = layout::MegaMoESignals::kNumMaxRingBlocks * layout::kMinCandidateBlockM;
             // NVFP4 reserves up to 128 scale rows per 16 data rows at M16.
             const int64_t row_bytes = int64_t(h + i) * (fp4 ? 1 : 2) + sizeof(float);
-            const auto limit = std::min<int64_t>(signals, kRingBytes / row_bytes) / align * align;
+            const auto limit = std::min<int64_t>(signals, budget / row_bytes) / align * align;
             WEFT_HOST_ASSERT(limit > 0);
             const int decode = decode_rows(cap, requested);
             int64_t target = 0, live = 0;
@@ -131,7 +135,7 @@ struct Workspace {
                     sf_ring = std::max(sf_ring, layout::get_num_sf_ring_tokens(ring, m));
         }
         layout::MegaMoEBuffer b(nullptr, h, i, ranks, experts, capacity, topk, ring, sf_ring, fp4);
-        WEFT_HOST_ASSERT(Ptr(b.combine_token_buffer.base) - Ptr(b.l1_token_buffer.base) <= kRingBytes);
+        WEFT_HOST_ASSERT(Ptr(b.combine_token_buffer.base) - Ptr(b.l1_token_buffer.base) <= budget);
         bytes = b.get_num_bytes();
         offsets = {(Ptr)b.input_token_buffer.base,    (Ptr)b.input_sf_buffer.base,
                    (Ptr)b.input_topk_idx_buffer.base, (Ptr)b.input_topk_weights_buffer.base,
@@ -504,15 +508,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
 
     mod.def("fp8_ring", &fp8_ring, py::arg("ranks"), py::arg("experts"), py::arg("cap"), py::arg("topk"),
             py::arg("h"), py::arg("i"), py::arg("sms"), py::arg("affinity"), py::arg("m"),
-            py::arg("decode_max_tokens") = -1);
+            py::arg("decode_max_tokens") = -1, py::kw_only(), py::arg("_test_ring_bytes") = kRingBytes);
     mod.def("live_pool_blocks", &sched::get_num_max_live_pool_blocks, py::arg("blocks"), py::arg("sms"),
             py::arg("hidden"), py::arg("intermediate"), py::arg("affinity") = false);
     mod.attr("dispatch_signal_bytes") = offsetof(layout::MegaMoESignals, l1_full_count);
     mod.attr("signal_bytes") = sizeof(layout::MegaMoESignals);
     py::class_<Workspace>(mod, "Workspace")
-        .def(py::init<int, int, int, int, int, int, int, bool, int>())
-        .def(py::init<int, int, int, int, int, int, int, bool, int, bool>())
-        .def(py::init<int, int, int, int, int, int, int, bool, int, bool, int>())
+        .def(py::init<int, int, int, int, int, int, int, bool, int, bool, int, int64_t>(),
+             py::arg("ranks"), py::arg("experts"), py::arg("cap"), py::arg("topk"), py::arg("h"), py::arg("i"),
+             py::arg("sms"), py::arg("fp4"), py::arg("decode_m"), py::arg("affinity") = false,
+             py::arg("decode_max_tokens") = -1, py::kw_only(), py::arg("_test_ring_bytes") = kRingBytes)
         .def_readonly("capacity", &Workspace::capacity)
         .def_readonly("ring", &Workspace::ring)
         .def_readonly("active_ring", &Workspace::active_ring)

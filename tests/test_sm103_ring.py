@@ -183,3 +183,12 @@ def test_multi_node_child_always_streams(monkeypatch, fp4):
     with pytest.raises(StopBeforeAllocation):
         backend(object(), 32, 4, 2048, 512, 64, SimpleNamespace(device=0), False, 1, nodes=2)
     assert workspace.call_args.kwargs["decode_max_tokens"] == 0
+
+
+@pytest.mark.parametrize("budget", [0, -1, (3 << 30) + 1])
+def test_ring_override_cannot_raise_budget(host, budget):
+    args = (8, 32, 641, 4, 2048, 512, 148)
+    with pytest.raises(ValueError, match="budget"):
+        host.Workspace(*args, False, 0, _test_ring_bytes=budget)
+    with pytest.raises(ValueError, match="budget"):
+        host.fp8_ring(*args, False, 256, _test_ring_bytes=budget)

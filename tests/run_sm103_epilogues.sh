@@ -34,3 +34,8 @@ TEST_SM103_EPILOGUES=1 TEST_TOKENS=465 TEST_EXPERTS=32 TEST_TOP_K=4 \
     torchrun --standalone --nproc-per-node=8 tests/torchrun_tensor_runtime.py
 # NVFP4 reuses the transpose buffer. Check each gradient against rounded FP32 GEMMs.
 torchrun --standalone --nproc-per-node=8 tests/torchrun_sm100_nvfp4_backward.py --tokens 257
+# Force multiple ring generations in dynamic scheduling, with one and two domains.
+for affinity in 0 1; do
+    WEFTMOE_SM103_DIE_AFFINITY=$affinity WEFTMOE_SM103_FORWARD_WAVE_BLOCKS=0 \
+        torchrun --standalone --nproc-per-node=8 tests/torchrun_sm103_bounded_ring.py
+done
