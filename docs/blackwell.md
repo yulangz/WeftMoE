@@ -44,7 +44,9 @@ FP8 使用 E4M3FN，激活按 1×32、权重按 32×32 量化，尺度向上取�
 
 训练时，源端将 X 和 dY 沿通道量化，连同尺度发给专家。前向保存 FC1 收到的行向 X，反向在专家端沿 token 重量化 Xᵀ 和 dYᵀ，分别供 dW1、dW2 使用。NVFP4 在专家端从原始 BF16 dY 独立量化两个方向。
 
-FP8 训练前向和 prefill 默认按预计的每专家 token 数选 M，达到 256 时选 M256，小批量可选 16、32、64、128、192、240。反向默认 M128/K128、四级流水。三种精度的 16-warp 反向主 kernel 先预热 FC2 dGrad，再交错领取 FC2、FC1 dGrad，随后领取 dW2、dW1。通信可与 dW 重叠。
+FP8 训练前向和 prefill 默认按预计的每专家 token 数选 M，达到 256 时选 M256，小批量可选 16、32、64、128、192、240。FP8 dGrad 默认 M128/K128、四级流水。三种精度的 16-warp 反向主 kernel 先预热 FC2 dGrad，再交错领取 FC2、FC1 dGrad，随后领取 dW2、dW1。通信可与 dW 重叠。
+
+FP8 的 dW2、dW1 分别沿 H、2I 分块。若 H 是 256 的倍数，两者都能整分，编译时选择 M256/K128、四级流水。每个双 CTA cluster 排空本地 dGrad 后，在同一 kernel 内复用操作数和输出缓冲区，使用独立的 dW 屏障。通信 warp 不参与切换。此时训练配置的 `backward_k` 和 `backward_stages` 只控制 dGrad。若 H 只能按 128 整分，dW 与 dGrad 共用 M128 流水和配置。
 
 ```python
 train = TensorRuntime(**config, training=True, precision="fp8")
@@ -79,7 +81,11 @@ infer.close()
 
 训练 tape 按本 rank 的实际接收行数和专家对齐填充后分配。Blackwell 的 `forward_async` 在确定 tape 大小时会读取一次 GPU 计数，CPU 可能等待之前排队的工作。NVFP4 训练用一次量化同时生成 W 和 Wᵀ，各自沿 GEMM 的 K 轴计算块尺度。每次参数更新后调用一次 `packed = runtime.prepare_training_weights(w1, w2)`，同一版本的 microbatch 和重算都可复用 `*packed`。关闭 die 亲和时也可直接传 BF16 参数，此时保存反向状态的前向会打包两份权重，反向直接读 tape 中的 Wᵀ。推理只需前向权重。
 
-单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1；每个 dW tile 按 128 个 token 检查输入就绪。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
+单机 BF16 和 NVFP4 训练共用一个 persistent 反向 kernel。每个 CTA 使用 16 个 warp。warp 0–3 收发 dY 并在源 rank 按固定顺序归约 top-k，4–5 加载 GEMM 操作数，6–7 在主 CTA 发起 MMA 和分派 tile，8–15 按 M 维平分 epilogue。全卡领完交错的 FC2/FC1 dGrad tile 后依次领取 dW2、dW1。FC1 epilogue 直接回写源 rank 的梯度槽，combine 可与 dW 重叠。
+
+BF16 的 dGrad 和 dW 都使用 M256/K64 和两个累加槽。dGrad 使用四级流水。每个 CTA 完成 dY 收集和 dX 写回后，加载 warp 可以将这两块暂存区和原操作数区一起复用于五级 dW 流水。切换时操作数使用独立的屏障，TMEM 累加槽的迭代计数延续。通信 warp 仍可与 dW 并行执行 combine。
+
+三种精度的 dW 都按专家检查输入就绪。每个加载 warp 的 lane 分摊该 tile 所需的 128-token 面板，检查完所有面板后一起同步，再执行异步可见性 fence，随后进入连续 TMA 加载。需要等待的输入只依赖先前已领取的 dGrad 任务或独立转换。BF16 的 X 已由前向保存，可直接读取。
 
 融合反向与前向共用 SwiGLU 计算。NVFP4 和 FP8 从 FP32 重建值直接沿 token 维量化 U 供 dW2 使用，dGateUp 先舍入到 BF16，再沿两个方向量化。
 
@@ -117,9 +123,25 @@ export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
 
 本仓库的 B300 EP8 训练前向实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
 
+### 前向 ring 容量和有界交错调度
+
+B300 每个本地工作区的两个激活 ring **合计最多 3 GiB**，包括 FC1 输入、FC2 输入、配套 scale，以及 BF16/NVFP4 随槽存放的路由权重。输入区、源索引、通信 mailbox、就绪信号和训练 tape 另计。FP8 保存反向状态时按实际路由分配完整激活。长序列的总显存仍会增长。
+
+容量取常规交错调度的在途块数估计与短批最坏路由需求的较大值，再按预算向下限制。在途块数按逻辑输入上限 `max_tokens` 估算。短批容量单独使用每卡的 `decode_max_tokens`，训练取零。令 `S = decode_max_tokens × 本地 EP 数 × top_k`，`a = min(S, 本地专家数)`。允许重复专家 ID 时，最坏情况需要 `a + (S - a) // M` 块，因为每位非空专家的第一块只需要一条路由，额外一块需要再增加 M 条。BF16/NVFP4 的不同 M 共用 1920 行对齐的 ring。FP8 按实际 M 单独计算，计入每块 scale 行向上对齐到 128 的开销。
+
+预留行数和循环使用的行数可以不同。短批直接寻址可用全部预留空间。流式路径只在在途块数估计对应的前缀内循环，避免为满足短批最坏路由而拉长长批的复用距离。物理布局、scale 步长和 mailbox 地址保持不变。
+
+若预算截断了常规容量，且本卡实际收到的 M 块数超过物理槽数 R，动态调度器使用 `BOUNDED_INTERLEAVED`。每个调度域先发 L 块 FC1，再逐块发 FC1(i+L) 和 FC2(i)，最后排空 L 块 FC2。L 取较小阶段约四波的块数，最多为 `R // 2`。这样 FC2(i) 的领取顺序早于 FC1(i+R)。跨域完成次序仍由原有的槽释放计数和 panel 就绪信号保证，BF16/NVFP4 在绕回时还会先检查上一代 FC2 已释放，再读复用的奇偶 mask。显式静态窗口仍受 ring 深度限制。
+
 ### 单机推理
 
 B300 的 BF16、FP8 和 NVFP4 使用同一套 prefill/decode 调度。按最大的每卡输入 token 数设置 `max_tokens`，各个 CUDA Graph bucket 在捕获前预热一次。`decode_only=True` 在 SM103 上也走普通推理路径。
+
+单机推理的 dispatch 协议必须在 EP 组内一致。显式传入 `decode_max_tokens` 时，runtime 默认使用流式协议。在 `with runtime.decode_batch(max_local_rows):` 内，各 rank 要传入**同一个**每卡行数上界，包含 CUDA Graph 的填充行。若每一种候选 M 都能容纳该上界下的最坏路由，且上界不超过申请值，使用短批源目录和直接行寻址。否则在同一工作区循环复用。实际输入仍受 `max_tokens` 限制。捕获和预热要使用相同的协议，图回放沿用捕获时的选择。
+
+例如配置 `max_tokens=8192, decode_max_tokens=640` 后，即使本卡只有一行，只要有一个 rank 需要 641 行，所有 rank 都要按 641 或更大的上界选择流式协议。无法确认上界时传入 0。单独使用 `TensorRuntime` 且省略该参数时，仅对 `max_tokens <= 512` 的推理工作区自动尝试直接寻址。
+
+combine 按本卡实际 token 数和隐藏宽度 H 独立选择。H 是 256 的倍数时，1–64 行每行最多 16 个 warp，65–128 行最多 8 个，均不超过 `H // 256`。每个 warp 检查一次 owner 就绪状态，按组数跨步归并 256 列条带，各列的 FP32 累加顺序不变。其他形状沿用原归并。该规则对 BF16、FP8 和 NVFP4 相同，保存训练状态的前向及反向沿用原归并。
 
 单机 SM103 的 BF16 和 NVFP4 推理可在模型加载或更新时准备权重，prefill 和 decode 共用同一份。
 

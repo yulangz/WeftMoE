@@ -216,11 +216,13 @@ def training_profile_path():
 
 
 @cache
-def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False, k=128, depth=0):
+def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False,
+                    k=128, depth=0, decode_capacity=0, groups=1, bounded=False):
     from .blackwell_cutlass import _compile
 
     spec = ",".join(
-        str(int(v)) for v in (h, i, experts, top, world, back, dw_float, affinity, sms, ring, m, save, k // 128, depth)
+        str(int(v)) for v in (h, i, experts, top, world, back, dw_float, affinity, sms, ring, m, save,
+                              k // 128, depth, decode_capacity, groups, bounded)
     )
     code = (
         '#include "fused/impls/block_fp8.cuh"\n'
@@ -239,7 +241,8 @@ class BlockFP8Runtime:
     strided_dy = True
 
     def __init__(
-        self, group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, die_affinity
+        self, group, experts, top_k, hidden, intermediate, capacity, stream, training, max_saved, die_affinity,
+        *, decode_max_tokens=None,
     ):
         import torch.distributed._symmetric_memory as symm
 
@@ -259,7 +262,7 @@ class BlockFP8Runtime:
         # Every source could route to this owner. Only origins need worst-case
         # capacity; eager activations use the observed, per-expert padded extent.
         # Match the routing alignment across ranks, including ranks with zero local tokens.
-        from .blackwell_cutlass import FORWARD_TILES, native
+        from .blackwell_cutlass import DecodePlan, FORWARD_TILES, native
 
         max_blocks = {m: triton.cdiv(self.world * slots, m) + self.owned for m in (*FORWARD_TILES, 256)}
         if any(blocks * m >= 2**31 for m, blocks in max_blocks.items()):
@@ -273,10 +276,20 @@ class BlockFP8Runtime:
         allocator = symm if self.world > 1 else torch
         self.return_end = self.dg + slots * 4
         self.sms = torch.cuda.get_device_properties(device).multi_processor_count
-        self.rings = {
-            m: native().live_pool_blocks(blocks, self.sms, hidden, intermediate, die_affinity)
-            for m, blocks in max_blocks.items()
+        if training or not self.local_return or self.owned > 512:
+            decode_max_tokens = 0
+        plan = {
+            m: native().fp8_ring(self.world, experts, self.cap, top_k, hidden, intermediate, self.sms, die_affinity,
+                                 m, -1 if decode_max_tokens is None else decode_max_tokens)
+            for m in max_blocks
         }
+        self.rings = {m: blocks for m, (blocks, _, _, _) in plan.items()}
+        self.active_rings = {m: active for m, (_, _, _, active) in plan.items()}
+        self.bounded = {m for m, (_, bounded, _, _) in plan.items() if bounded}
+        self.decode_plan = DecodePlan(
+            self.world, top_k, self.owned, self.rings, self.cap if decode_max_tokens is None else decode_max_tokens,
+            decode_max_tokens is None and all(full for _, _, full, _ in plan.values()),
+        )
         self.training_profile = {}
         if training and self.local_return:
             from .blackwell_cutlass import sm103_key, _toolchain
@@ -369,7 +382,8 @@ class BlockFP8Runtime:
             blocks = len(origins) // m
         else:
             blocks = triton.cdiv(len(origins), m) + self.owned
-        ring = self.rings[m]
+        decode_capacity = self.decode_plan.capacity(len(routes)) if not back and bounds is None else 0
+        ring = self.rings[m] if decode_capacity else self.active_rings[m]
         sf_rows = triton.cdiv(m, 128) * 128
         sf_blocks = len(origins) // 128 if back else len(sf) // sf_rows
         mid, smid = self.panels(len(q), self.i * 2 if back else self.i, sf_rows=len(sf))
@@ -404,6 +418,10 @@ class BlockFP8Runtime:
         y = torch.empty((tokens, self.h), device=q.device, dtype=torch.bfloat16) if back or self.local_return else None
         dg = torch.empty((tokens, self.k), device=q.device, dtype=torch.float32) if back else None
         if blocks or back or self.local_return:
+            from .blackwell_cutlass import combine_groups
+
+            inference = not back and bounds is None
+            groups = combine_groups(tokens, self.h) if inference and self.local_return else 0
             kernel = _cluster_kernel(
                 q.device.index,
                 self.sms,
@@ -421,6 +439,9 @@ class BlockFP8Runtime:
                 bool(windows),
                 tuning.backward_k if back else tuning.forward_k,
                 tuning.backward_stages if back else 0,
+                decode_capacity,
+                groups or 1,
+                inference and not decode_capacity and m in self.bounded,
             )
             buffers = (
                 q,
@@ -491,6 +512,8 @@ class BlockFP8Runtime:
     def forward_fp8(
         self, x, routes, gates, weights, synchronize=True, retain_backward_state=True, weight_grad_fp32=True
     ):
+        if len(routes) > self.cap:
+            raise ValueError("Submitted more rows than the prepared MoE capacity")
         save = self.training and retain_backward_state
         if save and len(self.tapes) >= self.max_saved:
             raise RuntimeError("Blackwell training tape capacity exhausted")
@@ -531,11 +554,11 @@ class BlockFP8Runtime:
         else:
             ordinals = bounds = ends = None
             rows = (triton.cdiv(self.world * self.cap * self.k, m) + self.owned) * m
-            sf_blocks = self.rings[m]
+            sf_blocks = (self.rings if self.decode_plan.capacity(len(routes)) else self.active_rings)[m]
         origins = torch.empty(rows, device=routes.device, dtype=torch.int32)
         self.buffer[self.directory : self.directory + self.control_bytes].zero_()
         self.barrier()
-        q, sf = self.panels(rows if save else self.rings[m] * m, self.h, sf_rows=sf_blocks * sf_rows)
+        q, sf = self.panels(rows if save else sf_blocks * m, self.h, sf_rows=sf_blocks * sf_rows)
         saved_x_sf = torch.empty((rows, self.h // 128), device=q.device, dtype=torch.int32) if save else None
         gate = torch.empty(len(origins), dtype=torch.float32, device=origins.device)
         ab = torch.empty((len(q), 2 * self.i), dtype=torch.bfloat16, device=q.device) if save else None

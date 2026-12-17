@@ -50,7 +50,7 @@ template <bool Back, int KTiles, int Depth>
 inline constexpr bool stage_gate_tape = Back && (!Depth || Depth * KTiles <= 4);
 
 template <int M, bool Back, int KTiles = 1, int Depth = 0>
-struct alignas(1024) Storage : EpilogueTile<M, Back>, GateTapeStage<stage_gate_tape<Back, KTiles, Depth>> {
+struct alignas(1024) TileData : EpilogueTile<M, Back>, GateTapeStage<stage_gate_tape<Back, KTiles, Depth>> {
     static constexpr bool stages_gate_tape = stage_gate_tape<Back, KTiles, Depth>;
     static constexpr int k_tiles = KTiles;
     static_assert(KTiles == 1 || KTiles == 2);
@@ -63,9 +63,44 @@ struct alignas(1024) Storage : EpilogueTile<M, Back>, GateTapeStage<stage_gate_t
     static constexpr int slots = stages * KTiles;
     alignas(1024) uint8_t smem_a[slots][M / 2 * 128], smem_b[slots][128 * 128];
     alignas(16) uint32_t smem_sfa[slots][sf_rows], smem_sfb[slots][128];
-    Barrier full_barriers[stages], empty_barriers[stages], tmem_full_barriers[2], tmem_empty_barriers[2];
-    Barrier pull[4], tasks_full[2], tasks_empty[2], returned;
+};
+
+// Keep both sets of barrier phases alive across the handoff. Only the operand
+// and output arrays overlap. Communication may still be producing X columns.
+template <int Stages> struct Pipeline {
+    Barrier full_barriers[Stages], empty_barriers[Stages], tmem_full_barriers[2], tmem_empty_barriers[2];
+    Barrier tasks_full[2], tasks_empty[2];
     sched::TaskInfo tasks[2];
+
+    CUTLASS_DEVICE void init(int tid, int parts) {
+        if (tid < Stages) {
+            full_barriers[tid].init(4 * parts);
+            empty_barriers[tid].init(1);
+        }
+        if (tid < 2) {
+            tasks_full[tid].init(1);
+            tasks_empty[tid].init(512);
+            tmem_full_barriers[tid].init(1);
+            tmem_empty_barriers[tid].init(512);
+        }
+    }
+};
+
+// dY rows are the M dimension of dW2. dW1 has 2*I rows, always
+// a multiple of 256. Keep the original schedule for partial dW2 tiles.
+template <int H> inline constexpr bool wide_wgrad = H % 256 == 0;
+using WideTile = TileData<256, false, 1, 4>;
+
+template <int M, bool Back, int KTiles = 1, int Depth = 0>
+struct alignas(1024) Storage {
+    using Tile = TileData<M, Back, KTiles, Depth>;
+    union {
+        Tile main;
+        std::conditional_t<Back, WideTile, Tile> wide;
+    };
+    Pipeline<Tile::stages> pipe;
+    Pipeline<WideTile::stages> dw;
+    Barrier pull[4], returned, transition;
     uint32_t tmem;
     union alignas(16) {
         unsigned counts[2048];
@@ -84,17 +119,18 @@ struct Matrix {
 };
 
 template <bool Back, int H, int I>
-CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::TaskInfo &t, int k, int stage,
+CUTLASS_DEVICE void load(auto &s, auto &pipe, const Maps &maps, const Args &a, const sched::TaskInfo &t, int k, int stage,
                          bool weight, int data_row, int sf_block) {
     using Tile = std::remove_reference_t<decltype(s)>;
     constexpr int M = Tile::rows, SF = Tile::sf_rows;
     bool first = t.block_phase == sched::BlockPhase::Linear1,
          dw2 = t.block_phase == sched::BlockPhase::Weight2;
-    bool dw = t.is_wgrad(), pair = !Back && first;
+    constexpr bool wide = Back && wide_wgrad<H>;
+    bool dw = wide ? M == 256 : t.is_wgrad(), pair = !Back && first;
     bool fc1 = dw ? !dw2 : Back != first;
     Matrix w = fc1 ? Matrix{a.hi1, 2 * I, H, int(t.local_expert_idx), I / 2}
                    : Matrix{a.hi2, H, I, int(t.local_expert_idx), H / 2};
-    auto *bar = &s.full_barriers[stage / Tile::k_tiles];
+    auto *bar = &pipe.full_barriers[stage / Tile::k_tiles];
     int lane = threadIdx.x % 32, peer = side(), n = (t.n_cluster_idx * 2 + peer) * 128;
     if (pair)
         n = t.n_cluster_idx * 128;
@@ -170,9 +206,20 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
         int width = dw ? (dw2 ? H : 2 * I) : first ? H : Back ? 2 * I : I;
         int row = dw ? k * width + t.m_block_idx * M : data_row;
         int sf_tile = dw ? k * (width / 128) + t.m_block_idx : sf_block * (width / 128) + k;
-        tma::copy<128, M / 2, 128>(am, bar, s.smem_a[stage], dw ? 0 : k * 128,
-                                   row + peer * t.get_umma_aligned_valid_m() / 2, 2);
-        tma::copy<SF, 1, 0>(as, bar, s.smem_sfa[stage], 0, sf_tile, 2);
+        if constexpr (Back && M == 256) {
+            // dW uses the original 64-row TMA boxes and K128 scale layout.
+            CUTLASS_PRAGMA_UNROLL
+            for (int part = 0; part < 2; ++part) {
+                tma::copy<128, 64, 128>(am, bar, s.smem_a[stage] + part * 64 * 128, 0,
+                                        row + peer * 128 + part * 64, 2);
+                tma::copy<128, 1, 0>(as, bar, s.smem_sfa[stage] + part * 128, 0,
+                                     k * (width / 128) + t.m_block_idx * 2 + part, 2);
+            }
+        } else {
+            tma::copy<128, M / 2, 128>(am, bar, s.smem_a[stage], dw ? 0 : k * 128,
+                                       row + peer * t.get_umma_aligned_valid_m() / 2, 2);
+            tma::copy<SF, 1, 0>(as, bar, s.smem_sfa[stage], 0, sf_tile, 2);
+        }
         if (!peer)
             bar->arrive_and_expect_tx(2 * (M / 2 * 128 + SF * 4));
         else
@@ -180,11 +227,11 @@ CUTLASS_DEVICE void load(auto &s, const Maps &maps, const Args &a, const sched::
     }
 }
 
-CUTLASS_DEVICE void store_accum(auto &s, int offset, int valid_rows, float *dst, int stride) {
+CUTLASS_DEVICE void store_accum(uint32_t tmem, int offset, int valid_rows, float *dst, int stride) {
     int warp = (threadIdx.x - 256) / 32, lane = threadIdx.x % 32, c = warp % 4 * 32 + lane;
     for (int row = warp / 4 * 8; row < valid_rows; row += 16) {
         uint32_t x[8];
-        cute::SM100_TMEM_LOAD_32dp32b8x::copy(s.tmem + offset + row, x[0], x[1], x[2], x[3], x[4], x[5], x[6],
+        cute::SM100_TMEM_LOAD_32dp32b8x::copy(tmem + offset + row, x[0], x[1], x[2], x[3], x[4], x[5], x[6],
                                               x[7]);
         cutlass::arch::fence_view_async_tmem_load();
         CUTLASS_PRAGMA_UNROLL

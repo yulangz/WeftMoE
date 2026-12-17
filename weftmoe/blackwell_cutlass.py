@@ -7,6 +7,8 @@ import math
 import os
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +83,45 @@ def quantize_extension(major, minor):
 FORWARD_TILES = (16, 32, 64, 128, 192, 240)
 
 
+class DecodePlan:
+    """One collective protocol decision across all possible local M choices."""
+
+    def __init__(self, ranks, topk, owned, blocks, requested, automatic):
+        # Invert worst_case_blocks. Until every expert has a slot, one
+        # additional route may require a whole new block.
+        def capacity(m, count):
+            routes = count if count < owned else (count - owned + 1) * m + owned - 1
+            return routes // (ranks * topk)
+
+        fit = min(capacity(m, count) for m, count in blocks.items())
+        self.limit = min(requested, fit)
+        self._bound = ContextVar("weftmoe_decode_bound", default=requested if automatic else 0)
+
+    @contextmanager
+    def batch(self, max_local_rows):
+        token = self._bound.set(max_local_rows)
+        try:
+            yield
+        finally:
+            self._bound.reset(token)
+
+    def capacity(self, rows=0):
+        bound = self._bound.get()
+        if not 0 < bound <= self.limit:
+            return 0
+        if rows > bound:
+            raise ValueError("MoE rows exceed the collective decode bound")
+        # Keep the JIT key stable across buckets using the same dispatch.
+        return self.limit
+
+
+def combine_groups(tokens, hidden):
+    """Striped inference reduction. Zero selects the native long-batch path."""
+    if not 0 < tokens <= 128 or hidden % 256:
+        return 0
+    return min(16 if tokens <= 64 else 8, hidden // 256)
+
+
 def tile_m(ranks, experts, rows, topk):
     expected = rows * ranks * topk / experts
     if expected <= 24:
@@ -97,7 +138,8 @@ def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
 
 
 @cache
-def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0, die_affinity=False):
+def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0,
+            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0):
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
     store = 8 if m == 16 else 16 if m <= 64 else 32 if m <= 192 else 24 if fp4 else 40
     store2 = 8 if fp4 and m == 240 else store
@@ -144,7 +186,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     args.append(int(save))
     if fp4:
         args.append(int(exact))
-    args.extend([0, 0, 0, forward_wave_blocks, int(die_affinity)])
+    args.extend([decode_capacity, 0, 0, forward_wave_blocks, int(die_affinity), groups, int(bounded), active_ring or ring])
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -202,20 +244,21 @@ def _compile(code, device, smem, sms, *, gin=False):
 @cache
 def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False):
     m, k = (128, 128) if fp4 else (256, 64)
-    stage_bytes = (m // 2 + 128) * (k // 2 if fp4 else 2 * k) + (16 * k if fp4 else 8) + 16
-    fixed = 2048 + m * 128 * 2
     if fp4:
-        fixed += 24 * 1024 + 2 * 16 * 136 * (2 + 2 + 4)
+        stage_bytes = (m // 2 + 128) * (k // 2) + 16 * k + 16
+        fixed = 2048 + m * 128 * 2 + 24 * 1024 + 2 * 16 * 136 * (2 + 2 + 4)
+        stages = (232448 - fixed) // stage_bytes
+        smem = fixed + stages * stage_bytes
     else:
-        fixed += 64 * 128 * 2  # BF16 dX bulk return scratch, see backward.cuh
-        fixed += 8 * (1024 if h % 1024 == 0 else 512 if h % 512 == 0 else 256)
-    stages = (232448 - fixed) // stage_bytes
+        # The four dGrad stages share storage with the five-stage BF16
+        # weight-gradient tile. backward.cuh checks the complete allocation.
+        stages, smem = 4, 232448
     code = (
         '#include "fused/impls/backward.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
         f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left}>; }}\n"
     )
-    return _compile(code, device, fixed + stages * stage_bytes, sms, gin=gin), m, k
+    return _compile(code, device, smem, sms, gin=gin), m, k
 
 
 def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=()):
@@ -258,7 +301,7 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
     dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
     partial = gates.new_empty((rows, i // 128))
-    counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128) + int(b.fp4), device=device, dtype=torch.int32)
+    counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128), device=device, dtype=torch.int32)
     dx = dy.new_empty(dy.shape)
     dg = gates.new_empty((len(dy), topk))
     base = b.buffer.data_ptr()
@@ -331,6 +374,7 @@ class ExpertWorkspace:
         *,
         fp4=False,
         compute_sms=None,
+        decode_max_tokens=None,
     ):
         import torch.distributed._symmetric_memory as symm
 
@@ -351,8 +395,14 @@ class ExpertWorkspace:
                 "For smaller grids set WEFTMOE_SM103_DIE_AFFINITY=0 on all ranks before preparing weights."
             )
         layout = self.layout = native().Workspace(
-            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity
+            group.size(), experts, capacity, topk, hidden, intermediate, self.sms, fp4, 0, self.die_affinity,
+            -1 if decode_max_tokens is None else decode_max_tokens,
         )
+        self.decode_plan = DecodePlan(
+            group.size(), topk, experts // group.size(), {m: layout.ring // m for m in FORWARD_TILES},
+            capacity if decode_max_tokens is None else decode_max_tokens, decode_max_tokens is None and layout.full,
+        )
+        self.logical_capacity = capacity
         cap = self.num_max_tokens_per_rank = layout.capacity
         self.forward_tuning = {}
         self.forward_wave_blocks = None
@@ -400,10 +450,13 @@ class ExpertWorkspace:
             return self.forward_wave_blocks
         return self.forward_tuning.get((save, rows), 0)
 
+    def ring_rows(self, save):
+        return self.layout.ring if not save and self.decode_plan.capacity() else self.layout.active_ring
+
     def forward_profile_key(self, save):
         shape = sm103_key(self.sms, self.group.size(), self.num_experts, self.hidden,
                           self.intermediate_hidden, self.num_topk, "nvfp4" if self.fp4 else "bf16")
-        return f"{shape}-ring{self.layout.ring}-save{int(save)}"
+        return f"{shape}-ring{self.ring_rows(save)}-save{int(save)}"
 
     def destroy(self):
         self.handle = self.buffer = self.x = self.x_sf = self.topk_idx = self.topk_weights = None
@@ -412,6 +465,12 @@ class ExpertWorkspace:
 def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0)):
     b = workspace
     rows = y.size(0)
+    if rows > b.logical_capacity:
+        raise ValueError("Submitted more rows than the prepared MoE capacity")
+    # All ranks agree on the dispatch protocol even if they select different
+    # M tiles. Combine is local and can use the actual submitted row count.
+    decode_capacity = 0 if saved else b.decode_plan.capacity(rows)
+    active_ring = b.ring_rows(bool(saved))
     m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
     wave = b.forward_wave(rows, bool(saved))
     local = None
@@ -434,7 +493,8 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         m,
         bool(saved),
         b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
-        min(wave, b.layout.ring // m) if wave else 0, b.die_affinity,
+        min(wave, active_ring // m) if wave else 0, b.die_affinity,
+        decode_capacity, 0 if saved else combine_groups(rows, b.hidden), b.layout.bounded and not decode_capacity, active_ring,
     )
     extra = [0, 0]
     if local:

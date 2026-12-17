@@ -90,24 +90,53 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
             }
         }
     };
-    struct Storage {
+    struct MainTile {
         alignas(1024) Element smem_a[Stages][M / 2 * bytes_k];
         alignas(1024) Element smem_b[Stages][128 * bytes_k];
         uint32_t smem_sfa[Stages][FP4 ? 128 * K / 64 : 1], smem_sfb[Stages][FP4 ? 128 * K / 64 : 1];
         alignas(1024) cutlass::bfloat16_t output[M * 128];
-        Pipes pipe;
         alignas(16) uint8_t transpose[FP4 ? groups * sizeof(ActivationStripe) : return_bytes];
         alignas(128) uint8_t gather_scratch[FP4 ? 24 * 1024 : 8 * (N % 1024 == 0 ? 1024 : N % 512 == 0 ? 512 : 256)];
+    };
+    // After the last dGrad tile, both the dY gather and the dX return
+    // buffers can be recycled for a fifth BF16 operand stage.
+    constexpr int dw_stages = 5;
+    struct WeightTile {
+        alignas(1024) Element smem_a[dw_stages][M / 2 * bytes_k];
+        alignas(1024) Element smem_b[dw_stages][128 * bytes_k];
+        alignas(1024) cutlass::bfloat16_t output[M * 128];
+    };
+    struct WeightPipe {
+        Barrier full_barriers[dw_stages], empty_barriers[dw_stages], gathered;
+    };
+    struct Empty {};
+    struct Storage {
+        union {
+            MainTile main;
+            std::conditional_t<FP4, Empty, WeightTile> dw;
+        };
+        Pipes pipe;
+        std::conditional_t<FP4, Empty, WeightPipe> dw_pipe;
         Barrier gather_barriers[8], returned;
         Barrier task_full[2], task_empty[2];
         sched::TaskInfo tasks[2];
         uint32_t tmem;
     };
+    static_assert(sizeof(Storage) <= 232448);
     extern __shared__ __align__(1024) uint8_t memory[];
     auto &s = *reinterpret_cast<Storage *>(memory);
     const int warp = cutlass::canonical_warp_idx_sync(), lane = ptx::get_lane_idx();
     const int peer = cute::block_rank_in_cluster();
+    auto &tile = s.main;
     s.pipe.init();
+    if constexpr (!FP4) {
+        if (threadIdx.x < dw_stages) {
+            s.dw_pipe.full_barriers[threadIdx.x].init(4);
+            s.dw_pipe.empty_barriers[threadIdx.x].init(1);
+        }
+        if (!threadIdx.x)
+            s.dw_pipe.gathered.init(128);
+    }
 
     if (threadIdx.x < 8)
         s.gather_barriers[threadIdx.x].init(1);
@@ -130,9 +159,9 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     auto *dy_ready = activation_ready + blocks;
     auto *dw_ticket = dy_ready + blocks;
 
-    auto *dyt_ready = FP4 ? dw_ticket + 2 : nullptr;
+    auto *dyt_ready = FP4 ? dw_ticket + 1 : nullptr;
     auto *x_ready = FP4 ? dyt_ready + blocks : nullptr;
-    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + (FP4 ? 4 : 2) * blocks + int(FP4); j += gridDim.x * blockDim.x)
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < 5 + (FP4 ? 4 : 2) * blocks; j += gridDim.x * blockDim.x)
         counters[j] = 0;
     layout::Workspace workspace{};
     workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(io.peers[io.rank]);
@@ -146,24 +175,25 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         if constexpr (FP4) {
             pack_backward_input<N>(
                 reinterpret_cast<void *>(io.dy_peers[io.rank] + io.x_offset), quant.dy_t, io.rows, quant.sdy,
-                s.gather_scratch, quant.dy, [&](int row) { return comm.template dy_source<N>(row); }, s.gather_barriers,
+                tile.gather_scratch, quant.dy, [&](int row) { return comm.template dy_source<N>(row); }, s.gather_barriers,
                 dy_ready, dyt_ready);
-            if (!threadIdx.x)
-                ptx::red_add_rel(dw_ticket + 1, 1u);
             if constexpr (2 * I >= N)
-                prepare_fp4_x<N, 128, 3>(io, quant.x_t, reinterpret_cast<FP4XRow *>(s.gather_scratch), x_ready);
+                prepare_fp4_x<N, 128, 3>(io, quant.x_t, reinterpret_cast<FP4XRow *>(tile.gather_scratch), x_ready);
         } else {
-            comm.template gather_bf16<N>(dy_ready, s.gather_scratch, s.gather_barriers);
+            comm.template gather_bf16<N>(dy_ready, tile.gather_scratch, s.gather_barriers);
+            cutlass::arch::fence_view_async_shared();
+            s.dw_pipe.gathered.arrive();
         }
     } else if constexpr (FP4 && 2 * I < N) {
         if (warp >= epi_warp)
-            prepare_fp4_x<N, epilogue_threads, 4>(io, quant.x_t, reinterpret_cast<FP4XRow *>(s.output), x_ready);
+            prepare_fp4_x<N, epilogue_threads, 4>(io, quant.x_t, reinterpret_cast<FP4XRow *>(tile.output), x_ready);
     }
     ptx::fence_async_global();
 
     layout::Workspace unused{};
     sched::MegaMoEScheduler<M, 128, K, columns.first, N, columns.second, 2 * I, Experts, SMs, 1, 1, columns.domains, false, false, 0>
         scheduler(unused, s.task_full, s.task_empty, s.tasks);
+    bool entered_wgrad = false;
     const int loader = warp - compute_warp;
     auto load = [&](const sched::TaskInfo &task, unsigned &stage, unsigned &phase) {
         const uint32_t expert = task.local_expert_idx;
@@ -185,48 +215,60 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                 wait_ready(dy_ready + r / 128, dy_count);
         if (!fc2 && !dw && loader == 0)
             wait_ready(activation_ready + row / 128, fc2_ready_count);
-        bool all_activation_ready = false, all_dy_ready = false;
-
-        if (dw && loader == int(dw_fc2)) {
-            bool ready = true;
-            for (int k = lane * 128; k < task.shape_k; k += 32 * 128)
-                ready &= ptx::ld_acq(activation_ready + (task.pool_block_idx + k) / 128) >= fc2_ready_count;
-            all_activation_ready = __all_sync(0xffffffff, ready);
-            if (all_activation_ready)
-                ptx::fence_async_global();
+        if (dw) {
+            if (loader == int(dw_fc2))
+                acquire_wgrad_panels(activation_ready, task, fc2_ready_count);
+            else if (dw_fc2)
+                acquire_wgrad_panels(FP4 ? dyt_ready : dy_ready, task, dy_count);
+            else if constexpr (FP4)
+                acquire_wgrad_panels(x_ready, task, dy_count);
         }
-        if constexpr (FP4)
-            if (dw_fc2 && loader == 0) {
-                all_dy_ready = ptx::ld_acq(dw_ticket + 1) == SMs;
-                if (all_dy_ready)
-                    ptx::fence_async_global();
-            }
 
+        if constexpr (!FP4) {
+            if (dw) {
+                if (!entered_wgrad) {
+                    // Both CTA-local producers must finish before TMA overwrites
+                    // their scratch. Neither one waits on the dW loaders.
+                    s.returned.wait(0);
+                    s.dw_pipe.gathered.wait(0);
+                    cutlass::arch::fence_view_async_shared();
+                    stage = phase = 0;
+                    entered_wgrad = true;
+                }
+                for (int k = 0; k < task.shape_k; k += K) {
+                    s.dw_pipe.empty_barriers[stage].wait(phase ^ 1);
+                    if (cute::elect_one_sync()) {
+                        auto *barrier = &s.dw_pipe.full_barriers[stage];
+                        load_wgrad<false, N, I, M, K>(task, s.dw, map, barrier, loader, peer, stage,
+                                                       task.pool_block_idx + k);
+                        const auto bytes = loader ? sizeof(s.dw.smem_b[0]) : sizeof(s.dw.smem_a[0]);
+                        if (!peer)
+                            barrier->arrive_and_expect_tx(2 * bytes);
+                        else
+                            barrier->arrive(0u);
+                    }
+                    __syncwarp();
+                    if (++stage == dw_stages) {
+                        stage = 0;
+                        phase ^= 1;
+                    }
+                }
+                return;
+            }
+        }
         for (int k = 0; k < task.shape_k; k += K) {
-
-            if (k % 128 == 0) {
-                auto block = (task.pool_block_idx + k) / 128;
-                if constexpr (FP4)
-                    if (dw && !dw_fc2 && loader == 1)
-                        wait_ready(x_ready + block, dy_count);
-                if (dw_fc2 && loader == 0 && !all_dy_ready)
-                    wait_ready((FP4 ? dyt_ready : dy_ready) + block, dy_count);
-                if (dw && loader == int(dw_fc2) && !all_activation_ready)
-                    wait_ready(activation_ready + block, fc2_ready_count);
-            }
-
             s.pipe.empty_barriers[stage].wait(phase ^ 1);
             if (cute::elect_one_sync()) {
                 auto *barrier = &s.pipe.full_barriers[stage];
-                if (dw) {
-                    load_wgrad<FP4, N, I, M, K>(task, s, map, barrier, loader, peer, stage,
+                if (FP4 && dw) {
+                    load_wgrad<FP4, N, I, M, K>(task, tile, map, barrier, loader, peer, stage,
                                                 task.pool_block_idx + k);
                 } else if (loader == 0) {
                     const auto start = row + peer * task.get_umma_aligned_valid_m() / 2;
-                    tma::copy<bytes_k, M / 2, FP4 ? K / 2 : 128>(&map.dy, barrier, s.smem_a[stage], FP4 ? k / 2 : k,
+                    tma::copy<bytes_k, M / 2, FP4 ? K / 2 : 128>(&map.dy, barrier, tile.smem_a[stage], FP4 ? k / 2 : k,
                                                                  start, 2);
                     if constexpr (FP4)
-                        tma::copy_nd<128, 1, 0, uint32_t, 3>(&map.sdy, barrier, s.smem_sfa[stage], 2, 0, k / 64,
+                        tma::copy_nd<128, 1, 0, uint32_t, 3>(&map.sdy, barrier, tile.smem_sfa[stage], 2, 0, k / 64,
                                                              row / 128);
                 } else if constexpr (FP4) {
                     const int width = fc2 ? I : N;
@@ -236,9 +278,9 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                     const int local_width = high ? width - left : left;
                     auto *w = high ? (fc2 ? &upper.w2 : &upper.w1) : &map.w;
                     auto *sf = high ? (fc2 ? &upper.sf2 : &upper.sf1) : &map.sw;
-                    tma::copy_nd<bytes_k, 128, K / 2, Element, 3>(w, barrier, s.smem_b[stage], 2, k / 2, col,
+                    tma::copy_nd<bytes_k, 128, K / 2, Element, 3>(w, barrier, tile.smem_b[stage], 2, k / 2, col,
                                                                   expert);
-                    tma::copy_nd<128, 1, 0, uint32_t, 3>(sf, barrier, s.smem_sfb[stage], 2, 0, k / 64,
+                    tma::copy_nd<128, 1, 0, uint32_t, 3>(sf, barrier, tile.smem_sfb[stage], 2, 0, k / 64,
                                                          expert * (local_width / 128) + col / 128);
                 } else {
                     // W2 has two K segments. W1 has four (gate-low,
@@ -247,11 +289,11 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                     const bool high = Affinity && (k / span) % 2;
                     const int local_k = Affinity ? k / (2 * span) * span + k % span : k;
                     auto *w = high ? (fc2 ? &upper.w2 : &upper.w1) : &map.w;
-                    tma::copy_nd<128, K, 128, Element, 3>(w, barrier, s.smem_b[stage], 2, channel, local_k, expert);
+                    tma::copy_nd<128, K, 128, Element, 3>(w, barrier, tile.smem_b[stage], 2, channel, local_k, expert);
                 }
-                const auto bytes = loader == 0 ? sizeof(s.smem_a[0]) : sizeof(s.smem_b[0]);
+                const auto bytes = loader == 0 ? sizeof(tile.smem_a[0]) : sizeof(tile.smem_b[0]);
                 if (!peer)
-                    barrier->arrive_and_expect_tx(2 * (bytes + (FP4 ? sizeof(s.smem_sfa[0]) : 0)));
+                    barrier->arrive_and_expect_tx(2 * (bytes + (FP4 ? sizeof(tile.smem_sfa[0]) : 0)));
                 else
                     barrier->arrive(0u);
             }
@@ -280,13 +322,18 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         const uint32_t epi = warp - epi_warp, group = epi / 4;
         const int first_row = group * (M / groups);
         const int rows = max(0, min(int(task.valid_m) - first_row, M / groups));
-        auto *segment = s.output + first_row * 64;
+        auto *output = tile.output;
+        if constexpr (!FP4) {
+            if (dw)
+                output = s.dw.output;
+        }
+        auto *segment = output + first_row * 64;
         const int local_tid = (epi % 4) * 32 + lane;
         if (!epi)
             ptx::tma_store_wait<0>();
         ptx::sync_aligned(epilogue_threads, 1);
         read_gradient_tile<FP4, M>(
-            s.output, acc, rows, epi % 4, lane,
+            output, acc, rows, epi % 4, lane,
             dw ? (dw_fc2 ? quant.sdy * quant.su : quant.sdab * quant.sx)
                : (task.block_phase == sched::BlockPhase::Linear1 ? quant.sdy * quant.sw2 : quant.sdab * quant.sw1),
             first_row);
@@ -298,7 +345,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
             if (!epi && cute::elect_one_sync()) {
                 auto *desc = dw_fc2 ? &dw2.dx : &dw1.dx;
                 unsigned dest = expert * (dw_fc2 ? N : 2 * I) + task.m_block_idx * M;
-                store_gradient_rows<M>(desc, s.output, channel, dest, task.valid_m);
+                store_gradient_rows<M>(desc, output, channel, dest, task.valid_m);
             }
             return;
         }
@@ -306,7 +353,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         if (task.block_phase == sched::BlockPhase::Linear1) {
             if (channel < I)
                 backward_activation<FP4, M, I>(g, segment, row + first_row, channel, rows, local_tid, quant,
-                                               reinterpret_cast<ActivationStripe *>(s.transpose) +
+                                               reinterpret_cast<ActivationStripe *>(tile.transpose) +
                                                    (FP4 ? group : 0));
             ptx::fence_async_global();
             ptx::sync_aligned(epilogue_threads, 1);
@@ -317,12 +364,12 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         }
 
         if (channel < N) {
-            static_assert(sizeof(s.transpose) >= return_bytes);
+            static_assert(sizeof(tile.transpose) >= return_bytes);
             auto return_chunk = [&](int first, int count) {
                 BackwardComm<Ranks, SMs>::template return_tile_bulk<N, I>(
                     io, g.partial, row + first, channel, count, epi * 32 + lane,
-                    reinterpret_cast<uint4 *>(s.transpose), true, [&](int r, int col) {
-                        return *reinterpret_cast<const uint4 *>(s.output + expert_output_offset<M>(first + r, col));
+                    reinterpret_cast<uint4 *>(tile.transpose), true, [&](int r, int col) {
+                        return *reinterpret_cast<const uint4 *>(tile.output + expert_output_offset<M>(first + r, col));
                     });
             };
             if constexpr (FP4) {
@@ -347,7 +394,7 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
 #endif
     };
     constexpr auto format = FP4 ? ExpertFormat::NVFP4 : ExpertFormat::BF16;
-    run_expert_pipeline<format, M, K, Stages, true>(scheduler, s, s.pipe, load, reserve, epilogue, combine);
+    run_expert_pipeline<format, M, K, Stages, true>(scheduler, s, s.pipe, load, reserve, epilogue, combine, s.returned);
     if (warp == epi_warp)
         ptx::tma_store_wait<0>();
     cute::cluster_sync();

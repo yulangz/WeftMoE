@@ -16,6 +16,13 @@ static constexpr int kMaxCandidateBlockM = 240;
 static constexpr int kMinCandidateBlockM = kCandidateBlockM[0];
 static constexpr int kLCMCandidateBlockM = 1920;
 
+// Each nonempty expert needs one slot. Each additional slot costs M more
+// routes. This bound is tight even if a source repeats an expert in its top-k.
+CUTLASS_HOST_DEVICE constexpr int64_t worst_case_blocks(int64_t routes, int64_t owned, int m) {
+    const auto active = routes < owned ? routes : owned;
+    return active + (routes - active) / m;
+}
+
 // Allow for every source slot plus per-expert tail padding at any supported tile M.
 template <typename T>
 CUTLASS_HOST_DEVICE constexpr T get_num_max_pool_tokens(T num_ranks, T num_max_tokens_per_rank, T num_topk,
