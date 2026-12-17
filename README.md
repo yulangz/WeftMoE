@@ -39,11 +39,13 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 ### Blackwell / SM103
 
 单机 8×B300，EP8，CUDA 13.4，PyTorch 2.13.0+cu130，[WeftMoE `1bf4dfa`](https://github.com/yulangz/WeftMoE/commit/1bf4dfa0237ecc5efbc50bba3a69e153d53034c0)，2026-12-17 实测。
-两张性能表按 **WeftMoE / 对照** 列出单层耗时，越低越好。长度是**每卡** token 数，1K = 1024。每轮取八卡 CUDA Event 耗时的最大值，再取多轮中位数。带 †、‡ 或 § 的数据仅供参考，¶ 表示双方均分段执行。
+两张对比表按 **WeftMoE（离线调优）/ 对照** 列出单层耗时，越低越好。长度是**每卡** token 数，1K = 1024。每轮取八卡 CUDA Event 耗时的最大值，再取多轮中位数。带 †、‡ 或 § 的数据仅供参考，¶ 表示双方均分段执行。
 
 两侧使用相同的合成输入和带热点的固定路由。计时覆盖 dispatch、专家计算和 combine，排除专家权重准备及其量化、router、共享专家、attention 和优化器。
 
-**复现说明**　本次测量使用仓库外的基准脚本。仓库内的 [SGLang decode 脚本](benchmarks/sm100/torchrun_sglang_decode.py) 和 [Megatron 训练后端](benchmarks/megatron_training_backend.py) 无法直接复现表中的 DeepEP 推理和 MXFP8 训练配置。Transformer Engine 量化分片逻辑和 DeepEP H8192 构建补丁也在仓库外。
+**复现说明**　WeftMoE 使用 `1bf4dfa` 的内核，由仓库外的测试脚本分桶并在 Python 层覆盖选型参数。原版运行时不会自动套用这些分桶配置。两张对比表下方另列默认选型的实测耗时。
+
+仓库内的 [SGLang decode 脚本](benchmarks/sm100/torchrun_sglang_decode.py) 和 [Megatron 训练后端](benchmarks/megatron_training_backend.py) 无法直接复现表中的 DeepEP 推理和 MXFP8 训练配置。Transformer Engine 量化分片逻辑和 DeepEP H8192 构建补丁也在仓库外。
 
 | 模型 | 隐藏维度 H | 专家中间维度 I | 路由专家数 | Top-k |
 | --- | ---: | ---: | ---: | ---: |
@@ -53,7 +55,7 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 
 ¹ Qwen3.8-Max 使用 [Qwen3.8-2.4T-A95B 的文本配置](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B/blob/main/config.json)作为代理。所有结果仅代表上述 routed MoE 层。
 
-#### 推理前向（WeftMoE / SGLang + DeepEP）
+#### 推理前向（WeftMoE 调优后 / SGLang + DeepEP）
 
 64、256 使用 CUDA Graph，每个样本连续回放 30 次取单次均值。8K 使用 eager prefill。
 
@@ -69,10 +71,12 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 | GLM-5.3-Flash | FP8 | 223.0 / 218.1 | 263.3 / 281.8‡ | 2.25 / 3.40 |
 | GLM-5.3-Flash | NVFP4 | 112.7 / 179.0 | 129.5 / 267.6‡ | 1.38 / 5.68†‡ |
 
+64 和 256 两列的 WeftMoE 数据在短桶重新调优后单独复测。SGLang 数据和双方的 8K 数据沿用同日早先的测量。两套框架分别运行，未交错计时。
+
 - † SGLang 的 NVFP4 prefill 采用 Low Latency，按 8×1K 执行并拼接输出。WeftMoE 单次执行 8K。
 - ‡ SGLang 在相同输入下重复执行，至少一次输出超出自身参考值的容差（atol 2e−5，rtol 0.025）。
 
-#### 训练前向与反向（WeftMoE / Megatron-Core + DeepEP）
+#### 训练前向与反向（WeftMoE 调优后 / Megatron-Core + DeepEP）
 
 计时从训练前向开始，直到算完输入、路由权重和两组专家权重的梯度。Megatron 复用已量化的专家权重。
 
@@ -92,10 +96,33 @@ B300 上 BF16、NVFP4 和 FP8 的训练前向与 prefill 均使用动态 M 选�
 - § 当 Transformer Engine 的 NVFP4 量化输入达到 2³¹ 个元素时，测试脚本按专家分组拆分量化调用，保留原始专家计算和通信。
 
 <details>
+<summary>WeftMoE 默认选型实测（全部 54 组）</summary>
+
+默认选型保留相同输入、路由、工作区、双 die 亲和和 `batch_invariant`，使用运行时启发式，不加载调优配置。24 组的选型有变化，在同一进程内交替测量默认配置和调优配置。其余 30 组选型相同，复用同一份样本。
+
+| 模型 | 精度 | 推理 64 (µs) | 推理 256 (µs) | 推理 8K (ms) | 训练 8K (ms) | 训练 64K (ms) | 训练 256K (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B | BF16 | 61.9 | 74.7 | 1.14 | 3.30 | 26.5 | 82.2 |
+| Qwen4-35B | FP8 | 85.7 | 114.8 | 1.62 | 3.88 | 29.4 | 91.0 |
+| Qwen4-35B | NVFP4 | 41.6 | 63.0 | 1.00 | 3.12 | 25.2 | 74.5 |
+| Qwen3.8-Max¹ | BF16 | 944.8 | 1150.4 | 7.66 | 25.42 | 237.0 | 820.5¶ |
+| Qwen3.8-Max¹ | FP8 | 695.0 | 967.8 | 6.08 | 20.02 | 177.1 | 608.7¶ |
+| Qwen3.8-Max¹ | NVFP4 | 295.1 | 360.2 | 3.72 | 16.20 | 131.1 | 454.8¶ |
+| GLM-5.3-Flash | BF16 | 294.9 | 330.3 | 2.52 | 9.09 | 91.7 | 305.1 |
+| GLM-5.3-Flash | FP8 | 236.9 | 276.1 | 2.25 | 7.95 | 69.9 | 236.3 |
+| GLM-5.3-Flash | NVFP4 | 110.9 | 129.5 | 1.44 | 6.53 | 54.7 | 181.0 |
+
+¶ Qwen3.8-Max 每卡 256K 采用与训练对比表相同的 4×64K 分段方式，计入 BF16 权重梯度累加。
+
+</details>
+
+<details>
 <summary>测试配置与采样方法</summary>
 
 - 宿主机驱动为 580.105.08。基准环境通过 CUDA 13.4 的 `compat` 目录加载 `libcuda.so.615.71.10`，`cuDriverGetVersion` 返回 13040。NCCL 2.29.7，Triton 3.7.1。
-- WeftMoE 开启[双 die 亲和](docs/blackwell.md#b300-双-die-亲和)与 `batch_invariant`。按每卡 token 数离线调优。≤512 用 256 调优，513 至 32K 用 16K 调优，超过 32K 用 64K 调优。推理工作区按 prefill 最大 8K、decode 最大 256 配置。
+- WeftMoE 开启[双 die 亲和](docs/blackwell.md#b300-双-die-亲和)与 `batch_invariant`。推理工作区按 prefill 最大 8K、decode 最大 256 配置。
+- **脚本分桶**　每卡 ≤512 token 使用 256 的调优结果，513 至 32K 使用 16K 的结果，超过 32K 使用 64K 的结果。脚本按实际长度执行，覆盖 BF16 和 NVFP4 的前向 M、FP8 的前向 M/K 及训练反向 K 和流水级数。
+- **原版运行时**　BF16 和 NVFP4 的前向 M 由 `tile_m()` 选择，窗口配置不控制 M/K。FP8 推理使用动态 M 和 K128。[FP8 训练配置](docs/blackwell.md#batch-invariance-与-autotune)按本卡精确 token 数匹配，未命中时使用动态 M 和默认流水。
 - 短桶推理的 M×K 按 BF16、FP8、NVFP4 排列。35B 为 128×64、64×256、64×256，Max 为 192×64、192×128、128×256，GLM 为 128×64、192×128、128×256。
 - SGLang 0.5.20 的 BF16 和 FP8 使用 DeepGEMM `2.3.0+d30fc36`，NVFP4 使用 FlashInfer 0.6.18 的 CuTe DSL 后端（预编译缓存 `0.6.18+cu130`）。decode 使用 DeepEP Low Latency，BF16 和 FP8 的 prefill 使用 Normal。
 - Megatron-Core 0.19.0 使用 TP1、Flex dispatcher、Transformer Engine 2.20.2 GroupedMLP 和 `moe_act` 重算，关闭梯度累加融合。FP8 训练中 WeftMoE 使用 blockwise FP8，Megatron 使用 MXFP8。NVFP4 使用各自的量化配方，WeftMoE 训练使用默认张量尺度，未做模型精度对比。
