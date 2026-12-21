@@ -21,20 +21,39 @@ def _extension():
 
 
 def _training_symm_backend():
-    # All Ray workers can see a different physical GPU as cuda:0. Select
-    # NCCL before the first allocation, preserving non-default backends.
-    requested = os.environ.get("WEFTMOE_SYMM_BACKEND")
-    if not requested and torch.cuda.device_count() != 1:
+    # Ray workers can each see a different physical GPU as cuda:0. Only
+    # negotiate here. Changing the process-wide backend must wait for EP.
+    requested = os.environ.get("WEFTMOE_SYMM_BACKEND", "").strip().upper()
+    if requested:
+        if requested not in ("CUDA", "NCCL", "NVSHMEM"):
+            raise ValueError("WEFTMOE_SYMM_BACKEND must be CUDA, NCCL or NVSHMEM")
+        return requested
+    if torch.cuda.device_count() != 1:
         return None
     from torch.distributed import _symmetric_memory as symm
 
     current = symm.get_backend("cuda")
-    if not requested and current not in (None, "CUDA"):
-        return current
-    backend = requested or "NCCL"
-    if backend != current:
-        symm.set_backend(backend)
-    return backend
+    return "NCCL" if current in (None, "CUDA") else current
+
+
+def _apply_training_symm_backend(backend, group, world):
+    if backend is None:
+        return
+    # Some ranks may already have the desired backend. Everyone must learn
+    # about a failed switch before any rank starts a symmetric allocation.
+    error = None
+    try:
+        from torch.distributed import _symmetric_memory as symm
+
+        if symm.get_backend("cuda") != backend:
+            symm.set_backend(backend)
+    except Exception as exc:
+        error = str(exc)
+    errors = [None] * world
+    dist.all_gather_object(errors, error, group=group)
+    for message in errors:
+        if message is not None:
+            raise ValueError(f"Blackwell preparation failed: {message}")
 
 
 class TensorRuntime:
@@ -174,6 +193,7 @@ class TensorRuntime:
                 args = (group, experts, top_k, hidden, intermediate, max_tokens,
                         self.stream, training, max_saved, die_affinity)
                 if self.nodes == 1:
+                    _apply_training_symm_backend(symm_backend, group, self.world)
                     self.native = BlockFP8Runtime(*args, decode_max_tokens=self.decode_max_tokens)
                 else:
                     from .blackwell_fp8_gin import MultiNodeFP8Runtime
@@ -205,6 +225,7 @@ class TensorRuntime:
                 from .blackwell import BlackwellRuntime
                 from .nvfp4 import NVFP4Runtime
                 backend = NVFP4Runtime if nvfp4 else BlackwellRuntime
+                _apply_training_symm_backend(symm_backend, group, self.world)
                 self.native = backend(*args, decode_max_tokens=self.decode_max_tokens)
             elif max_tokens >= 4096:
                 from .blackwell_pipeline import PipelinedMultiNodeRuntime

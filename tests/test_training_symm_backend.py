@@ -24,21 +24,25 @@ def prepare(monkeypatch):
     monkeypatch.setattr(blackwell_multinode, "MultiNodeRuntime", Mock())
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
 
-    def run(*, training=True, visible=1, world=8, nodes=1, mismatch=False):
+    def run(*, training=True, visible=1, world=8, nodes=1, mismatch=False, peer_error=None, precision="bf16"):
         def gather(out, obj, group):
-            if isinstance(obj, str):
+            if isinstance(obj, str) and obj == "mock-host":
                 out[:] = [f"host-{rank * nodes // world}" for rank in range(world)]
                 return
             out[:] = [obj] * world
-            if mismatch:
+            if not isinstance(obj, tuple):
+                if peer_error:
+                    out[-1] = peer_error
+            elif mismatch:
                 request, error, reason = obj
                 out[-1] = (dict(request, symm_backend="CUDA"), error, reason)
 
+        monkeypatch.setattr("socket.gethostname", lambda: "mock-host")
         monkeypatch.setattr(torch.cuda, "device_count", lambda: visible)
         monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: world)
         monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
         return TensorRuntime(group=object(), stream=object(), experts=16, top_k=4, hidden=2048,
-                             intermediate=512, max_tokens=64, max_rows=256, training=training)
+                             intermediate=512, max_tokens=64, max_rows=256, training=training, precision=precision)
 
     return run
 
@@ -77,9 +81,31 @@ def test_backend_agreement_before_allocation(monkeypatch, prepare):
 
     monkeypatch.setattr(symm, "get_backend", lambda device: "CUDA")
     monkeypatch.setattr(symm, "set_backend", Mock(side_effect=RuntimeError("backend in use")))
+    with pytest.raises(ValueError, match="incompatible WeftMoE"):
+        prepare(mismatch=True)
+    symm.set_backend.assert_not_called()
     with pytest.raises(ValueError, match="Blackwell preparation failed: backend in use"):
         prepare()
     monkeypatch.setattr(symm, "get_backend", lambda device: "NCCL")
-    with pytest.raises(ValueError, match="incompatible WeftMoE"):
-        prepare(mismatch=True)
+    with pytest.raises(ValueError, match="peer failed"):
+        prepare(peer_error="peer failed")
+    symm.set_backend.assert_called_once_with("NCCL")
     blackwell.BlackwellRuntime.assert_not_called()
+
+
+def test_normalized_backend_and_invalid_request(monkeypatch, prepare):
+    from weftmoe import blackwell_fp8
+
+    monkeypatch.setattr(blackwell_fp8, "BlockFP8Runtime", Mock())
+    monkeypatch.setattr(symm, "get_backend", lambda device: "NCCL")
+    monkeypatch.setattr(symm, "set_backend", Mock())
+    monkeypatch.setenv("WEFTMOE_SYMM_BACKEND", "  ncCl ")
+    prepare(visible=8)
+    monkeypatch.setenv("WEFTMOE_SYMM_BACKEND", "other")
+    with pytest.raises(ValueError, match="WEFTMOE_SYMM_BACKEND"):
+        prepare(precision="fp8")
+    blackwell_fp8.BlockFP8Runtime.assert_not_called()
+    symm.set_backend.assert_not_called()
+    monkeypatch.setenv("WEFTMOE_SYMM_BACKEND", " nvshmem ")
+    prepare(precision="fp8")
+    symm.set_backend.assert_called_once_with("NVSHMEM")
