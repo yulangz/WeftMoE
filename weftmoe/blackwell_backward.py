@@ -108,8 +108,9 @@ def gradients(runtime, tape, dy, *, main_grads=None, overwrite=False):
         raise ValueError("Backward requires BF16 dY matching the forward output")
     from .blackwell_cutlass import fused_backward
 
+    transfer = tape.transfer if main_grads is not None else None
     result = fused_backward(runtime, w1, w2, x, ab, gates, origins, ends, dy=dy, routes=routes, placement=tape.placement,
-                            remote_dw=tape.transfer._mailboxes if tape.transfer is not None else None,
+                            remote_dw=transfer._mailboxes if transfer is not None else None,
                             main_grads=main_grads, overwrite=overwrite)
     tape.state = None
     runtime.tapes.discard(tape)

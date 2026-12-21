@@ -19,7 +19,9 @@ def _fp8_fc1(a, b, sa, sb, out, experts, panels, hidden, intermediate, sms, tile
 #include "fused/impls/block_fp8.cuh"
 using namespace weftmoe::sm100;
 using namespace weftmoe::sm100::block_fp8;
-using Tile = Storage<NUM_M, false>;
+using Shared = Storage<NUM_M, false>;
+using Tile = Shared::Tile;
+static_assert(sizeof(Shared) <= 229376);
 constexpr int accumulators = NUM_M == 256 ? 1 : 2;
 constexpr int stages = Tile::stages;
 struct BenchSchedule {
@@ -42,22 +44,21 @@ struct BenchSchedule {
         return true;
     }
 };
-extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const __grid_constant__ Maps maps) {
+// Match Kernel.block_fp8's by-value launch ABI even for this FC1-only probe.
+extern "C" __global__ __launch_bounds__(512, 1) void fc1(
+        Args a, Sizes z, const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail,
+        const __grid_constant__ GradientTargets<0> targets, const uintptr_t *remote_dw,
+        const int32_t *placement, const uint32_t local) {
     extern __shared__ __align__(1024) unsigned char buf[];
-    auto &s = *reinterpret_cast<Tile *>(buf);
+    auto &shared = *reinterpret_cast<Shared *>(buf);
+    auto &s = shared.main;
+    auto &pipe = shared.pipe;
     unsigned tid = threadIdx.x, warp = tid / 32;
-    if (tid < stages) {
-        s.full_barriers[tid].init(4);
-        s.empty_barriers[tid].init(1);
-    }
-    if (tid < 2) {
-        s.tmem_full_barriers[tid].init(1);
-        s.tmem_empty_barriers[tid].init(512);
-    }
+    pipe.init(tid, Tile::k_tiles);
     cutlass::arch::fence_barrier_init();
     cute::cluster_sync();
     if (warp == 8)
-        cute::TMEM::Allocator2Sm().allocate(512, &s.tmem);
+        cute::TMEM::Allocator2Sm().allocate(512, &shared.tmem);
     cute::cluster_sync();
     BenchSchedule sched;
     BenchSchedule::task_info_t t;
@@ -65,8 +66,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
         unsigned stage = 0, phase = 0;
         while (sched.get_next_task(t))
             for (int k = 0; k < NUM_H / 128; ++k) {
-                s.empty_barriers[stage].wait(phase ^ 1);
-                load<false, NUM_H, NUM_I>(s, maps, a, t, k, stage, warp == 5, t.pool_block_idx * NUM_M,
+                pipe.empty_barriers[stage].wait(phase ^ 1);
+                load<false, NUM_H, NUM_I>(s, pipe, maps, a, t, k, stage, warp == 5, t.pool_block_idx * NUM_M,
                                           t.pool_block_idx);
                 __syncwarp();
                 if (++stage == stages) {
@@ -75,17 +76,17 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
                 }
             }
     } else if (warp == 6 && !side()) {
-        expert_gemm<ExpertFormat::BlockFP8, NUM_M, 128, stages>(sched, s, s);
+        expert_gemm<ExpertFormat::BlockFP8, NUM_M, 128, stages>(sched, s, pipe);
     } else if (warp >= 8) {
         unsigned iter = 0;
         while (sched.get_next_task(t)) {
             unsigned acc = iter % accumulators;
-            s.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
+            pipe.tmem_full_barriers[acc].wait((iter++ / accumulators) & 1);
             ptx::tcgen05_after_thread_sync();
             read_gradient_tile<false, NUM_M>(s.output, acc, NUM_M / 2, warp % 4, tid % 32, 1.f,
                                              (warp - 8) / 4 * (NUM_M / 2));
             ptx::tcgen05_before_thread_sync();
-            s.tmem_empty_barriers[acc].arrive(0u);
+            pipe.tmem_empty_barriers[acc].arrive(0u);
             ptx::sync_aligned(256, 1);
             for (int j = tid - 256; j < NUM_M * 16; j += 256) {
                 int r = j / 16, c = j % 16 * 8;
@@ -99,7 +100,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
     }
     cute::cluster_sync();
     if (warp == 8)
-        cute::TMEM::Allocator2Sm().free(s.tmem, 512);
+        cute::TMEM::Allocator2Sm().free(shared.tmem, 512);
 }
 """
     for key, value in zip(("NUM_E", "NUM_P", "NUM_H", "NUM_I", "NUM_M"),
@@ -112,7 +113,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void fc1(Args a, Sizes z, const 
 
     def run():
         kernel.block_fp8(ptrs, [0] * 10 + [tile_m, len(a) // tile_m, 0, 0, 0], hidden, intermediate, experts, len(a), False,
-                         torch.cuda.current_stream(a.device).cuda_stream, [])
+                         torch.cuda.current_stream(a.device).cuda_stream, [], [0], 0, 0, [])
         return out
     return run
 

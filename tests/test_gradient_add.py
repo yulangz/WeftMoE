@@ -12,6 +12,22 @@ def pack(views, overwrite=False):
     return destinations(views, 2, 32, 8, torch.device("cpu"), overwrite)
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_eplb_mailboxes_only_for_direct_dw(monkeypatch, direct):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from weftmoe import blackwell_backward, blackwell_cutlass
+
+    x = torch.zeros(1, 32, dtype=torch.bfloat16)
+    transfer = SimpleNamespace(_mailboxes=object())
+    tape = blackwell_backward.Tape(x, (x,) * 8, placement=object(), transfer=transfer)
+    kernel = Mock()
+    monkeypatch.setattr(blackwell_cutlass, "fused_backward", kernel)
+    blackwell_backward.gradients(SimpleNamespace(tapes={tape}), tape, x, main_grads=slots() if direct else None)
+    assert kernel.call_args.kwargs["placement"] is tape.placement
+    assert kernel.call_args.kwargs["remote_dw"] is (transfer._mailboxes if direct else None)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_target_order_and_guards(dtype):
     views = slots(dtype)

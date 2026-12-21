@@ -206,6 +206,7 @@ struct Kernel {
     CUmodule module;
     CUfunction fn;
     int smem, sms;
+    mutable std::vector<size_t> parameter_bytes;
     Kernel(const std::string &path, int smem, int sms, int device)
         : context(device), smem(smem), sms(sms) {
         ScopedContext guard(context.value);
@@ -253,6 +254,19 @@ struct Kernel {
         result["dynamic_smem_bytes"] = smem;
         result["grid_ctas"] = sms;
         return result;
+    }
+
+    // CUDA copies by-value arguments using the cubin's sizes. Never let a
+    // mismatched specialization read past a scalar or a gradient address list.
+    // Python holds the GIL while a specialization caches its sizes on first use.
+    void check_parameter(size_t index, size_t bytes) const {
+        if (index >= parameter_bytes.size())
+            parameter_bytes.resize(index + 1);
+        if (!parameter_bytes[index]) {
+            size_t offset;
+            check(cuFuncGetParamInfo(fn, index, &offset, &parameter_bytes[index]));
+        }
+        WEFT_HOST_ASSERT(parameter_bytes[index] == bytes);
     }
 
     void run(const Workspace &b, const std::vector<int64_t> &peers, int rank, int rows, int m, int k, int store_m,
@@ -316,7 +330,7 @@ struct Kernel {
         args.push_back(&checkpoint);
         if (shared.empty()) {
             args.push_back(&rows);  // unused scalar in the routed-only specialization
-            return launch(args, stream);
+            return launch(args, stream, sizeof(rows));
         }
         const bool tp8 = shared.size() == 8;
         if (tp8) {
@@ -339,7 +353,7 @@ struct Kernel {
             tensor_map(shared[1], bf, {j, h, 1}, {j * 2, h * j * 2}, {64, 128, 1}, 128),
             (uint16_t*)shared[3], (void*)shared[4], (uint64_t*)shared[5]};
         args.push_back(&local);
-        launch(args, stream);
+        launch(args, stream, sizeof(local));
     }
 
     struct Maps {
@@ -438,11 +452,14 @@ struct Kernel {
                   const std::array<float, 6> &scales, const std::array<Ptr, 4> &high, const std::array<int, 2> &left,
                   Ptr domains, const std::vector<WindowWords> &windows, std::vector<Ptr> targets) const {
         ScopedContext guard(context.value);
+        const auto placement = io_args[18], remote_dw = io_args[19];
+        WEFT_HOST_ASSERT(!placement || (windows.empty() && !(placement % alignof(int32_t))));
         if (targets.size() == 1) {
-            WEFT_HOST_ASSERT(grad1[4] && grad2[4]);
+            WEFT_HOST_ASSERT(!remote_dw && grad1[4] && grad2[4]);
         } else {
             WEFT_HOST_ASSERT(windows.empty() && !grad1[4] && !grad2[4]);
-            WEFT_HOST_ASSERT(targets.size() == 1 + 2 * experts);
+            WEFT_HOST_ASSERT(experts > 0 && targets.size() == 1 + 2 * size_t(experts) && targets[0] <= 1);
+            WEFT_HOST_ASSERT(!remote_dw || !(remote_dw % alignof(Ptr)));
             for (size_t j = 1; j < targets.size(); ++j)
                 WEFT_HOST_ASSERT(targets[j] && !(targets[j] % 16));
         }
@@ -464,7 +481,7 @@ struct Kernel {
         auto dw1 = wgrad_maps(fp4, rows, experts, 2 * i, h, m, k, grad1);
         auto rail = backward_rail(windows);
         std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains, &rail, targets.data()};
-        launch(args, stream);
+        launch(args, stream, targets.size() * sizeof(Ptr));
     }
 
     void block_fp8(const std::array<Ptr, 37> &pointers, const std::array<int64_t, 15> &sizes, int h, int i, int e,
@@ -487,7 +504,7 @@ struct Kernel {
         const bool direct = targets.size() != 1;
         if (direct) {
             WEFT_HOST_ASSERT(back && windows.empty() && !p.dw1 && !p.dw2);
-            WEFT_HOST_ASSERT(e > 0 && targets.size() == 1 + 2 * e && targets[0] <= 1);
+            WEFT_HOST_ASSERT(e > 0 && targets.size() == 1 + 2 * size_t(e) && targets[0] <= 1);
             WEFT_HOST_ASSERT(!remote_dw || (!z.dw_float && !(remote_dw % alignof(Ptr))));
             for (size_t j = 1; j < targets.size(); ++j)
                 WEFT_HOST_ASSERT(targets[j] && !(targets[j] % 16));
@@ -546,9 +563,10 @@ struct Kernel {
         auto rail = backward_rail(windows);
         std::vector<void *> args{&p, const_cast<int64_t *>(sizes.data()), &maps, &rail, targets.data(), &remote_dw,
                                  &placement};
+        check_parameter(4, targets.size() * sizeof(Ptr));
         if (shared.empty()) {
             args.push_back(&rows);
-            return launch(args, stream);
+            return launch(args, stream, sizeof(rows));
         }
         const bool tp8 = shared.size() == 8;
         WEFT_HOST_ASSERT(!back && windows.empty() && z.local_return && (tp8 || shared.size() == 7));
@@ -569,10 +587,11 @@ struct Kernel {
             tensor_map(shared[1], bf, {inner, hidden, 1}, {inner*2, hidden*inner*2}, {64, 128, 1}, 128),
             (uint16_t*)shared[3], (uint16_t*)shared[2], (uint16_t*)shared[4], (uint64_t*)shared[5]};
         args.push_back(&local);
-        launch(args, stream);
+        launch(args, stream, sizeof(local));
     }
 
-    void launch(std::vector<void *> &args, Ptr stream) const {
+    void launch(std::vector<void *> &args, Ptr stream, size_t last_bytes) const {
+        check_parameter(args.size() - 1, last_bytes);
         CUlaunchAttribute attrs[1]{};
         attrs[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
         attrs[0].value.clusterDim = {2, 1, 1};
