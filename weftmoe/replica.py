@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 from . import _eplb_kernels as kernels
-from .eplb import peek_replay
+from .eplb import _stale_prefetch, peek_replay
 
 
 @dataclass(eq=False)
@@ -146,12 +146,15 @@ class HotReplica:
 
     def split(self, layer, routes, params, retain):
         self._check()
-        if layer not in self.pending:
+        prefetched = layer in self.pending
+        if not prefetched:
             self._issue(layer, routes, "live")
         t = self.pending.pop(layer)
-        if t.version != self.adapter.weight_version or t.key != self.adapter._resident_key(params):
-            raise RuntimeError("Expert publication changed after replica planning")
         self.caller.wait_event(t.ready)
+        if prefetched and _stale_prefetch(self, t, params):
+            t.state = "stale"
+            t.pair = ()
+            raise RuntimeError("Expert publication changed after replica planning")
         for p in t.pair:
             p.record_stream(self.caller)
         t.state = "consumed" if retain else "transient"

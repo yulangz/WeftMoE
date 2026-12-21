@@ -6,6 +6,7 @@ except local queries. Call them in the same order on each participant.
 """
 
 from dataclasses import dataclass
+from math import gcd
 import weakref
 
 import torch
@@ -13,6 +14,23 @@ import torch.distributed as dist
 
 from . import _eplb_kernels as kernels
 from .blackwell_locality import LocalRows
+
+
+def _stale_prefetch(controller, ticket, parameters):
+    # Only the local rank can compare storage addresses and tensor versions.
+    # Agree on the result before any peer launches the next collective kernel.
+    adapter = controller.adapter
+    stale = ticket.version != adapter.weight_version
+    try:
+        if ticket.key:
+            stale |= ticket.key != adapter._resident_key(parameters)
+        else:
+            adapter._check_master_order(ticket.layer, parameters)
+    except RuntimeError:
+        stale = True
+    flag = torch.full((), int(stale), dtype=torch.int32, device=controller.device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=controller.group)
+    return bool(flag.item())
 
 
 def peek_replay(layer):
@@ -154,8 +172,10 @@ class ExpertBalancer:
             kernels.exchange[grid](*tensors[:4], *args, unit, push, 4096)
             if packed:
                 scales = self.unit // 512  # Two 16-bit words per 32x32 block.
-                kernels.exchange[(3 * scales // 128, self.max_swaps)](
-                    *tensors[4:], None, None, *args, scales, push, 128, 3 * unit * self.max_swaps)
+                # One CTA must not straddle the w1/w2 split or a mailbox end.
+                block = gcd(scales, 128)
+                kernels.exchange[(3 * scales // block, self.max_swaps)](
+                    *tensors[4:], None, None, *args, scales, push, block, 3 * unit * self.max_swaps)
 
         if forward and ticket.sending is not None:
             ticket.sending.record()
@@ -258,15 +278,15 @@ class ExpertBalancer:
 
     def consume(self, layer, routes, retain, parameters):
         self._caller()
-        if layer not in self.pending:
+        # External and replay prefetch are collective. Live planning and
+        # consumption are consecutive, with no intervening publication.
+        prefetched = layer in self.pending
+        if not prefetched:
             self._prefetch(layer, routes, "live", parameters)
-        else:
-            self.adapter._check_master_order(layer, parameters)
         self._flush()
         ticket = self.pending.pop(layer)
         self.caller.wait_event(ticket.ready)
-        if (ticket.version != self.adapter.weight_version or
-                (ticket.key and ticket.key != self.adapter._resident_key(parameters))):
+        if prefetched and _stale_prefetch(self, ticket, parameters):
             ticket.state = "stale"
             ticket.weights = ()
             raise RuntimeError("Expert publication changed during prefetch")

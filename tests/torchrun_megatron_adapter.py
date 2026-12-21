@@ -380,6 +380,11 @@ def main():
             assert not any(p.grad_added_to_main_grad for p in routed)
         if test_eplb:
             adapter.eplb.set_mode("live")
+            # Force one non-identity placement even if the actual router
+            # happens to balance its load. The remaining layers use live ids.
+            hint = torch.full((8, top_k), -1, device=x.device, dtype=torch.int32)
+            hint[:, 0] = torch.arange(8, device=x.device) % 2
+            transfer = adapter.eplb.prefetch_experts(model[0], hint)
         actual = run(x)
         if adapter.fp8:
             if torch.cuda.get_device_capability() == (10, 3):
@@ -394,6 +399,7 @@ def main():
         backward(actual, dy)
         if test_eplb:
             assert adapter.path_counts["exchange_live"] and not adapter.eplb.live
+            assert transfer.state in ("consumed", "returned") and (transfer.moved >= 0).any()
             adapter.before_optimizer_step()
         if expected_fp8 is not None:
             for layer, tensors in expected_fp8.items():

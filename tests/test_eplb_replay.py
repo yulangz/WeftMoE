@@ -1,6 +1,7 @@
 """The prefetcher observes MCore routing state without consuming the FIFO."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -61,7 +62,6 @@ def test_binding_rejects_same_shape_swaps():
 
 
 def test_explicit_eplb_lifetime(monkeypatch):
-    from unittest.mock import Mock
     from weftmoe import eplb
     from weftmoe.megatron import MegatronAdapter
 
@@ -88,3 +88,43 @@ def test_explicit_eplb_lifetime(monkeypatch):
     manager.disable_eplb()
     control.close.assert_called_once()
     assert manager.eplb is None and manager._suspended_eplb is None
+
+
+@pytest.mark.parametrize("replica", [False, True])
+@pytest.mark.parametrize("stale", ["local", "peer", "version", "binding"])
+def test_stale_prefetch_is_collective(monkeypatch, replica, stale):
+    from weftmoe.eplb import ExpertBalancer
+    from weftmoe.megatron import MegatronAdapter
+    from weftmoe.replica import HotReplica
+
+    layer, group = object(), object()
+    ctrl = object.__new__(HotReplica if replica else ExpertBalancer)
+    ctrl._check = ctrl._caller = ctrl._flush = Mock()
+    ctrl.caller, ctrl.group, ctrl.device = Mock(), group, torch.device("cpu")
+    ctrl.adapter = SimpleNamespace(weight_version=0, _resident_key=MegatronAdapter._resident_key)
+    params = [torch.ones(2)]
+    ticket = SimpleNamespace(version=0, layer=layer, key=ctrl.adapter._resident_key(params),
+                             ready=object(), weights=(1,), pair=(1,), state="pending")
+    ctrl.pending = {layer: ticket}
+    if stale == "local":
+        params[0].zero_()
+    elif stale == "version":
+        ctrl.adapter.weight_version += 1
+    elif stale == "binding":
+        ticket.key = ()
+        ctrl.adapter._check_master_order = Mock(side_effect=RuntimeError("wrong order"))
+
+    def reduce(flag, *, op, group):
+        assert op == torch.distributed.ReduceOp.MAX and group is ctrl.group
+        assert flag.item() == int(stale != "peer")
+        flag.fill_(1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    with pytest.raises(RuntimeError, match="Expert publication changed"):
+        if replica:
+            ctrl.split(layer, None, params, False)
+        else:
+            ctrl.consume(layer, None, False, params)
+    ctrl.caller.wait_event.assert_called_once_with(ticket.ready)
+    assert not ctrl.pending and ticket.state == "stale"
+    assert not (ticket.pair if replica else ticket.weights)
