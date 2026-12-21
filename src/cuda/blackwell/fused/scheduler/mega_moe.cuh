@@ -114,6 +114,13 @@ CUTLASS_HOST_DEVICE constexpr InterleavedTile interleaved_tile(uint32_t ticket, 
     return col < A ? InterleavedTile{true, i + lead, col} : InterleavedTile{false, i, col - A};
 }
 
+// The last producer precedes the final L+1 blocks of FC2 tickets. The
+// interleaved stream is used only when blocks > ring > lead.
+template <uint32_t A, uint32_t B>
+CUTLASS_HOST_DEVICE constexpr uint32_t interleaved_drain(uint32_t blocks, uint32_t lead) {
+    return blocks * A + (blocks - lead - 1) * B;
+}
+
 enum class BlockPhase : uint32_t {
     None = 0,
     Linear1 = 1,
@@ -253,7 +260,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumExpertsPerRank,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster, uint32_t kForwardWaveBlocks,
-          bool kBounded = false, uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
+          bool kBounded = false, bool kGuardSteals = false,
+          uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
           uint32_t kNumL1Clusters = kNumL1BlockNs / 2,
@@ -473,12 +481,13 @@ struct MegaMoEScheduler {
 
     template <uint32_t kNumClusters>
     CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* counters, uint32_t blocks,
-                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx) const {
+                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx,
+                                          uint32_t steal_begin = 0) const {
         constexpr uint32_t width = kNumClusters / kNumLocalityDomains;
         const uint32_t count = blocks * width;
         DomainTicket tile;
         if (!claim_domain_tile<kNumLocalityDomains>(counters, sm_locality_domain_idx, count,
-                kNumLocalityDomains == 2 ? count : 0, kNumSMs / 2, tile))
+                kNumLocalityDomains == 2 ? count : 0, kNumSMs / 2, tile, steal_begin))
             return false;
         m_block_idx = tile.index / width;
         n_cluster_idx = tile.domain * width + tile.index % width;
@@ -491,8 +500,12 @@ struct MegaMoEScheduler {
         // before FC2(i) has a lower ticket. Even R=1 is a valid schedule.
         constexpr uint32_t waves = math::constexpr_ceil_div(4u * (kNumSMs / 2), cute::min(kNumL1Clusters, kNumL2Clusters));
         constexpr uint32_t lead = cute::min(kNumRingBlocks / 2, waves);
+        // A cluster can have two outstanding tasks. Stealing a remote FC1
+        // behind a local FC2 that waits for it creates a cycle. Only steal
+        // from the FC2-only suffix, after both domains have claimed all FC1s.
+        const uint32_t steal_begin = kGuardSteals ? interleaved_drain<a, b>(num_total_m_blocks, lead) : 0;
         uint32_t ticket, domain;
-        if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain))
+        if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain, steal_begin))
             return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
         const auto tile = interleaved_tile<a, b>(ticket, num_total_m_blocks, lead);
         if (tile.first)

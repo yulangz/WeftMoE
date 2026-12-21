@@ -15,7 +15,7 @@ struct DomainTicket {
 template <int Domains>
 CUTLASS_DEVICE bool claim_domain_tile(const uint32_t* counters, uint32_t home,
                                      uint32_t left, uint32_t right, uint32_t clusters,
-                                     DomainTicket& tile) {
+                                     DomainTicket& tile, uint32_t steal_begin = 0) {
     // Small phases must stay on their home die. Larger ones can steal once
     // the local queue has no unclaimed tiles, including tiles still in flight.
     constexpr uint32_t min_steal_waves = 2;
@@ -23,6 +23,9 @@ CUTLASS_DEVICE bool claim_domain_tile(const uint32_t* counters, uint32_t home,
     for (int attempt = 0; attempt < Domains; ++attempt) {
         if (attempt && left + right < min_steal_waves * clusters) break;
         const uint32_t domain = home ^ attempt;
+        // All lanes must agree before electing the lane that claims a ticket.
+        if (attempt && steal_begin && ptx::exchange(ptx::ld_volatile(counters + domain), 0) < steal_begin)
+            break;
         uint32_t index = 0;
         if (cute::elect_one_sync()) index = ptx::atomic_add(counters + domain, 1u);
         index = ptx::exchange(index, 0);

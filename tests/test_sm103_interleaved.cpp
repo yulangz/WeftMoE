@@ -7,10 +7,18 @@
 
 template <uint32_t A, uint32_t B>
 void check(uint32_t blocks, uint32_t ring, uint32_t lead) {
+    const auto drain = weftmoe::sm100::sched::interleaved_drain<A, B>(blocks, lead);
     std::vector<uint32_t> first(blocks), second(blocks);
     for (uint32_t t = 0; t < (A + B) * blocks; ++t) {
         auto [fc1, m, n] = weftmoe::sm100::sched::interleaved_tile<A, B>(t, blocks, lead);
         assert(m < blocks);
+        if (t + 1 == drain) assert(fc1 && m == blocks - 1 && n == A - 1);
+        if (t >= drain) {
+            // A cluster can already be waiting on the final local FC2.
+            // A stolen task must neither produce its inputs nor release a
+            // slot needed by a producer for that block.
+            assert(!fc1 && m + ring >= blocks);
+        }
         if (fc1) {
             assert(m < ring || second[m - ring] == B);
             assert(n < A && first[m]++ == n);
@@ -24,6 +32,13 @@ void check(uint32_t blocks, uint32_t ring, uint32_t lead) {
 }
 
 int main() {
+    // I=8320 with affinity pads 65 FC1 clusters to 33 per domain. With
+    // 70 M blocks and 8 slots, ticket 2348 is a producer for the last FC2.
+    using namespace weftmoe::sm100::sched;
+    constexpr auto producer = interleaved_tile<33, 1>(2348, 70, 4);
+    static_assert(producer.first && producer.block == 69 && producer.column == 6);
+    static_assert(2348 < interleaved_drain<33, 1>(70, 4));
+    check<33, 1>(70, 8, 4);
     for (unsigned ring = 1; ring <= 32; ++ring)
         for (unsigned blocks : {ring + 1, 2 * ring, 5 * ring + 3})
             for (unsigned lead = 0; lead < ring; ++lead) {
