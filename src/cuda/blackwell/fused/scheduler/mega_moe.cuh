@@ -168,35 +168,84 @@ struct alignas(16) TaskInfo {
 
 };
 
+struct L2MaskAccess;
 #if defined(__CUDACC__) or defined(__CLION_IDE__)
+struct L2MaskAccess {
+    CUTLASS_DEVICE static void toggle(const uint64_t* ptr, uint64_t bits) { ptx::red_xor_rel(ptr, bits); }
+    CUTLASS_DEVICE static uint64_t load(const uint64_t* ptr) { return ptx::ld_acq_gpu(ptr); }
+};
+#endif
 
-// Each finished L1 N block toggles its bit in `l2_full_mask`, so L2 K blocks can start as soon as they are fed
-// NOTES: the mask parity per ring generation relies on the ring capacity, see `get_num_max_live_pool_blocks`
-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
+// Each FC1 N tile toggles its bit after publication. Slot retirement protects
+// the alternating expected parity from reuse two generations later.
+template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, class Access = L2MaskAccess>
 struct L2KBlockDependency {
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
     static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
-    static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
-    WEFT_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
-    WEFT_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
+    static constexpr uint32_t kWords = layout::l2_mask_words(kNumL1BlockNs);
+    static_assert(kWords && L1_SHAPE_N % BLOCK_N == 0);
+    static_assert(BLOCK_K % (BLOCK_N / 2) == 0 && kNumL1BlockNsPerL2KBlock <= 64);
+    static_assert(kNumL1BlockNs % kNumL1BlockNsPerL2KBlock == 0);
 
+    // Counts are in [1, 64]. No shift by the width of the operand.
+    CUTLASS_HOST_DEVICE static constexpr uint64_t low_bits(uint32_t count) {
+        return ~uint64_t(0) >> (64 - count);
+    }
+    static constexpr uint64_t kTail = low_bits(1 + (kNumL1BlockNs - 1) % 64);
+
+    // No K group extends past the real N tiles. Unused high bits in the last
+    // word remain zero and never participate in a wait, including on odd laps.
+    static constexpr uint64_t kFirst = kWords == 1 ? kTail : ~uint64_t(0);
     const uint64_t* mask_ptr;
-    uint64_t expected_mask, pending_mask = kFullMask;
+    uint64_t expected_mask, pending_mask = kFirst;
+    uint32_t cached_word = 0;
 
-    CUTLASS_DEVICE L2KBlockDependency(const uint64_t* mask_ptr, const uint32_t& generation_idx):
-        mask_ptr(mask_ptr), expected_mask(generation_idx & 1 ? 0ull : kFullMask) {}
+    CUTLASS_DEVICE L2KBlockDependency(const uint64_t* ptr, uint32_t generation):
+        mask_ptr(ptr), expected_mask(generation & 1 ? 0ull : kFirst) {}
 
-    CUTLASS_DEVICE static void arrive(const uint64_t* mask_ptr, const uint32_t& n_block_idx) {
-        ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
+    CUTLASS_DEVICE static void clear(uint64_t* ptr) {
+        for (uint32_t w = 0; w < kWords; ++w) ptr[w] = 0;
     }
 
-    // Re-read the mask only when the K block is not fed yet
-    CUTLASS_DEVICE void wait(const uint32_t& k_block_idx) {
-        const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << (k_block_idx * kNumL1BlockNsPerL2KBlock);
-        while (pending_mask & k_block_mask)
-            pending_mask = ptx::ld_acq_gpu(mask_ptr) ^ expected_mask;
+    CUTLASS_DEVICE static void arrive(const uint64_t* ptr, uint32_t n_block_idx) {
+        // The scheduler removes padded clusters before issuing a real N tile.
+        if constexpr (kWords == 1)
+            Access::toggle(ptr, 1ull << n_block_idx);
+        else
+            Access::toggle(ptr + n_block_idx / 64, 1ull << (n_block_idx % 64));
+    }
+
+    // Keep only one pending word in registers. Changing words must force an
+    // acquire even on odd generations, where the expected bits are zero.
+    CUTLASS_DEVICE void wait_word(uint32_t word, uint64_t bits) {
+        if constexpr (kWords > 1) {
+            if (word != cached_word) {
+                cached_word = word;
+                pending_mask = ~uint64_t(0);
+            }
+        }
+        while (pending_mask & bits)
+            pending_mask = Access::load(mask_ptr + word) ^ expected_mask;
+    }
+
+    CUTLASS_DEVICE void wait(uint32_t k_block_idx) {
+        constexpr auto count = kNumL1BlockNsPerL2KBlock;
+        const uint32_t first = k_block_idx * count;
+        const uint32_t word = kWords == 1 ? 0 : first / 64;
+        const uint32_t bit = kWords == 1 ? first : first % 64;
+        // BF16 K64 and NVFP4 K128/K256 are aligned groups of 1, 2 or 4 bits.
+        if constexpr (64 % count != 0) {
+            if (bit + count > 64) {
+                wait_word(word, ~uint64_t(0) << bit);
+                wait_word(word + 1, low_bits(bit + count - 64));
+                return;
+            }
+        }
+        wait_word(word, low_bits(count) << bit);
     }
 };
+
+#if defined(__CUDACC__) or defined(__CLION_IDE__)
 
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L1_SHAPE_N, uint32_t L1_SHAPE_K,

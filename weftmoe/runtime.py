@@ -133,7 +133,7 @@ class TensorRuntime:
         if capability[0] == 10:
             try:
                 from . import blackwell_locality as locality
-                from .blackwell_cutlass import native
+                from .blackwell_cutlass import check_routed_width, native
                 # Inference (including SGLang) owns its process-wide backend.
                 if training and self.nodes == 1 and self.world > 1:
                     symm_backend = _training_symm_backend()
@@ -206,9 +206,7 @@ class TensorRuntime:
             team_experts = experts if nvfp4 else experts // self.nodes
             if hidden > 4096 and hidden % 512:
                 raise ValueError("Blackwell combine requires hidden divisible by 512 when hidden > 4096")
-            # FC1 has 2*I/128 tiles. Each needs its own bit in L2KBlockDependency.
-            if intermediate > 4096:
-                raise ValueError("Blackwell BF16/NVFP4 requires intermediate <= 4096 for the 64-bit FC2 readiness mask")
+            check_routed_width(hidden, intermediate)
             if (max_tokens < 0 or hidden < 256 or hidden % 256 or intermediate < 128 or intermediate % 128
                     or experts % self.world or not 1 <= top_k <= min(32, team_experts) or team_experts > 2048
                     or experts // self.world > 512):

@@ -74,9 +74,13 @@ def main(argv=None):
             or args.experts % args.ep or not 1 <= args.top_k <= min(32, args.experts)
             or args.capacity < max(args.tokens) or args.hidden % 128 or args.intermediate % 128):
         p.error("Invalid expert shape, EP size or token capacity")
-    if args.precision != "fp8" and (args.intermediate > 4096 or args.hidden % 256
-                                    or (args.hidden > 4096 and args.hidden % 512)):
-        p.error("BF16/NVFP4 requires intermediate <= 4096 and aligned hidden size")
+    if args.precision != "fp8":
+        if args.hidden % 256 or (args.hidden > 4096 and args.hidden % 512):
+            p.error("BF16/NVFP4 requires aligned hidden size")
+        try:
+            bc.check_routed_width(args.hidden, args.intermediate)
+        except ValueError as error:
+            p.error(str(error))
     eligible = args.hidden % 256 == 0 and (args.precision != "nvfp4" or args.intermediate % 256 == 0)
     if args.shared is None:
         args.shared = "fused" if eligible and os.getenv("WEFTMOE_SHARED_EXPERT", "1") == "1" else "none"

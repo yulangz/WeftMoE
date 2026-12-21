@@ -75,7 +75,7 @@ routed_bf16(void* y,
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    static_assert(BLOCK_N == 128);
+    static_assert(BLOCK_N == layout::kRoutedBlockN);
     constexpr bool kShared = kSharedMode != 0, kTrace = kSharedMode == 2 || kSharedMode == 6;
     // TP8 gathers SP rows and pads each local gate/up projection independently.
     // Only shared tasks use this geometry. Routed traffic stays rank-local.
@@ -137,6 +137,10 @@ routed_bf16(void* y,
     static_assert(kActiveRingTokens <= kNumRingTokens && kActiveRingTokens % BLOCK_M == 0);
     using Pool = layout::RowPool<(kDecodeCapacity != 0), BLOCK_M, kActiveRingTokens>;
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
+    static_assert(uint64_t(kNumRingBlocks) * L2KBlockDependency::kWords <= layout::MegaMoESignals::kNumMaxRingBlocks);
+    auto readiness = [&](uint32_t block) {
+        return workspace.get_l2_full_mask_ptr<L2KBlockDependency::kWords>(block);
+    };
 
     // Data types
     using a_dtype_t = cutlass::bfloat16_t;
@@ -539,11 +543,13 @@ routed_bf16(void* y,
                     __syncwarp();
                 }
 
-                // Clean L1 and L2 full stuffs and ring buffer counts
+                // The logical pool is dense. Only its first lap clears each
+                // physical slot, even if multiple experts wrapped onto it.
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
-                    const auto block = Pool::block(expert_pool_block_offset + j);
+                    const auto block = expert_pool_block_offset + j;
+                    if (block >= kNumRingBlocks) break;
                     *workspace.get_l1_full_count_ptr(block) = 0;
-                    *workspace.get_l2_full_mask_ptr(block) = 0;
+                    L2KBlockDependency::clear(readiness(block));
                     if constexpr (!kDecodeCapacity) {
                         *workspace.get_l1_empty_count_ptr(block) = 0;
                         *workspace.get_l2_empty_count_ptr(block) = 0;
@@ -612,7 +618,7 @@ routed_bf16(void* y,
                     while (ptx::ld_acq(workspace.get_l2_empty_count_ptr(ring_block_idx)) <
                            generation * (L2_SHAPE_N / BLOCK_N)) {}
             }
-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), Pool::generation(pool_block_idx));
+            L2KBlockDependency l2_k_block_dependency(readiness(ring_block_idx), Pool::generation(pool_block_idx));
 
             // Issue TMA
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
@@ -934,7 +940,7 @@ routed_bf16(void* y,
                 ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
                 if (!shared && epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                    L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
+                    L2KBlockDependency::arrive(readiness(ring_block_idx), n_block_idx);
 
                     // Increment L1 empty count for this physical slot (one per N block)
                     if constexpr (!kDecodeCapacity)

@@ -240,4 +240,4 @@ def test_offline_prewarm_uses_matched_schedule(backend, monkeypatch, tmp_path):
     prewarm.main([*args, "--precision", "nvfp4", "--shared", "none", "--grad-add"])
     assert calls == [(bc.OFFLINE_SM103, False, 0), (bc.OFFLINE_SM103, True, 16), (bc.OFFLINE_SM103, 4)]
     with pytest.raises(SystemExit):
-        prewarm.main([*args, "--intermediate", "4224"])
+        prewarm.main([*args, "--intermediate", "16512"])

@@ -95,6 +95,16 @@ struct Workspace {
         : ranks(ranks), experts(experts), capacity(align_up(cap, decode_m ? 16 : layout::kLCMCandidateBlockM)), topk(topk), h(h),
           i(i), fp4(fp4) {
         WEFT_HOST_ASSERT(budget > 0 && budget <= kRingBytes);
+        if (i > 4096) {
+            // The warmup planner uses signed 32-bit products. Bound the
+            // padded FC1/FC2 ticket counts before evaluating any M variant.
+            WEFT_HOST_ASSERT(ranks > 0 && cap > 0 && topk > 0);
+            const sched::ScheduleColumns columns(2 * i, h, affinity);
+            const int64_t blocks = math::ceil_div(int64_t(cap) * ranks * topk, int64_t(layout::kMinCandidateBlockM))
+                                   + experts / ranks;
+            const int64_t tickets = blocks * (columns.first / 256 + columns.second / 256);
+            WEFT_HOST_ASSERT(tickets + 2LL * sms < (1LL << 31));
+        }
         if (decode_m) {
             // Every source slot can land on this owner, including duplicates.
             // Account for per-expert tail padding and every smaller tile the

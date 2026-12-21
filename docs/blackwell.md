@@ -34,7 +34,20 @@ WEFTMOE_CACHE_LOG=1 python -m weftmoe.prewarm --hidden 2048 --intermediate 512 \
 
 ## 中间维度
 
-BF16 和 NVFP4 要求中间维度 I 是 128 的倍数且不超过 4096。FC1 每 128 列占 `L2KBlockDependency` 的一个就绪位，单个 64 位掩码最多容纳 `2I/128 = 64` 个块。FP8 前向在 I 大于 4096 时改用整块完成计数器，仍需满足对齐、索引和资源约束。此限制与跨机按 token 容量切分窗口的阈值相互独立。
+BF16 和 NVFP4 的路由专家支持中间维度 I 为 128 的倍数，当前范围为 128 到 16384。16384 是本次保守开放的上限。I 超过 4096 时，训练梯度交换区偏移 `2 × I × hidden` 还需小于 2³¹。hidden 仍须为 256 的倍数，超过 4096 时须为 512 的倍数。NVFP4 仅在 I 为 256 的倍数时选择 K256 和支持共享专家融合，其他可用形状走 K128。BF16 仍使用 K64。EP 形状、路由索引、调度计数器、TMA 对齐、共享内存与可用显存等限制仍适用。多机的 4096 token 切分阈值独立于 I。
+
+FC1 每 128 列发布一位。编译器按实际的 `2I / 128` 个 N 块计算每个物理 ring 槽所需的 64 位字数，即 `ceil(I / 4096)`。原有信号区按该步长复用，既有张量偏移保持不变。I 不超过 4096 时仍走单字路径。较宽时，FC2 随 K 块切换所等的字，仅检查需要的位。未使用的尾位不参与等待。FP8 保持原路径，I 大于 4096 时使用整块完成计数。
+
+在已准备好上述工具链和驱动库的 CPU 节点，可运行 `python -m pytest -q tests/test_sm103_ring.py` 核对布局与并发。用 `python -m weftmoe.prewarm --hidden 2048 --intermediate 4224 --experts 256 --top-k 8 --tokens 8192 --precision nvfp4 --shared none` 离线编译两字位图的训练特化。
+
+以下 GPU 对照需要单机 8 张 SM103，须预先具备完整运行环境。对每个宽度检查完整 decode 与小 ring 推理，比较两种训练布局的输出和四个梯度，另用显式量化或 BF16 参考核对输出及末尾 128 列的贡献。
+
+```bash
+for affinity in 0 1; do
+  WEFTMOE_SM103_DIE_AFFINITY="$affinity" python tools/with_weftmoe.py \
+    torchrun --standalone --nproc-per-node=8 tests/torchrun_sm103_readiness.py
+done
+```
 
 ## 多机通信
 

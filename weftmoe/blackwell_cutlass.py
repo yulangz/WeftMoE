@@ -79,6 +79,15 @@ def quantize_extension(major, minor):
 FORWARD_TILES = (16, 32, 64, 128, 192, 240)
 
 
+def check_routed_width(hidden, intermediate):
+    # Limit the new BF16/NVFP4 shapes to the range covered by the kernels.
+    if intermediate > 16384:
+        raise ValueError("Blackwell BF16/NVFP4 supports intermediate <= 16384")
+    # The training mailbox offset in backward.cuh is a signed int expression.
+    if intermediate > 4096 and 2 * intermediate * hidden >= 1 << 31:
+        raise ValueError("Wide Blackwell experts require 2 * intermediate * hidden to fit int32")
+
+
 class DecodePlan:
     """One collective protocol decision across all possible local M choices."""
 
