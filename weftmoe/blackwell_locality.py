@@ -143,7 +143,7 @@ def enabled(device=None):
 
 @cache
 def _native():
-    from torch.utils.cpp_extension import load
+    from ._blackwell_cache import load_extension
     from .blackwell_cutlass import _toolchain
 
     src, cuda, _, digest = _toolchain()
@@ -156,7 +156,7 @@ def _native():
             "SM103 die affinity requires CUDA 13.4+ headers in CUDA_HOME. "
             f"Found CUDA_VERSION={version[1] if version else 'unknown'} in {header}"
         )
-    return load(
+    return load_extension(
         name=f"weft_locality_{digest}",
         sources=[str(src / "locality.cu")],
         extra_ldflags=[f"-L{cuda}/lib64/stubs", "-lcuda"],

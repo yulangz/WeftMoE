@@ -5,6 +5,8 @@ B300 的 BF16、blockwise FP8 和 NVFP4 在训练与 prefill 中使用 CUTLASS/C
 WeftMoE 接管 routed experts。单机 Blackwell 训练时，[MegatronAdapter](docs/integration.md#megatron) 默认尝试融合 BF16 共享专家，并将路由专家的权重梯度直接累加到 Megatron 的 `main_grad`。
 可用 `WEFTMOE_SHARED_EXPERT=0` 和 `WEFTMOE_GRAD_ADD=0` 分别关闭。训练 EPLB 默认关闭。router、attention、梯度同步和 optimizer 仍由框架负责。
 
+已有 CUDA、PyTorch、Triton 和 CUTLASS 等依赖时，SM103 worker 直接从源码运行即可。可用 `python /path/to/WeftMoE/tools/with_weftmoe.py python train.py` 启动。首次缺少二进制时按需编译，已验证的配置仅在精确匹配时自动加载。见[缓存、离线预热](docs/blackwell.md#缓存与预热)和 [AReaL 接入](docs/integration.md#areal)。
+
 B300 默认尝试[双 die 亲和放置](docs/blackwell.md#b300-双-die-亲和)。环境不支持时发出警告并回退到普通权重布局。设置 `WEFTMOE_SM103_DIE_AFFINITY=0` 可跳过探测。
 
 Hopper 的训练和 prefill 共用 `training` 内核，单机 decode 使用 `decode` 内核。

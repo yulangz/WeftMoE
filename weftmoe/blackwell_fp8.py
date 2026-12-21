@@ -6,7 +6,6 @@ and the BF16 gate/up values needed to reproduce the forward SwiGLU.
 """
 
 from functools import cache
-import json
 import os
 from pathlib import Path
 from typing import NamedTuple
@@ -16,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ._blackwell_cache import read_profile, report
 from .blackwell_backward import Tape, checkpoint_routes
 from .blackwell_locality import weight_row_ptr
 
@@ -215,6 +215,24 @@ def training_profile_path():
     return Path(os.environ.get("WEFTMOE_SM103_FP8_PROFILE") or cache_root() / "sm103-fp8-training.json")
 
 
+def training_tiles(sms, world, experts, hidden, intermediate, top_k, die_affinity):
+    from .blackwell_cutlass import FORWARD_TILES, sm103_key, _toolchain
+
+    shape = sm103_key(sms, world, experts, hidden, intermediate, top_k, "fp8")
+    key = f"{shape}-aff{int(die_affinity)}-{_toolchain()[3]}"
+    tiles = {}
+    entries = read_profile(training_profile_path())
+    for rows, values in entries.get(key, {}).items():
+        config = TrainingTile(**values)
+        if (any(type(v) is not int for v in config)
+                or config.m not in (*FORWARD_TILES, 256) or config.forward_k not in (128, 256)
+                or config.backward_k not in (128, 256) or config.backward_stages < 2
+                or config.backward_stages * (config.backward_k // 128) > 5):
+            raise ValueError(f"Invalid SM103 FP8 training profile entry: {values}")
+        tiles[int(rows)] = config
+    return key, tiles
+
+
 @cache
 def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False,
                     k=128, depth=0, decode_capacity=0, groups=1, bounded=False, grad_bytes=0, shared_mode=0):
@@ -291,21 +309,10 @@ class BlockFP8Runtime:
             decode_max_tokens is None and all(full for _, _, full, _ in plan.values()),
         )
         self.training_profile = {}
+        self._reported_tiles = set()
         if training and self.local_return:
-            from .blackwell_cutlass import sm103_key, _toolchain
-
-            shape = sm103_key(self.sms, self.world, experts, hidden, intermediate, top_k, "fp8")
-            self.profile_key = f"{shape}-aff{int(die_affinity)}-{_toolchain()[3]}"
-            path = training_profile_path()
-            if path.exists():
-                for rows, values in json.loads(path.read_text()).get(self.profile_key, {}).items():
-                    config = TrainingTile(**values)
-                    if (any(type(v) is not int for v in config)
-                            or config.m not in self.rings or config.forward_k not in (128, 256)
-                            or config.backward_k not in (128, 256) or config.backward_stages < 2
-                            or config.backward_stages * (config.backward_k // 128) > 5):
-                        raise ValueError(f"Invalid SM103 FP8 training profile entry: {values}")
-                    self.training_profile[int(rows)] = config
+            self.profile_key, self.training_profile = training_tiles(
+                self.sms, self.world, experts, hidden, intermediate, top_k, die_affinity)
         self.control_bytes = native().dispatch_signal_bytes
         self.directory = triton.cdiv(self.return_end, 128) * 128
         directory_bytes = native().signal_bytes + experts * slots * 4
@@ -338,6 +345,13 @@ class BlockFP8Runtime:
                 sf, x.scales if external else None,
                 h, n, *data.stride(), x.block_cols if external else 0, 8, 256,
             )
+
+    def training_tile(self, rows):
+        tile = self.training_profile.get(rows)
+        if (tile is None) not in self._reported_tiles:
+            self._reported_tiles.add(tile is None)
+            report("FP8 rows=%s %s", rows, tile or "dynamic")
+        return tile or TrainingTile()
 
     def tile_m(self, rows):
         from .blackwell_cutlass import tile_m
@@ -589,7 +603,7 @@ class BlockFP8Runtime:
         else:
             staged_gates.copy_(gates)
             staged_routes = routes
-        tuning = self.training_profile.get(len(routes), TrainingTile()) if save else TrainingTile()
+        tuning = self.training_tile(len(routes)) if save else TrainingTile()
         m = tuning.m or self.tile_m(len(routes))
         sf_rows = triton.cdiv(m, 128) * 128
         if save:
@@ -665,7 +679,7 @@ class BlockFP8Runtime:
             main_grads=main_grads, overwrite=overwrite,
             remote_dw=transfer._mailboxes if transfer is not None else None,
             placement=getattr(tape, "placement", None),
-            tuning=self.training_profile.get(len(dy), TrainingTile()) if not fp32 else TrainingTile(),
+            tuning=self.training_tile(len(dy)) if not fp32 else TrainingTile(),
         )
         tape.state = None
         self.tapes.discard(tape)

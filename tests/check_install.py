@@ -38,6 +38,7 @@ def main():
                      'src/cuda/blackwell/nvfp4_quantize.cu', 'src/cuda/blackwell/fused_host.cpp', 'src/cuda/blackwell/fused/impls/routed_bf16.cuh',
                      'src/cuda/blackwell/fused/impls/routed_nvfp4.cuh', 'src/cuda/blackwell/fused/impls/backward.cuh',
                      'third_party/cutlass/include/cute/tensor.hpp', 'third_party/cutlass/LICENSE.txt',
+                     'configs/profiles/sm103_forward.json',
                      'configs/profiles/qwen35b/weftmoe_forward_tuning_generated.hpp'):
             assert (native_source / name).is_file(), name
         # Installation and public-header discovery do not need CUDA or torch.

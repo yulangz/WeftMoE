@@ -4,7 +4,7 @@
 并使用一致的 tune 表和编译环境。默认在首次准备 runtime 时自动编译；`WEFTMOE_TENSOR_EXTENSION` 仅用于显式固定已有扩展。adapter 归 WeftMoE；
 RL 启动、调度、权重同步及共卡生命周期 hook 归 AReaL，不需要把 CUDA 实现复制进框架。
 
-多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
+Hopper 多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
 
 SM103 的跨机 FP8 GIN 路径仍待物理多机验证。试验时在所有 EP rank 设置 `WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1`，默认关闭。
 
@@ -233,23 +233,19 @@ B300 同时保留图引用的公共工作区。Hopper 释放独立的 prefill ru
 | `areal/engine/awex/plugins/sglang_plugin.py` | 在 SGLang scheduler worker 安装 hook |
 | `examples/weftmoe/` | DAPO 的 baseline、BF16 和 FP8 示例 |
 
-在 **actor 和 rollout 各自的** `scheduling_spec[*].env_vars` 中传入：
+SM103 的 actor 和 rollout 进程能导入同一份 WeftMoE 源码或 wheel，并具备[编译依赖](blackwell.md#安装)时，通常只需在各自的 `scheduling_spec[*].env_vars` 启用后端。无需安装源码包、预编译、指定配置表或设置 `WEFTMOE_TENSOR_EXTENSION`。
 
 ```yaml
 AREAL_USE_WEFTMOE: "1"
-WEFTMOE_ROOT: "/absolute/path/to/weftmoe-cache"
-# 可选：默认读取 WEFTMOE_ROOT/tuning.json。
-# WEFTMOE_AUTOTUNE_TABLE: "/absolute/path/to/tuning.json"
-WEFTMOE_STATIC_RING_TOKENS: "2048"
-WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: "2"
-WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS: "1"
 ```
+
+如使用源码，启动前可把仓库根目录加入 `PYTHONPATH`，也可用 WeftMoE 的 `tools/with_weftmoe.py` 包裹原启动命令。为远端 worker 挂载同一路径，确认调度器保留所需环境变量。若调度器重建环境，请在两端显式传入完整 `PYTHONPATH`、工具链及库路径。将 Triton 缓存留在节点本地。AReaL v1 launcher 默认由 `AREAL_CACHE_DIR` 生成该路径，worker 的 `TRITON_CACHE_DIR` 可覆盖它。可选的共享缓存、命中日志和训练预热见[缓存与预热](blackwell.md#缓存与预热)。
+
+部分旧版 `examples/weftmoe/run.sh` 在启动 Python 前强制检查扩展文件。此时直接使用该脚本末尾的 Python 训练入口和同一配置，保留试验环境、鉴权和模型路径设置。WeftMoE 无法在导入前改变外部 shell 检查。Hopper 配置见[使用说明](usage.md#hopper-安装与自动编译)。
 
 使用双域 BF16 时，配套 AReaL adapter 通过 `canonical_weights` 上下文提交 AWEX 在线更新。
 
-同时传递所需的 `PYTHONPATH`、`LD_LIBRARY_PATH`、开发依赖路径和网络环境。
-开启 autotune 表时分别核对 actor/rollout 的模式、精度、容量与图 bucket；
-共享表可包含训练和推理项，缺项按默认配置编译。显式固定库时才设置 `WEFTMOE_TENSOR_EXTENSION`。
+Hopper 可通过 `WEFTMOE_AUTOTUNE_TABLE`、`WEFTMOE_STATIC_RING_TOKENS` 和 `WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS` 选择调优表及 ring 参数。显式固定库时才设置 `WEFTMOE_TENSOR_EXTENSION`。
 运行 DeepEP baseline 时两侧都去掉 WeftMoE 开关，
 Megatron 显式选择 Flex/DeepEP；两组保持模型、数据、并行策略和缓存口径一致。
 

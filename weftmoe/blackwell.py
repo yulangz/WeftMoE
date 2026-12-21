@@ -115,6 +115,7 @@ class BlackwellRuntime:
             hidden,
             intermediate,
             fp4=fp4, compute_sms=compute_sms, decode_max_tokens=0 if training else decode_max_tokens,
+            single_node=getattr(self, "nodes", 1) == 1,
         )
         self.decode_plan = self.buffer.decode_plan
         self.strided_dy = training
