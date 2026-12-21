@@ -27,6 +27,13 @@ def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
     world = dist.get_world_size()
+    ep = int(os.environ.get("TEST_EP_SIZE", str(world)))
+    test_grad = os.environ.get("TEST_GRAD_ADD") == "1"
+    test_eplb = os.environ.get("TEST_EPLB") == "1"
+    if test_eplb:
+        assert test_grad and ep == world == 8
+    overlap_grad = os.environ.get("TEST_OVERLAP_GRAD") == "1"
+    bf16_grad = os.environ.get("TEST_BF16_GRAD") == "1"
     tp = int(os.environ.get("TEST_TP_SIZE", "1"))
     experts = int(os.environ.get("TEST_EXPERTS", "16"))
     top_k = int(os.environ.get("TEST_TOP_K", "4"))
@@ -39,10 +46,12 @@ def main():
     intermediate = int(os.environ.get("TEST_INTERMEDIATE", "512"))
     recompute = os.environ.get("TEST_RECOMPUTE") == "1"
     reference_adapter = os.environ.get("TEST_REFERENCE_ADAPTER") == "1"
+    test_shared = os.environ.get("TEST_SHARED") == "1"
+    compiled_swiglu = os.environ.get("TEST_COMPILED_SWIGLU") == "1"
     use_checkpoint = recompute
     parallel_state.initialize_model_parallel(
         tensor_model_parallel_size=tp,
-        expert_model_parallel_size=world,
+        expert_model_parallel_size=ep,
         expert_tensor_parallel_size=1,
         create_gloo_process_groups=os.environ.get("TEST_STAGED_ADAMW") == "1",
     )
@@ -58,9 +67,11 @@ def main():
         num_attention_heads=8,
         ffn_hidden_size=intermediate,
         moe_ffn_hidden_size=intermediate,
+        moe_shared_expert_intermediate_size=intermediate if test_shared else None,
+        moe_shared_expert_gate=test_shared,
         num_moe_experts=experts,
         moe_router_topk=top_k,
-        expert_model_parallel_size=world,
+        expert_model_parallel_size=ep,
         expert_tensor_parallel_size=1,
         bf16=True,
         params_dtype=torch.bfloat16,
@@ -72,14 +83,16 @@ def main():
         moe_grouped_gemm=True,
         moe_token_dispatcher_type="alltoall" if uneven else "allgather",
         variable_seq_lengths=uneven,
-        use_te_activation_func=True,
+        use_te_activation_func=not compiled_swiglu,
+        bias_activation_fusion=compiled_swiglu,
+        gradient_accumulation_fusion=os.environ.get("TEST_TE_ACCUM") == "1",
         recompute_granularity="full" if recompute else "selective",
         recompute_method="uniform" if recompute else None,
         recompute_num_layers=2 if recompute else None,
         recompute_modules=None if recompute else ["moe_act"],
     )
     spec = get_gpt_layer_with_transformer_engine_spec(
-        num_experts=experts, moe_grouped_gemm=True, use_te_activation_func=True
+        num_experts=experts, moe_grouped_gemm=True, use_te_activation_func=not compiled_swiglu
     )
     # MCore 0.19 exposes an MLP builder instead of a ModuleSpec.
     build_mlp = spec.submodules.mlp
@@ -104,7 +117,8 @@ def main():
     if os.environ.get("TEST_DDP") == "1":
         ddp = DistributedDataParallel(
             config,
-            DistributedDataParallelConfig(grad_reduce_in_fp32=True, use_distributed_optimizer=staged_adamw),
+            DistributedDataParallelConfig(grad_reduce_in_fp32=not bf16_grad, overlap_grad_reduce=overlap_grad,
+                                          use_distributed_optimizer=staged_adamw),
             model,
         )
 
@@ -112,11 +126,27 @@ def main():
         return parameter.main_grad if ddp is not None else parameter.grad
 
     def backward(output, derivative):
-        output.backward(derivative)
-        # Accumulate a second microbatch through the same parameter hooks.
-        if ddp is not None:
+        if ddp is None:
+            output.backward(derivative)
+            return
+        with ddp.no_sync():
+            output.backward(derivative)
+        if test_grad:
+            assert all(p.grad is None and p.grad_added_to_main_grad == adapter.fuse_grad_add for p in routed)
+            fallback = adapter.fuse_grad_add and os.environ.get("TEST_GRAD_FALLBACK") == "1"
+            if fallback:
+                for p in routed:
+                    p.zero_out_wgrad = True
+            run(x * .75).backward(-derivative * .3)
+            if fallback:
+                for p in routed:
+                    p.zero_out_wgrad = False
+        else:
             run(x).backward(derivative)
-            ddp.finish_grad_sync()
+        ddp.finish_grad_sync()
+        if test_grad:
+            expected_marker = adapter.fuse_grad_add and not fallback
+            assert all(p.grad is None and p.grad_added_to_main_grad == expected_marker for p in routed)
 
     def run_layers(x):
         for layer in model:
@@ -133,6 +163,19 @@ def main():
     dy = torch.randn_like(x) * 0.03
     originals = [layer.forward for layer in model]
     adapter = MegatronAdapter([ddp if ddp is not None else model], max_tokens=max(32, capacity))
+    assert adapter.eplb is None
+    if test_shared:
+        assert adapter.fuse_shared
+    if os.environ.get("TEST_TE_ACCUM") == "1":
+        assert len(adapter._shared_accumulation) == len(model)
+    if test_grad:
+        assert reference_adapter and ddp is not None and adapter.fuse_grad_add
+        routed = [p for layer in model for p in adapter._parameters(layer)]
+        assert len(routed) == sum(map(len, adapter._grad_parameters.values()))
+        assert all(p.main_grad.dtype == (torch.bfloat16 if bf16_grad else torch.float32) for p in routed)
+        with torch.no_grad():
+            # Distinguish expert DP replicas before their gradient collective.
+            x.add_(.001 * dist.get_rank())
     inject_failure = os.environ.get("TEST_SM103_PEER_FAILURE") == "1"
     if inject_failure:
         from torchrun_sm103_die_affinity import inject_peer_failure
@@ -274,6 +317,21 @@ def main():
             model.zero_grad(set_to_none=True)
         x.grad = None
 
+    if test_grad and os.environ.get("TEST_PARTIAL_GRAD") == "1":
+        clear_gradients()
+        params = adapter._parameters(model[0])
+        for p in params:
+            p.main_grad.fill_(.125)
+            p.grad_added_to_main_grad = True
+        for target in (x, params[0]):
+            results = []
+            for adapter.fuse_grad_add in (False, True):
+                results.append(torch.autograd.grad(model[0](x)[0], target, dy)[0])
+                assert all(p.grad_added_to_main_grad for p in params)
+                assert torch.stack([(p.main_grad == .125).all() for p in params]).all()
+            assert torch.equal(*results)
+        print(dist.get_rank(), "PARTIAL_GRAD_PASS", flush=True)
+
     for step in range(2):
         adapter.release_bf16_weights()
         clear_gradients()
@@ -281,9 +339,18 @@ def main():
         # implementations can flip the next layer's top-k boundary. Compare
         # checkpoint against the same adapter without checkpoint to isolate
         # recomputation, keeping native Megatron as the default reference.
-        use_checkpoint = recompute and (not reference_adapter or use_muon)
+        use_checkpoint = recompute and (not reference_adapter or use_muon or test_grad or compiled_swiglu)
         for layer, forward in zip(model, adapted if reference_adapter else originals):
             layer.forward = forward
+        if test_grad:
+            adapter.fuse_grad_add = False
+            assert not any(p.grad_added_to_main_grad for p in routed)
+        if test_shared:
+            adapter.fuse_shared = test_grad
+        if test_eplb:
+            if step == 0:
+                adapter.enable_eplb(min_gain=1)
+            adapter.eplb.set_mode("off")
         reference = run(x)
         backward(reference, dy)
         expected = {
@@ -303,6 +370,16 @@ def main():
                                 for layer, entry in adapter.fp8_weights.items()}
             # Rebuild the standalone BF16-backed cache for the replay check.
             adapter.fp8_weights.clear()
+        if test_shared:
+            adapter.fuse_shared = True
+            for layer in model:
+                assert adapter._shared_weights(layer, x), "shared fusion unexpectedly fell back"
+            assert any("shared_experts.gate_weight" in name for name in expected)
+        if test_grad:
+            adapter.fuse_grad_add = True
+            assert not any(p.grad_added_to_main_grad for p in routed)
+        if test_eplb:
+            adapter.eplb.set_mode("live")
         actual = run(x)
         if adapter.fp8:
             if torch.cuda.get_device_capability() == (10, 3):
@@ -315,6 +392,9 @@ def main():
             # The initial no-grad pass must not leave backward tapes alive.
             assert adapter.runtime.native.usage()["notify_slots_in_use"] == 0
         backward(actual, dy)
+        if test_eplb:
+            assert adapter.path_counts["exchange_live"] and not adapter.eplb.live
+            adapter.before_optimizer_step()
         if expected_fp8 is not None:
             for layer, tensors in expected_fp8.items():
                 assert all(torch.equal(a.view(torch.uint8), b.view(torch.uint8))
@@ -327,6 +407,8 @@ def main():
             if name in expected
         ]
         for name, a, b in pairs:
+            if test_grad or (compiled_swiglu and test_shared and reference_adapter):
+                assert torch.equal(a, b), (step, name, (a.float() - b.float()).abs().max().item())
             assert torch.isfinite(a).all() and torch.isfinite(b).all(), (step, name)
             if adapter.fp8:
                 diff = ((a.double() - b.double()).square().sum()
@@ -386,6 +468,10 @@ def main():
                             actual_q = actual_q.canonical()
                         assert torch.equal(expected_q.data.view(torch.uint8), actual_q.data[0].view(torch.uint8))
                         assert torch.equal(expected_q.scales, actual_q.scales[0])
+        if os.environ.get("TEST_AWEX_EXPORT") == "1":
+            from awex_publish import check_publish
+            assert staged_adamw and primary and not adapter.fp8
+            check_publish(ddp, optimizer, adapter, step + 1)
         runtime = adapter.runtime
         session = adapter.session
         adapter.suspend()
@@ -434,7 +520,7 @@ def main():
             "full_recompute",
             recompute,
             "reference",
-            ("adapter_full_recompute" if use_muon else "adapter_no_recompute")
+            ("adapter_full_recompute" if recompute and (test_grad or use_muon or compiled_swiglu) else "adapter_no_recompute")
             if reference_adapter else "megatron",
             flush=True,
         )
