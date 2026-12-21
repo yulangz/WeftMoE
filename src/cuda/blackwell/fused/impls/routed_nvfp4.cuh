@@ -998,26 +998,7 @@ routed_nvfp4(void* y,
                                         saved[(first + 1) * L1_SHAPE_N + kIntermediateHidden + col] = bf16_up.y;
                                     }
                                 }
-                                // Keep FP32 through SiLU and multiply (one
-                                // BF16 rounding). Use div.full for Inductor, div.rn for TE.
-                                if constexpr (kSharedMode >= 3) {
-                                    const auto gate = __bfloat1622float2(bf16_gate);
-                                    const auto up = __bfloat1622float2(bf16_up);
-                                    const auto activated = [](float a) {
-                                        float result;
-                                        const auto denominator = 1.f + expf(-a);
-                                        if constexpr (kSharedMode >= 5)
-                                            return __fdiv_rn(a, denominator);
-                                        asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(denominator));
-                                        return result;
-                                    };
-                                    const float2 silu = {activated(gate.x), activated(gate.y)};
-                                    bf16x2_output[i * 2 + k] = __float22bfloat162_rn(__fmul2_rn(silu, up));
-                                } else {
-                                    const auto u = swiglu<kFastMath, kActivationClamp>(
-                                        bf16_gate, bf16_up, make_float2(1.f, 1.f));
-                                    bf16x2_output[i * 2 + k] = __hmul2(__float22bfloat162_rn(u.silu), bf16_up);
-                                }
+                                bf16x2_output[i * 2 + k] = shared_swiglu<kSharedMode>(bf16_gate, bf16_up);
                             }
                         }
                         // Wait shared memory release from previous TMA store

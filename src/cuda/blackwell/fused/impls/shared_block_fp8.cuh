@@ -1,5 +1,6 @@
 #pragma once
 #include "fused/layout/shared_expert.h"
+#include "swiglu.cuh"
 
 namespace weftmoe::sm100::block_fp8 {
 
@@ -52,26 +53,6 @@ CUTLASS_DEVICE void load_shared(const LocalExpert &local, auto &s, auto &pipe,
     }
 }
 
-template <int Mode>
-CUTLASS_DEVICE __nv_bfloat162 local_product(__nv_bfloat162 gate, __nv_bfloat162 up) {
-    const auto g = __bfloat1622float2(gate);
-    auto silu = [](float x) {
-        const float denom = 1.f + expf(-x);
-        if constexpr (Mode >= 5)
-            return __fdiv_rn(x, denom);
-        if constexpr (Mode >= 3) {
-            float y;
-            asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(x), "f"(denom));
-            return y;
-        } else
-            return x / denom;
-    };
-    const float2 f = {silu(g.x), silu(g.y)};
-    if constexpr (Mode >= 3)
-        return __float22bfloat162_rn(__fmul2_rn(f, __bfloat1622float2(up)));
-    return __hmul2(__float22bfloat162_rn(f), up);
-}
-
 template <int H, int I, int M, int Mode>
 CUTLASS_DEVICE void store_shared(const LocalExpert &local, const auto &s, const sched::TaskInfo &task) {
     const int worker = threadIdx.x - 256, base = task.m_block_idx * M;
@@ -88,7 +69,7 @@ CUTLASS_DEVICE void store_shared(const LocalExpert &local, const auto &s, const 
             uint4 out;
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < 4; ++j)
-                reinterpret_cast<__nv_bfloat162 *>(&out)[j] = local_product<Mode>(
+                reinterpret_cast<__nv_bfloat162 *>(&out)[j] = shared_swiglu<Mode>(
                     reinterpret_cast<__nv_bfloat162 *>(&g)[j], reinterpret_cast<__nv_bfloat162 *>(&u)[j]);
             *reinterpret_cast<uint4 *>(local.mid + int64_t(base + r) * I + col) = out;
         }

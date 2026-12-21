@@ -48,6 +48,15 @@ def check(args):
         inputs.append((x, routes, g, torch.randn_like(x) * .03))
     assert se.supported(rt, inputs[0][0], (s1, s2))
 
+    with torch.no_grad():
+        # An identity FC1 isolates the two BF16 rounding points from GEMM noise.
+        x, routes, g, _ = inputs[0]
+        probe = x * 256
+        shared = se.SharedBuffers(rt, probe, (torch.eye(2 * i, h, **opts), s2), retain=False)
+        rt.forward_async(probe, routes, g, *prepared, retain_backward_state=False, shared=shared)
+        mid = torch.nn.functional.silu(probe[:, :i]) * probe[:, i:2 * i]
+        torch.testing.assert_close(shared.mid, mid, rtol=0, atol=0)
+
     def forward(data, mode):
         x, routes, g, _ = data
         if mode == "routed":

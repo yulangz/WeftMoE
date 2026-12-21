@@ -31,6 +31,27 @@ def check(precision, h, dw_dtype):
     ids[::3, 1] = -1
     gates = torch.rand(n, k, device="cuda").softmax(-1)
 
+    if precision == "fp8" and h % 256 == 0:
+        from weftmoe import shared_expert as se
+        from weftmoe.blackwell_cutlass import combine_groups
+
+        # Checkpoint's first pass has no tape. The FP8 combine warps can
+        # stripe the routed output while the shared FC2 finishes separately.
+        rows = 17
+        args = x[:rows], ids[:rows], gates[:rows], weights
+        routed = rt.forward_fp8(*args, retain_backward_state=False).output
+        pair = mat(2 * i, h), mat(h, i)
+        trace = torch.zeros(se.trace_size(rt.native, rows, rt.native.tile_m(rows)),
+                            device=x.device, dtype=torch.int64)
+        shared = se.SharedBuffers(rt, x[:rows], pair, retain=False, trace=trace)
+        tape = rt.forward_fp8(*args, retain_backward_state=False, shared=shared)
+        assert tape.state is None and trace[4].item() == combine_groups(rows, h) > 1
+        torch.testing.assert_close(tape.output, routed, rtol=0, atol=0)
+        expected = se.dense(x[:rows], *pair).float()
+        error = (shared.output.float() - expected).norm() / expected.norm().clamp_min(1e-20)
+        dist.all_reduce(error, op=dist.ReduceOp.MAX)
+        assert error <= .025, error
+
     def forward():
         if precision == "fp8":
             return rt.forward_fp8(x, ids, gates, weights, synchronize=False, weight_grad_dtype=dw_dtype)
