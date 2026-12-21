@@ -20,6 +20,23 @@ def _extension():
     return helpers()
 
 
+def _training_symm_backend():
+    # All Ray workers can see a different physical GPU as cuda:0. Select
+    # NCCL before the first allocation, preserving non-default backends.
+    requested = os.environ.get("WEFTMOE_SYMM_BACKEND")
+    if not requested and torch.cuda.device_count() != 1:
+        return None
+    from torch.distributed import _symmetric_memory as symm
+
+    current = symm.get_backend("cuda")
+    if not requested and current not in (None, "CUDA"):
+        return current
+    backend = requested or "NCCL"
+    if backend != current:
+        symm.set_backend(backend)
+    return backend
+
+
 class TensorRuntime:
     def __init__(
         self,
@@ -90,6 +107,7 @@ class TensorRuntime:
         requests = [None] * self.world
         self.single_node_sm103_inference = not training and self.nodes == 1 and capability == (10, 3)
         build_error = None
+        symm_backend = None
         affinity_requested = False
         die_affinity = False
         affinity_error = None
@@ -97,6 +115,9 @@ class TensorRuntime:
             try:
                 from . import blackwell_locality as locality
                 from .blackwell_cutlass import native
+                # Inference (including SGLang) owns its process-wide backend.
+                if training and self.nodes == 1 and self.world > 1:
+                    symm_backend = _training_symm_backend()
                 affinity_requested = locality.requested()
                 die_affinity, affinity_error = locality.status()
                 if affinity_error:
@@ -114,7 +135,7 @@ class TensorRuntime:
             max_tokens=max_tokens, max_saved=max_saved, batch_invariant=batch_invariant,
             fp8_workspace=fp8_workspace, decode_only=decode_only, decode_max_tokens=decode_max_tokens,
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
-            die_affinity=affinity_requested,
+            die_affinity=affinity_requested, symm_backend=symm_backend,
         )
         dist.all_gather_object(requests, (request, build_error, affinity_error), group=group)
         for _, error, _ in requests:
