@@ -2,7 +2,8 @@
 
 WeftMoE 在 Hopper/SM90a 上支持 BF16 和 blockwise FP8，在 Blackwell B300/SM103 上支持 BF16、blockwise FP8 和 NVFP4 routed MoE。
 B300 的 BF16、blockwise FP8 和 NVFP4 在训练与 prefill 中使用 CUTLASS/CuTe 双 SM 专家 GEMM。[B300 安装与调用示例](docs/blackwell.md)
-只替换 routed experts；router、shared expert、attention 和 optimizer 仍由上层框架负责。
+WeftMoE 接管 routed experts。单机 Blackwell 训练时，[MegatronAdapter](docs/integration.md#megatron) 默认尝试融合 BF16 共享专家，并将路由专家的权重梯度直接累加到 Megatron 的 `main_grad`。
+可用 `WEFTMOE_SHARED_EXPERT=0` 和 `WEFTMOE_GRAD_ADD=0` 分别关闭。训练 EPLB 默认关闭。router、attention、梯度同步和 optimizer 仍由框架负责。
 
 B300 默认尝试[双 die 亲和放置](docs/blackwell.md#b300-双-die-亲和)。环境不支持时发出警告并回退到普通权重布局。设置 `WEFTMOE_SM103_DIE_AFFINITY=0` 可跳过探测。
 
