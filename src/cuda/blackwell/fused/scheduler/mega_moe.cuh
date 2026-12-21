@@ -496,9 +496,30 @@ struct MegaMoEScheduler {
         advance_sched_pipeline();
     }
 
-    template <uint32_t FirstN = L1_SHAPE_N, uint32_t SecondN = L2_SHAPE_N, class Tail = decltype(nullptr)>
+    // One deterministic stripe per two-CTA cluster. The out-of-range local
+    // expert id never enters the routed queues, ring credits or token directory.
+    template <BlockPhase Phase, uint32_t Width, uint32_t Depth>
+    CUTLASS_DEVICE void shared_tiles(uint32_t rows) {
+        static_assert(Width % (2 * BLOCK_N) == 0);
+        constexpr uint32_t cols = Width / (2 * BLOCK_N);
+        const uint32_t count = math::ceil_div(rows, BLOCK_M) * cols;
+        for (uint32_t t = blockIdx.x / 2; t < count; t += kNumSMs / 2) {
+            const uint32_t m = t / cols;
+            if constexpr (Phase == BlockPhase::Linear1)
+                task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+            publish_task(task_info_t(Phase, kNumExpertsPerRank, m, t % cols, m,
+                                     cute::min(BLOCK_M, rows - m * BLOCK_M), Width, Depth));
+            if constexpr (Phase == BlockPhase::Linear2)
+                task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+        }
+    }
+
+    template <uint32_t FirstN = L1_SHAPE_N, uint32_t SecondN = L2_SHAPE_N, bool Shared = false,
+              uint32_t SharedJ = L2_SHAPE_K, class Tail = decltype(nullptr)>
     CUTLASS_DEVICE void mainloop(const uint8_t* sm_locality_domains, const int* row_ends = nullptr,
-                                 const uint32_t* counters = nullptr, Tail tail = nullptr) {
+                                 const uint32_t* counters = nullptr, Tail tail = nullptr, uint32_t rows = 0) {
+        if constexpr (Shared)
+            shared_tiles<BlockPhase::Linear1, 2 * SharedJ, L1_SHAPE_K>(rows);
         if constexpr (kNumLocalityDomains == 2) {
             const auto sm = ptx::get_sm_idx();
             sm_locality_domain_idx = sm_locality_domains ? sm_locality_domains[sm] : (sm / 2) % 2;
@@ -560,6 +581,8 @@ struct MegaMoEScheduler {
             }
         }
         // The final unsuccessful claim already owns an empty slot.
+        if constexpr (Shared)
+            shared_tiles<BlockPhase::Linear2, SecondN, SharedJ>(rows);
         publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0));
     }
 };

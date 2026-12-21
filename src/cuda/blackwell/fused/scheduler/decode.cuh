@@ -114,9 +114,9 @@ CUTLASS_DEVICE void wait_for_owners(const layout::Workspace& ws, uint32_t epoch)
 
 // A warp reduces 256 adjacent BF16 columns. Short batches can use many
 // warps per token, without a serial TMA load/barrier pair for every slot.
-template <uint32_t Hidden, uint32_t TopK, uint32_t Owned, uint32_t SMs, uint32_t Warps, uint32_t Groups>
+template <uint32_t Hidden, uint32_t TopK, uint32_t Owned, uint32_t SMs, uint32_t Warps, uint32_t Groups, class Ready = decltype(nullptr)>
 CUTLASS_DEVICE void combine(const layout::MegaMoEBuffer& buffer, void* output,
-                            uint32_t tokens, uint32_t warp, uint32_t epoch) {
+                            uint32_t tokens, uint32_t warp, uint32_t epoch, Ready ready_to_read = nullptr) {
     constexpr uint32_t columns = 32 * 8;
     static_assert(Hidden % columns == 0 && Groups > 0 && Groups <= Hidden / columns);
     const uint32_t lane = ptx::get_lane_idx();
@@ -129,6 +129,8 @@ CUTLASS_DEVICE void combine(const layout::MegaMoEBuffer& buffer, void* output,
         comm::wait_until([&] { return __all_sync(0xffffffff, e < 0 || ptx::ld_acq_sys(ready) == epoch); },
                          [&] { printf("WeftMoE decode combine timeout: token=%u\n", token); });
         __syncwarp();
+        if constexpr (!std::is_same_v<Ready, decltype(nullptr)>)
+            ready_to_read(token, false);
         for (uint32_t col = piece % Groups; col < Hidden / columns; col += Groups) {
             const uint32_t vector = col * 32 + lane;
             float2 acc[4] = {};
@@ -150,6 +152,8 @@ CUTLASS_DEVICE void combine(const layout::MegaMoEBuffer& buffer, void* output,
                 pairs[j] = __float22bfloat162_rn(acc[j]);
             static_cast<uint4*>(output)[static_cast<size_t>(token) * (Hidden / 8) + vector] = out;
         }
+        if constexpr (!std::is_same_v<Ready, decltype(nullptr)>)
+            ready_to_read(token, true);
     }
 }
 

@@ -384,7 +384,7 @@ class TensorRuntime:
 
     def forward_fp8(self, x, routes, gates, weights, *,
                     synchronize=True, retain_backward_state=True,
-                    weight_grad_dtype=torch.float32):
+                    weight_grad_dtype=torch.float32, _placement=None, shared=None):
         """training/decode forward with BF16 or prequantized rowwise FP8Tensor input.
 
         Prepare weights with weftmoe.fp8.prepare_fp8_weights before this call.
@@ -419,6 +419,16 @@ class TensorRuntime:
         # Native calls run on the preparation stream. Include preparation of
         # weights and caller-produced inputs in its dependency chain.
         caller = torch.cuda.current_stream(source.device)
+        if shared is not None:
+            from .shared_expert import SharedBuffers, supported
+            if not isinstance(shared, SharedBuffers) or not supported(self, x, (shared.w1, shared.w2)):
+                raise ValueError("Unsupported shared FP8 training operands")
+        if _placement is not None or shared is not None:
+            from .blackwell_fp8 import BlockFP8Runtime
+            if not (self.training and type(self.native) is BlockFP8Runtime and self.native.local_return):
+                raise ValueError("FP8 placement requires single-node SM103 training")
+            return self.native.forward_fp8(x, routes, gates, weights, synchronize, retain_backward_state,
+                                           weight_grad_dtype == torch.float32, placement=_placement, shared=shared)
         if caller == self.stream:
             return self.native.forward_fp8(x, routes, gates, weights,
                                            synchronize, retain_backward_state,
@@ -448,15 +458,36 @@ class TensorRuntime:
         """Consume BF16 dY. Hopper FP8 also accepts a rowwise FP8Tensor."""
         return self.native.backward(tape, self._backward_input(dy))
 
-    def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True):
+    def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True, shared=None, _placement=None):
         """Enqueue FWD, optionally omitting X/AB for checkpoint's no-grad pass."""
         self._check(x, routes, gates, w1, w2)
+        if shared is not None:
+            from .shared_expert import SharedBuffers, supported
+            if not isinstance(shared, SharedBuffers) or not supported(self, x, (shared.w1, shared.w2)):
+                raise ValueError("Unsupported shared expert buffers")
+        if _placement is not None or shared is not None:
+            return self.native.forward_async(
+                x, routes, gates, w1, w2, retain_backward_state, shared=shared, placement=_placement
+            )
         return self.native.forward_async(
             x, routes, gates, w1, w2, retain_backward_state
         )
 
-    def backward_async(self, tape, dy):
-        """Return stream-ordered gradients; reclaim completed calls without waiting."""
+    def backward_async(self, tape, dy, *, main_grads=None, overwrite=False):
+        """Consume the tape on the preparation stream.
+
+        With main_grads=(fc1_0, ..., fc2_0, ...), accumulate into exclusive
+        BF16/FP32 gradient views and return (dx, dg, None, None). Only set
+        overwrite on a caller-owned first write. Never alias live inputs.
+        """
+        if main_grads is not None:
+            from .gradient_add import supported
+            if not supported(self):
+                raise ValueError("Direct dW accumulation requires single-node Blackwell training")
+            return self.native.backward_async(tape, self._backward_input(dy),
+                                              main_grads=main_grads, overwrite=overwrite)
+        if overwrite:
+            raise ValueError("overwrite requires main_grads")
         return self.native.backward_async(tape, self._backward_input(dy))
 
     def drain(self):
@@ -585,14 +616,9 @@ class _MoE(torch.autograd.Function):
 class _MoEFP8(torch.autograd.Function):
     @staticmethod
     def forward(ctx, runtime, x, routes, gates, w1, w2, weights):
-        if (w1.shape != weights.w1.shape or w2.shape != weights.w2.shape
-                or w1.dtype not in (torch.bfloat16, torch.float32)
-                or w2.dtype not in (torch.bfloat16, torch.float32)
-                or w1.device != x.device or w2.device != x.device):
-            raise ValueError("FP8 autograd requires matching BF16/FP32 parameter tensors")
+        weights.check_masters(x, w1, w2)
         ctx.runtime = runtime
         ctx.save_for_backward(w1, w2)
-        weights.validate_parameters(w1, w2)
         grad_dtype = torch.bfloat16 if w1.dtype == w2.dtype == torch.bfloat16 else torch.float32
         ctx.tape = runtime.forward_fp8(x, routes, gates, weights, weight_grad_dtype=grad_dtype)
         return ctx.tape.output
@@ -606,8 +632,14 @@ class _MoEFP8(torch.autograd.Function):
         return None, dx, None, dg, dw1.to(w1.dtype), dw2.to(w2.dtype), None
 
 
-def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights=None):
-    """Apply the fused operation, preserving router and expert autograd edges."""
+def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights=None,
+        shared_weights=None, shared_gate_weight=None, fuse_shared=True, shared_trace=None):
+    """Apply routed MoE, optionally adding one local bias-free shared SwiGLU.
+
+    shared_weights are canonical [2J,H] and [H,J]. A [1,H] weight gates
+    the shared output with sigmoid(X @ weight.T). Unsupported schedules
+    and fuse_shared=False use an ordinary dense shared branch.
+    """
     if torch.is_grad_enabled() and not runtime.training:
         raise ValueError("Autograd requires a runtime prepared with training=True")
     if prepared_weights is not None:
@@ -616,6 +648,25 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
             if fp8_weights is not None:
                 raise ValueError("Pass one prepared FP8 weight version")
             fp8_weights = prepared_weights
+    if shared_weights is not None:
+        from . import shared_expert
+        shared_expert.validate(x, shared_weights, shared_gate_weight)
+        fused = False
+        if ((fp8_weights is not None) == (getattr(runtime, "precision", "bf16") == "fp8")
+                and shared_expert.training_backend(runtime, x)):
+            prepared = fp8_weights if fp8_weights is not None else prepared_weights
+            routed, shared, fused = shared_expert.training(
+                runtime, x, routes, gates, w1, w2, shared_weights, prepared, shared_trace, fuse_shared
+            )
+        else:
+            if shared_trace is not None:
+                raise ValueError("A shared trace requires fused execution")
+            shared = shared_expert.dense(x, *shared_weights)
+            routed = moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
+                         prepared_weights=None if fp8_weights is not None else prepared_weights)
+        return shared_expert.merge(x, routed, shared, shared_gate_weight, fused=fused)
+    if shared_gate_weight is not None or shared_trace is not None:
+        raise ValueError("Shared gate and trace require shared weights")
     if fp8_weights is not None:
         return _MoEFP8.apply(runtime, x, routes, gates, w1, w2, fp8_weights)
     return _MoE.apply(runtime, x, routes, gates, w1, w2, prepared_weights)

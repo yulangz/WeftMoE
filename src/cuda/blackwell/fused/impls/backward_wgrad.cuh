@@ -31,6 +31,42 @@ CUTLASS_DEVICE void store_gradient_rows(const cute::TmaDescriptor *desc, cutlass
     cute::tma_store_arrive();
 }
 
+// A single ticket owns the entire K reduction for each (expert, row, channel).
+// Pass the parameter views by value, since DDP stores them in bucket order
+// (possibly reversed, padded or split across allocations). No device list or
+// launch-time H2D copy is needed. Word zero explicitly requests overwrite.
+template <int Count> struct GradientTargets {
+    uintptr_t words[1 + Count];
+};
+
+template <int M, int Threads, class Grad>
+CUTLASS_DEVICE void add_gradient_rows(Grad *base, const cutlass::bfloat16_t *output, unsigned width,
+                                       unsigned channel, unsigned rows, unsigned tid, bool overwrite) {
+    if (channel >= width)
+        return;
+    // Consume the same rounded BF16 tile as the original TMA store. Accumulate
+    // in the destination precision, exactly as main_grad.add_(param.grad).
+    const unsigned col = (tid % 16) * 8;
+    for (unsigned r = tid / 16; r < rows; r += Threads / 16) {
+        const uint4 src = *reinterpret_cast<const uint4 *>(output + expert_output_offset<M>(r, col));
+        auto *values = reinterpret_cast<const cutlass::bfloat16_t *>(&src);
+        Grad *dst = base + r * width + channel + col;
+        constexpr int count = 16 / sizeof(Grad);
+#pragma unroll
+        for (int j = 0; j < 8; j += count) {
+            auto *ptr = reinterpret_cast<uint4 *>(dst + j);
+            uint4 data = overwrite ? uint4{} : *ptr;
+            auto *lanes = reinterpret_cast<Grad *>(&data);
+#pragma unroll
+            for (int i = 0; i < count; ++i) {
+                float dw = float(values[j + i]);
+                lanes[i] = Grad(overwrite ? dw : float(lanes[i]) + dw);
+            }
+            *ptr = data;
+        }
+    }
+}
+
 // Every producer of these panels is a prior dGrad task or an independent
 // input conversion. A dW loader can therefore acquire the whole reduction
 // before issuing its first TMA. Distribute the checks over the loader warp.

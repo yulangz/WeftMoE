@@ -139,7 +139,7 @@ def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
 
 @cache
 def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0,
-            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0):
+            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0, shared_mode=0):
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
     store = 8 if m == 16 else 16 if m <= 64 else 32 if m <= 192 else 24 if fp4 else 40
     store2 = 8 if fp4 and m == 240 else store
@@ -187,6 +187,12 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     if fp4:
         args.append(int(exact))
     args.extend([decode_capacity, 0, 0, forward_wave_blocks, int(die_affinity), groups, int(bounded), active_ring or ring])
+    if shared_mode:
+        if shared_mode == 4 and (fp4 or i not in (512, 1024)):
+            raise ValueError("Mode 4 requires BF16 routed weights and I=512 or 1024")
+        if (fp4 and k != 256) or decode_capacity or groups or shared_mode not in (1, 2, 3, 4, 5, 6):
+            raise ValueError("Shared expert requires BF16 or K256 NVFP4 training")
+        args.append(shared_mode)
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -242,7 +248,7 @@ def _compile(code, device, smem, sms, *, gin=False):
 
 
 @cache
-def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False):
+def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False, grad_bytes=0):
     m, k = (128, 128) if fp4 else (256, 64)
     if fp4:
         stage_bytes = (m // 2 + 128) * (k // 2) + 16 * k + 16
@@ -256,12 +262,12 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
     code = (
         '#include "fused/impls/backward.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
-        f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left}>; }}\n"
+        f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left},{grad_bytes}>; }}\n"
     )
     return _compile(code, device, smem, sms, gin=gin), m, k
 
 
-def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=()):
+def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=(), placement=None, remote_dw=None, main_grads=None, overwrite=False):
     """Dispatch dY, compute expert gradients and combine source slots in one launch."""
     b = rt.buffer
     rows, h = len(x), b.hidden
@@ -299,7 +305,17 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
             high = ptrs((hi2, None, hi1, None))
         fc2, fc1 = (recv, w2, None, None), (dab, w1, None, None)
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
-    dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
+    grad_bytes, targets = 0, [0]
+    if main_grads is None:
+        if overwrite:
+            raise ValueError("overwrite requires main_grads")
+        dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
+    else:
+        from .gradient_add import destinations
+        if windows:
+            raise ValueError("Direct dW accumulation requires single-node training")
+        grad_bytes, targets = destinations(main_grads, experts, h, i, device, overwrite)
+        dw1, dw2 = None, None
     partial = gates.new_empty((rows, i // 128))
     counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128), device=device, dtype=torch.int32)
     dx = dy.new_empty(dy.shape)
@@ -328,11 +344,13 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
         cap,
         topk,
         *(dy.stride() if dy is not None else (0, 0)),
+        placement.data_ptr() if placement is not None else 0,
+        remote_dw.data_ptr() if remote_dw is not None else 0,
     ]
     with torch.cuda.device(device):
         sms = torch.cuda.get_device_properties(device).multi_processor_count if windows else b.sms
         kernel, m, k = _backward_kernel(
-            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows)
+            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows), grad_bytes
         )
         kernel.backward(
             b.fp4,
@@ -358,7 +376,10 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
             left,
             b.domains.data_ptr() if b.die_affinity else 0,
             windows,
+            targets,
         )
+        if main_grads is not None:
+            torch.autograd.graph.increment_version(main_grads)
     return dx, dg, dw1, dw2
 
 
@@ -462,7 +483,7 @@ class ExpertWorkspace:
         self.handle = self.buffer = self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
 
-def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0)):
+def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0), shared=None, shared_x=None):
     b = workspace
     rows = y.size(0)
     if rows > b.logical_capacity:
@@ -494,7 +515,9 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         bool(saved),
         b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
         min(wave, active_ring // m) if wave else 0, b.die_affinity,
-        decode_capacity, 0 if saved else combine_groups(rows, b.hidden), b.layout.bounded and not decode_capacity, active_ring,
+        decode_capacity, 0 if saved or shared is not None else combine_groups(rows, b.hidden),
+        b.layout.bounded and not decode_capacity, active_ring,
+        *(() if shared is None else (shared.kernel_mode,)),
     )
     extra = [0, 0]
     if local:
@@ -509,6 +532,10 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
                    else [first.data_ptr(), 0, second.data_ptr(), 0])
     saved_ptrs = [t.data_ptr() for t in saved] if saved else [0] * 7
     saved_ptrs.append(saved_ptrs[3] + len(saved[3]) * (b.hidden // 2) if b.fp4 and saved else 0)
+    shared_ptrs = [] if shared is None else shared.pointers(b, rows, m, bool(saved))
+    if shared is not None and b.fp4:
+        # Unlike BF16, the symmetric workspace holds only packed X and scales.
+        shared_ptrs.append(shared_x.data_ptr())
     kernel.run(
         b.layout,
         b.peers,
@@ -525,4 +552,5 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         tensor_scales,
         torch.cuda.current_stream(b.device).cuda_stream,
         len(saved[3]) if saved else 0,
+        shared_ptrs,
     )

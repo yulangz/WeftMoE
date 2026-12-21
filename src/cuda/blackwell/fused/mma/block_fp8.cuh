@@ -227,7 +227,8 @@ CUTLASS_DEVICE void load(auto &s, auto &pipe, const Maps &maps, const Args &a, c
     }
 }
 
-CUTLASS_DEVICE void store_accum(uint32_t tmem, int offset, int valid_rows, float *dst, int stride) {
+template <class Grad>
+CUTLASS_DEVICE void store_accum(uint32_t tmem, int offset, int valid_rows, Grad *dst, int stride, bool overwrite) {
     int warp = (threadIdx.x - 256) / 32, lane = threadIdx.x % 32, c = warp % 4 * 32 + lane;
     for (int row = warp / 4 * 8; row < valid_rows; row += 16) {
         uint32_t x[8];
@@ -235,8 +236,11 @@ CUTLASS_DEVICE void store_accum(uint32_t tmem, int offset, int valid_rows, float
                                               x[7]);
         cutlass::arch::fence_view_async_tmem_load();
         CUTLASS_PRAGMA_UNROLL
-        for (int j = 0; j < 8; ++j)
-            dst[int64_t(row + j) * stride + c] = __uint_as_float(x[j]);
+        for (int j = 0; j < 8; ++j) {
+            auto &out = dst[int64_t(row + j) * stride + c];
+            const float dw = __uint_as_float(x[j]);
+            out = Grad(overwrite ? dw : float(out) + dw);
+        }
     }
     ptx::tcgen05_before_thread_sync();
 }
