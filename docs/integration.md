@@ -241,7 +241,13 @@ AREAL_USE_WEFTMOE: "1"
 
 如使用源码，启动前可把仓库根目录加入 `PYTHONPATH`，也可用 WeftMoE 的 `tools/with_weftmoe.py` 包裹原启动命令。为远端 worker 挂载同一路径，确认调度器保留所需环境变量。若调度器重建环境，请在两端显式传入完整 `PYTHONPATH`、工具链及库路径。将 Triton 缓存留在节点本地。AReaL v1 launcher 默认由 `AREAL_CACHE_DIR` 生成该路径，worker 的 `TRITON_CACHE_DIR` 可覆盖它。可选的共享缓存、命中日志和训练预热见[缓存与预热](blackwell.md#缓存与预热)。
 
-部分旧版 `examples/weftmoe/run.sh` 在启动 Python 前强制检查扩展文件。此时直接使用该脚本末尾的 Python 训练入口和同一配置，保留试验环境、鉴权和模型路径设置。WeftMoE 无法在导入前改变外部 shell 检查。Hopper 配置见[使用说明](usage.md#hopper-安装与自动编译)。
+[AReaL #1891 的启动脚本](https://github.com/areal-project/AReaL/blob/088ba9e4c4e50b80a827f9002dd61d31de54b430/examples/weftmoe/run.sh) 已允许扩展路径留空，默认调用 `examples/cpu_staged_offload/dapo-math_rl_cpu_staged.py`。准备好 AReaL、模型、数据及原训练环境后，可直接使用源码启动。
+
+```bash
+python /path/to/WeftMoE/tools/with_weftmoe.py bash /path/to/AReaL/examples/weftmoe/run.sh bf16
+```
+
+脚本将显式设置的 `WEFTMOE_ROOT`、`TORCH_EXTENSIONS_DIR` 和 `CUTLASS_INCLUDE_DIR` 传给两端，将共享专家、梯度直写和对称显存后端的覆盖项传给 actor。Hopper 配置见[使用说明](usage.md#hopper-安装与自动编译)。
 
 使用双域 BF16 时，配套 AReaL adapter 通过 `canonical_weights` 上下文提交 AWEX 在线更新。
 
