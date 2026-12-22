@@ -77,6 +77,21 @@ torchrun --standalone --nproc-per-node=8 tests/torchrun_megatron_adapter.py
 使用配套 AReaL 和 AWEX 时，加入 `TEST_STAGED_ADAMW=1 TEST_FP32_MASTER=1 TEST_AWEX_EXPORT=1`
 可检查两轮 BF16 发布。测试以本地应答代替元数据服务，在独立进程中读取 CUDA IPC 导出。
 
+在同一适配器上单独切换共享融合时，省略 `TEST_GRAD_ADD`。下面的命令先比较梯度直加与普通 dW，
+再比较串行和融合共享专家的前反向。共享对照使用编译版 SwiGLU，要求输出、输入梯度和参数梯度逐位一致，
+并检查两个分支均实际执行。非逐位对照中，同一适配器的相对 L2 误差上限为 2.5%，
+只有 FP8 对原生 Megatron 的 BF16 参考使用量化误差阈值。
+
+```bash
+unset WEFTMOE_FP8 WEFTMOE_NVFP4 WEFTMOE_SHARED_EXPERT WEFTMOE_GRAD_ADD TEST_GRAD_ADD
+for precision in fp8 nvfp4; do
+  torchrun --standalone --nproc-per-node=8 tests/torchrun_lowp_gradient_add.py --precision "$precision"
+  env "WEFTMOE_${precision^^}=1" TEST_DDP=1 TEST_REFERENCE_ADAPTER=1 TEST_RECOMPUTE=1 \
+    TEST_SHARED=1 TEST_COMPILED_SWIGLU=1 TEST_TOKENS=256 \
+    torchrun --standalone --nproc-per-node=8 tests/torchrun_megatron_adapter.py
+done
+```
+
 ### 精度与权重生命周期
 
 设置 `WEFTMOE_FP8=1`（或 `MegatronAdapter(..., fp8=True)`）启用 routed experts 的

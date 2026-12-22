@@ -63,6 +63,7 @@ def main():
     recompute = os.environ.get("TEST_RECOMPUTE") == "1"
     reference_adapter = os.environ.get("TEST_REFERENCE_ADAPTER") == "1"
     test_shared = os.environ.get("TEST_SHARED") == "1"
+    compare_shared = test_shared and reference_adapter and not test_grad
     compiled_swiglu = os.environ.get("TEST_COMPILED_SWIGLU") == "1"
     use_checkpoint = recompute
     parallel_state.initialize_model_parallel(
@@ -367,8 +368,14 @@ def main():
             if step == 0:
                 adapter.enable_eplb(min_gain=1)
             adapter.eplb.set_mode("off")
+        if compare_shared:
+            before = adapter.path_counts.copy()
         reference = run(x)
         backward(reference, dy)
+        if compare_shared:
+            serial = adapter.path_counts - before
+            assert serial["shared_serial"] and not serial["shared_kernel"]
+            before = adapter.path_counts.copy()
         expected = {
             name: gradient(p).clone()
             for name, p in model.named_parameters()
@@ -431,6 +438,17 @@ def main():
         for name, a, b in pairs:
             _check_pair(step, name, a, b, fp8=adapter.fp8, reference_adapter=reference_adapter,
                         exact=test_grad or (compiled_swiglu and test_shared and reference_adapter))
+        if compare_shared:
+            fused = adapter.path_counts - before
+            assert fused["shared_kernel"] and not fused["shared_serial"]
+            # DDP preallocates main_grad even for unused parameters. Require a
+            # real signal on both shared matrices and the output gate per layer.
+            for key in ("linear_fc1.weight", "linear_fc2.weight", "gate_weight"):
+                grads = [g for name, g in expected.items() if name.endswith("shared_experts." + key)]
+                assert len(grads) == len(model) and all(g.count_nonzero() for g in grads), key
+            print(dist.get_rank(), "SHARED_PARITY_PASS", adapter.runtime.precision, "step", step,
+                  "serial", serial["shared_serial"], "kernel", fused["shared_kernel"],
+                  "exact", compiled_swiglu, flush=True)
         if ddp is not None and not (use_muon or staged_adamw):
             for p in model.parameters():
                 p.grad = p.main_grad.to(p.dtype)
