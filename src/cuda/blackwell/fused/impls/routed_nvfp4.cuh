@@ -309,7 +309,7 @@ routed_nvfp4(void* y,
         kNumExpertsPerRank,
         kNumSMs, kNumRanks,
         kNumRingBlocks, kBounded && !kDieAffinity ? 1 : columns.domains, (kDecodeCapacity != 0),
-        kStaticRaster, kForwardWaveBlocks, kBounded, /*kGuardSteals=*/true>(
+        kStaticRaster, kForwardWaveBlocks, kBounded>(
             workspace,
             shared_storage.task_info_full_barriers,
             shared_storage.task_info_empty_barriers,

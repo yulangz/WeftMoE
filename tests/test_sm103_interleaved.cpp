@@ -39,6 +39,10 @@ int main() {
     static_assert(producer.first && producer.block == 69 && producer.column == 6);
     static_assert(2348 < interleaved_drain<33, 1>(70, 4));
     check<33, 1>(70, 8, 4);
+    // Bounded FP8 inference with an uneven split across the two domains.
+    constexpr ScheduleColumns fp8(2 * 640, 1024, true);
+    static_assert(fp8.domains == 2 && fp8.first == 1536 && fp8.second == 1024);
+    check<3, 2>(44, 11, 5);
     for (unsigned ring = 1; ring <= 32; ++ring)
         for (unsigned blocks : {ring + 1, 2 * ring, 5 * ring + 3})
             for (unsigned lead = 0; lead < ring; ++lead) {

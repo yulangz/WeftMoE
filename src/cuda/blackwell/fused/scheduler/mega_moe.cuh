@@ -260,7 +260,7 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumExpertsPerRank,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster, uint32_t kForwardWaveBlocks,
-          bool kBounded = false, bool kGuardSteals = false,
+          bool kBounded = false,
           uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
@@ -503,7 +503,7 @@ struct MegaMoEScheduler {
         // A cluster can have two outstanding tasks. Stealing a remote FC1
         // behind a local FC2 that waits for it creates a cycle. Only steal
         // from the FC2-only suffix, after both domains have claimed all FC1s.
-        const uint32_t steal_begin = kGuardSteals ? interleaved_drain<a, b>(num_total_m_blocks, lead) : 0;
+        const uint32_t steal_begin = interleaved_drain<a, b>(num_total_m_blocks, lead);
         uint32_t ticket, domain;
         if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain, steal_begin))
             return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
