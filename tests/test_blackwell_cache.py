@@ -27,6 +27,45 @@ def test_default_private_directory_and_explicit_root(tmp_path, monkeypatch):
     assert cache.binary_root() == tmp_path / "override/blackwell"
 
 
+@pytest.mark.parametrize("suffix,module", [(".so", "worker_v1"), (".cubin", None)])
+@pytest.mark.parametrize("mask", [0o022, 0o027, 0o077])
+def test_read_only_hit_respects_publisher_umask(tmp_path, monkeypatch, suffix, module, mask):
+    target = tmp_path / ("worker" + suffix)
+
+    def build(work):
+        path = work / "out"
+        path.write_bytes(b"complete")
+        return path, module
+
+    previous = os.umask(mask)
+    try:
+        assert cache.artifact(target, build) == module
+    finally:
+        os.umask(previous)
+    for path in (target, target.with_suffix(".json")):
+        assert path.stat().st_mode & 0o777 == 0o666 & ~mask
+    # Simulate a prewarmed image without a writable directory, even as root.
+    lock = target.with_suffix(".lock")
+    lock.unlink()
+    monkeypatch.setattr(Path, "mkdir", lambda *a, **kw: pytest.fail("mkdir on hit"))
+    monkeypatch.setattr(cache, "_acquire", lambda *a: pytest.fail("lock on hit"))
+    assert cache.artifact(target, lambda _: pytest.fail("built on hit")) == module
+    assert not lock.exists()
+
+
+def test_recheck_artifact_after_concurrent_replace(tmp_path, monkeypatch):
+    target = tmp_path / "worker.cubin"
+    source = tmp_path / "image"
+    source.write_bytes(b"complete")
+    cache.artifact(target, lambda _: (source, None))
+    reads = Mock(side_effect=[OSError(errno.ESTALE, "stale"), source.read_bytes()])
+    locks = Mock(wraps=cache._acquire)
+    monkeypatch.setattr(Path, "read_bytes", reads)
+    monkeypatch.setattr(cache, "_acquire", locks)
+    cache.artifact(target, lambda _: pytest.fail("missed concurrent publish"))
+    assert reads.call_count == 2 and locks.call_count == 1
+
+
 def test_failed_builder_and_corruption(tmp_path):
     target = tmp_path / "kernel.cubin"
 

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import secrets
 import shutil
 import sysconfig
 import tempfile
@@ -62,9 +63,9 @@ def binary_root():
 
 
 def _publish(target, data):
-    # Even on a shared cache the rename must stay on the destination filesystem.
-    stream = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
-    temporary = Path(stream.name)
+    # Create beside the destination with the writer's umask and directory ACL.
+    temporary = target.parent / f".weft-{secrets.token_hex(16)}.tmp"
+    stream = temporary.open("xb")
     try:
         with stream:
             stream.write(data)
@@ -85,23 +86,36 @@ def _acquire(lock, operation=fcntl.LOCK_EX):
             time.sleep(.1)
 
 
+def _verified(target):
+    try:
+        record = json.loads(target.with_suffix(".json").read_text())
+        module = record["module"]
+        valid = (isinstance(module, str) and module.startswith(target.stem)
+                 if target.suffix == ".so" else module is None)
+        if (valid and record["key"] == target.name and record["size"] == target.stat().st_size > 0
+                and record["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()):
+            report("cache hit %s", target)
+            return record
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 def artifact(target, build):
-    """Serialize builders per key. The .lock inode is permanent, ownership is not."""
+    """Read verified hits without writes. Serialize builders per key on misses."""
+    try:
+        if (record := _verified(target)) is not None:
+            return record["module"]
+    except OSError as error:
+        # A concurrent rename on a shared mount can invalidate an open handle.
+        if error.errno != errno.ESTALE:
+            raise
     target.parent.mkdir(parents=True, exist_ok=True)
-    ready = target.with_suffix(".json")
     with target.with_suffix(".lock").open("a") as lock:
         _acquire(lock)
-        try:
-            record = json.loads(ready.read_text())
-            module = record["module"]
-            valid = (isinstance(module, str) and module.startswith(target.stem)
-                     if target.suffix == ".so" else module is None)
-            if (valid and record["key"] == target.name and record["size"] == target.stat().st_size > 0
-                    and record["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()):
-                report("cache hit %s", target)
-                return module
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
-            pass
+        # Another builder may have published between our two reads.
+        if (record := _verified(target)) is not None:
+            return record["module"]
         report("building %s", target)
         # A killed process can strand a PyTorch FileBaton in this directory.
         # A subsequent attempt gets a new directory and never waits on it.
@@ -112,7 +126,7 @@ def artifact(target, build):
                 raise RuntimeError(f"Empty WeftMoE build output for {target}")
             record = dict(key=target.name, size=len(data), sha256=hashlib.sha256(data).hexdigest(), module=module)
             _publish(target, data)
-            _publish(ready, json.dumps(record).encode())
+            _publish(target.with_suffix(".json"), json.dumps(record).encode())
             return module
 
 
