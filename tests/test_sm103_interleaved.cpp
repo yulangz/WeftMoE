@@ -43,6 +43,16 @@ int main() {
     constexpr ScheduleColumns fp8(2 * 640, 1024, true);
     static_assert(fp8.domains == 2 && fp8.first == 1536 && fp8.second == 1024);
     check<3, 2>(44, 11, 5);
+    // Both stages have a padded column. A cluster with the final FC2
+    // cannot steal the peer's last real FC1 column for the same block.
+    constexpr ScheduleColumns wide(2 * 1408, 2304, true);
+    static_assert(wide.domains == 2 && wide.first == 3072 && wide.second == 2560);
+    constexpr auto last_fc2 = interleaved_tile<6, 5>(2199, 200, 20);
+    constexpr auto peer_fc1 = interleaved_tile<6, 5>(2093, 200, 20);
+    static_assert(!last_fc2.first && last_fc2.block == 199);
+    static_assert(peer_fc1.first && peer_fc1.block == last_fc2.block && peer_fc1.column == 4);
+    static_assert(2093 < interleaved_drain<6, 5>(200, 20));
+    check<6, 5>(200, 40, 20);
     for (unsigned ring = 1; ring <= 32; ++ring)
         for (unsigned blocks : {ring + 1, 2 * ring, 5 * ring + 3})
             for (unsigned lead = 0; lead < ring; ++lead) {

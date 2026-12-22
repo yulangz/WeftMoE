@@ -14,20 +14,22 @@ from weftmoe.runtime import TensorRuntime
 
 
 @torch.no_grad()
-def check(precision, rank, device, *, n=641, h=2048, i=512):
+def check(precision, rank, device, *, n=641, h=2048, i=512, capacity=None, ring_bytes=None):
     world = dist.group.WORLD
     k, experts = 4, 32
     owned = experts // world.size()
+    capacity = n if capacity is None else capacity
     args = dict(group=world, experts=experts, top_k=k, hidden=h, intermediate=i,
-                max_tokens=n, max_rows=n * k * world.size(), training=False,
+                max_tokens=capacity, max_rows=capacity * k * world.size(), training=False,
                 precision=precision, decode_max_tokens=0)
     reference = TensorRuntime(**args)
     # Restrict only the second runtime's layout. The same JIT, routing and
     # synchronization code runs as when a production ring exceeds 3 GiB.
     host = bc.native()
     name = "fp8_ring" if precision == "fp8" else "Workspace"
-    budget = (10 if precision == "bf16" else 5) << 20
-    with patch.object(host, name, partial(getattr(host, name), _test_ring_bytes=budget)):
+    if ring_bytes is None:
+        ring_bytes = (10 if precision == "bf16" else 5) << 20
+    with patch.object(host, name, partial(getattr(host, name), _test_ring_bytes=ring_bytes)):
         bounded = TensorRuntime(**args)
 
     affinity = os.environ.get("WEFTMOE_SM103_DIE_AFFINITY", "1") == "1"
@@ -88,6 +90,7 @@ def check(precision, rank, device, *, n=641, h=2048, i=512):
               "blocks", blocks, "slots", slots, "reference", ref_slots, flush=True)
     bounded.close()
     reference.close()
+    return blocks, slots
 
 
 if __name__ == "__main__":
@@ -100,4 +103,9 @@ if __name__ == "__main__":
     # With die affinity five FC1 clusters are padded to six. One queue
     # can exhaust its work while the other still owns FC1 producers.
     check("fp8", dist.get_rank(), device, n=321, h=1024, i=640)
+    # Pad both FC1 and FC2 (11 -> 12 and 9 -> 10 clusters with affinity).
+    # Reserve extra capacity in both runtimes so only the 40-slot ring wraps.
+    layout = check("fp8", dist.get_rank(), device, n=1584, h=2304, i=1408,
+                   capacity=9216, ring_bytes=38 << 20)
+    assert layout == (200, 40), layout
     dist.destroy_process_group()
