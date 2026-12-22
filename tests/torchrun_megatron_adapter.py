@@ -23,6 +23,22 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from weftmoe.megatron import MegatronAdapter
 
 
+def _check_pair(step, name, a, b, *, fp8, reference_adapter, exact):
+    assert torch.isfinite(a).all() and torch.isfinite(b).all(), (step, name)
+    if exact:
+        assert torch.equal(a, b), (step, name, (a.float() - b.float()).abs().max().item())
+        return
+    # Only the native Megatron reference includes the FP8 vs BF16 quantization gap.
+    if fp8 and not reference_adapter:
+        diff = ((a.double() - b.double()).square().sum()
+                / (a.double().square().sum() + b.double().square().sum()).clamp_min(1e-30))
+        assert diff < 5e-3, (step, name, "diff", diff.item())
+        return
+    error = (a.float() - b.float()).square().mean().sqrt()
+    scale = b.float().square().mean().sqrt().clamp_min(1e-10)
+    assert error / scale <= 0.025, (step, name, (error / scale).item(), (a.float() - b.float()).abs().max().item())
+
+
 def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
@@ -413,26 +429,8 @@ def main():
             if name in expected
         ]
         for name, a, b in pairs:
-            if test_grad or (compiled_swiglu and test_shared and reference_adapter):
-                assert torch.equal(a, b), (step, name, (a.float() - b.float()).abs().max().item())
-            assert torch.isfinite(a).all() and torch.isfinite(b).all(), (step, name)
-            if adapter.fp8:
-                diff = ((a.double() - b.double()).square().sum()
-                        / (a.double().square().sum() + b.double().square().sum()).clamp_min(1e-30))
-                if diff >= 5e-3:
-                    raise AssertionError((step, name, "diff", diff.item()))
-                continue
-            error = (a.float() - b.float()).square().mean().sqrt()
-            scale = b.float().square().mean().sqrt().clamp_min(1e-10)
-            if error / scale > 0.025:
-                raise AssertionError(
-                    (
-                        step,
-                        name,
-                        (error / scale).item(),
-                        (a.float() - b.float()).abs().max().item(),
-                    )
-                )
+            _check_pair(step, name, a, b, fp8=adapter.fp8, reference_adapter=reference_adapter,
+                        exact=test_grad or (compiled_swiglu and test_shared and reference_adapter))
         if ddp is not None and not (use_muon or staged_adamw):
             for p in model.parameters():
                 p.grad = p.main_grad.to(p.dtype)

@@ -8,6 +8,23 @@ import torch
 from weftmoe.megatron import MegatronAdapter
 
 
+def test_fp8_adapter_comparison():
+    pytest.importorskip("megatron.core")
+    from torchrun_megatron_adapter import _check_pair
+
+    def compare(delta, reference_adapter=True, exact=False):
+        ref = torch.ones(8)
+        _check_pair(0, "dx", ref + delta, ref, fp8=True, reference_adapter=reference_adapter, exact=exact)
+
+    compare(0.05, reference_adapter=False)
+    with pytest.raises(AssertionError):
+        compare(0.05)
+    compare(0.01)
+    with pytest.raises(AssertionError):
+        compare(0.01, exact=True)
+    compare(0, exact=True)
+
+
 def make_layer():
     moe = pytest.importorskip("megatron.core.transformer.moe.moe_layer")
     layer = moe.MoELayer.__new__(moe.MoELayer)
