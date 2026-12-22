@@ -56,6 +56,11 @@ WeftMoE 替换 `MoELayer` 的 routed experts。Megatron 仍负责路由、DDP �
 
 可选的 EPLB 交换策略要求单机 EP8、双 die 亲和、BF16 或 block FP8、PP=CP=1，支持 TP1 或 TP2/4/8 配合 sequence parallel。
 可用 `controller = adapter.enable_eplb()` 按实际路由交换计算权重，或通过 `controller.attach_attention()` 使用路由回放预取。
+每层每次前向消费外部或回放预取时，交换和副本策略都会在 EP 组执行一次 `all_reduce(MAX)`，
+再用 `flag.item()` 将结果读回主机。这会等待调用流上此前提交的工作完成，可能减少预取与计算的重叠。
+检查放在消费时，才能让所有秩在下一个集合通信前一致拒绝预取后版本、存储或绑定已变化的权重。
+按当前路由即时规划和默认关闭 EPLB 的路径不执行这次主机同步。
+
 梯度在 DDP 通知前归还原参数所在的 rank。使用外部优化器时，在写入权重前调用 `adapter.before_optimizer_step()`，
 更新后调用 `adapter.weights_updated()`。实验性的 `policy="replica"` 只支持单机 EP8、TP1、常驻 BF16 权重，
 需关闭梯度直加且不能绑定 FP32 master。
