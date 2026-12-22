@@ -18,7 +18,7 @@ from benchmarks.workload import make_workload
 from tools.autotune_common import publish_profile
 from weftmoe.blackwell import _stage_inputs, prepare_bf16_weights
 from weftmoe.blackwell_backward import checkpoint
-from weftmoe.blackwell_cutlass import ExpertWorkspace, launch, tile_m
+from weftmoe.blackwell_cutlass import ExpertWorkspace, forward_profile_path, launch, tile_m
 from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights, stage_nvfp4
 
 
@@ -222,7 +222,8 @@ if __name__ == "__main__":
     parser.add_argument("--confirm-samples", type=int, default=9)
     parser.add_argument("--replays", type=int, default=20)
     parser.add_argument(
-        "--output", type=Path, help="Merge confirmed winners into this forward profile"
+        "--output", type=Path, default=forward_profile_path(),
+        help="Merge confirmed winners into this profile (default: the runtime's forward table)"
     )
     parser.add_argument(
         "--min-gain",

@@ -4,7 +4,7 @@
 并使用一致的 tune 表和编译环境。默认在首次准备 runtime 时自动编译；`WEFTMOE_TENSOR_EXTENSION` 仅用于显式固定已有扩展。adapter 归 WeftMoE；
 RL 启动、调度、权重同步及共卡生命周期 hook 归 AReaL，不需要把 CUDA 实现复制进框架。
 
-多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
+Hopper 多机冷启动建议先在每个节点执行[无 process-group 的 JIT 预热](usage.md#多机启动前预热)，参数与实际 worker 一致；否则命中缓存的节点可能在 collective 中等到首次编译超出框架设置的 timeout。不同 native 库的 session 无法共用，runtime 会明确警告并重新创建通信资源。
 
 SM103 的跨机 FP8 GIN 路径仍待物理多机验证。试验时在所有 EP rank 设置 `WEFTMOE_EXPERIMENTAL_SM103_FP8_GIN=1`，默认关闭。
 
@@ -22,13 +22,77 @@ adapter.prepare()
 # 整个引擎退出时：adapter.close()
 ```
 
-替换范围是 `MoELayer` 的 routed experts。router 和 shared experts 仍由 Megatron 执行，
-返回普通 parameter gradients，沿用 DDP hooks。多层共享固定的 expert 参数拼接缓冲区和通信 runtime。
+WeftMoE 替换 `MoELayer` 的 routed experts。Megatron 仍负责路由、DDP 同步和参数更新。
+多层共享固定的 expert 参数拼接缓冲区和通信 runtime。
 `max_tokens` 应是 TP/CP 切分后本 rank 实际进入 MoE 的最大行数，不是全局序列总长。
 
 要求 ETP=1、BF16、无 bias 的 SwiGLU；关闭 `overlap_param_gather` 和 shared-expert overlap。
 当前 adapter 不支持 latent MoE、input-probability placement、激活 clamp/offset 或部分 MoE 重算。
 支持整层 checkpoint：首次 `no_grad` FWD 不保存 X/GU，BWD 中重算 FWD 时才保存。
+
+### 单机 Blackwell 训练
+
+`MegatronAdapter` 按层判断是否能使用下列优化。显式构造参数优先于环境变量。
+可通过 `adapter.path_counts` 查看 `shared_kernel`、`shared_serial`、`direct` 和 `ordinary` 的调用次数。
+
+| 功能 | 默认行为 | 关闭方式 |
+| --- | --- | --- |
+| BF16 共享专家 | 将共享 FC1 和 FC2 调度到路由专家的前向核中，保留门控与独立的反向梯度 | `fuse_shared=False` 或 `WEFTMOE_SHARED_EXPERT=0` |
+| 路由专家梯度累加 | 直接向 Megatron DDP 的 BF16 或 FP32 `main_grad` 加入本微批的 BF16 权重梯度 | `fuse_grad_add=False` 或 `WEFTMOE_GRAD_ADD=0` |
+| 训练 EPLB | 关闭。所有 EP rank 显式调用 `adapter.enable_eplb()` 后才分配交换缓冲区 | `adapter.disable_eplb()` |
+
+共享分支要求标准 `SharedExpertMLP`、与路由专家匹配的中间维和 BF16 权重。TP 大于 1 时需要 sequence parallel。
+自定义共享模块、单独重算共享专家或不支持的布局沿用 Megatron 共享分支。路由专家可使用 BF16、block FP8 或 NVFP4。
+
+梯度直加要求普通 Megatron-Core DDP 管理的独占参数和连续、互不重叠、16 字节对齐的梯度矩阵。
+每步照常调用 `ddp.zero_grad_buffer()`，非末微批使用 `ddp.no_sync()`。直加后仍由 DDP post-hook 标记就绪。
+部分求导、参数钩子、延迟计算权重梯度和不支持的梯度布局走普通 dW 路径。已释放的梯度存储必须先恢复。
+请勿把同一参数用于额外的损失项或在 DDP hook 之前读取占位梯度。
+
+对于 Ray 等每个训练进程只看到一张 GPU 的环境，单机多秩 EP 在首次分配对称显存前自动选择 NCCL，
+保留已选的 NCCL 或 NVSHMEM 后端。多卡可见时默认沿用原后端。可用 `WEFTMOE_SYMM_BACKEND` 显式指定训练后端。
+所有 EP rank 应使用一致配置，并确保 PyTorch 和 NCCL 支持所选后端。后端是进程级设置，首次使用后无法切换。
+单秩、跨机和 SGLang 推理不触发此选择。
+
+可选的 EPLB 交换策略要求单机 EP8、双 die 亲和、BF16 或 block FP8、PP=CP=1，支持 TP1 或 TP2/4/8 配合 sequence parallel。
+可用 `controller = adapter.enable_eplb()` 按实际路由交换计算权重，或通过 `controller.attach_attention()` 使用路由回放预取。
+每层每次前向消费外部或回放预取时，交换和副本策略都会在 EP 组执行一次 `all_reduce(MAX)`，
+再用 `flag.item()` 将结果读回主机。这会等待调用流上此前提交的工作完成，可能减少预取与计算的重叠。
+检查放在消费时，才能让所有秩在下一个集合通信前一致拒绝预取后版本、存储或绑定已变化的权重。
+按当前路由即时规划和默认关闭 EPLB 的路径不执行这次主机同步。
+
+梯度在 DDP 通知前归还原参数所在的 rank。使用外部优化器时，在写入权重前调用 `adapter.before_optimizer_step()`，
+更新后调用 `adapter.weights_updated()`。实验性的 `policy="replica"` 只支持单机 EP8、TP1、常驻 BF16 权重，
+需关闭梯度直加且不能绑定 FP32 master。
+
+在已安装 Megatron-Core、Transformer Engine 的八卡 B300 上，可比较两个微批的普通 dW 和直加结果。
+
+```bash
+TEST_DDP=1 TEST_REFERENCE_ADAPTER=1 TEST_RECOMPUTE=1 TEST_SHARED=1 TEST_GRAD_ADD=1 \
+TEST_EXPERTS=256 TEST_TOP_K=8 TEST_TOKENS=256 \
+torchrun --standalone --nproc-per-node=8 tests/torchrun_megatron_adapter.py
+```
+
+分别追加 `TEST_GRAD_FALLBACK=1` 或 `TEST_EPLB=1` 可检查第二个微批回退或显式启用专家交换。
+使用配套 AReaL 和 AWEX 时，加入 `TEST_STAGED_ADAMW=1 TEST_FP32_MASTER=1 TEST_AWEX_EXPORT=1`
+可检查两轮 BF16 发布。测试以本地应答代替元数据服务，在独立进程中读取 CUDA IPC 导出。
+
+在同一适配器上单独切换共享融合时，省略 `TEST_GRAD_ADD`。下面的命令先比较梯度直加与普通 dW，
+再比较串行和融合共享专家的前反向。共享对照使用编译版 SwiGLU，要求输出、输入梯度和参数梯度逐位一致，
+并检查两个分支均实际执行。非逐位对照中，同一适配器的相对 L2 误差上限为 2.5%，
+只有 FP8 对原生 Megatron 的 BF16 参考使用量化误差阈值。
+
+```bash
+unset WEFTMOE_FP8 WEFTMOE_NVFP4 WEFTMOE_SHARED_EXPERT WEFTMOE_GRAD_ADD TEST_GRAD_ADD
+for precision in fp8 nvfp4; do
+  torchrun --standalone --nproc-per-node=8 tests/torchrun_lowp_gradient_add.py --precision "$precision"
+  env "WEFTMOE_${precision^^}=1" TEST_DDP=1 TEST_REFERENCE_ADAPTER=1 TEST_RECOMPUTE=1 \
+    TEST_SHARED=1 TEST_COMPILED_SWIGLU=1 TEST_TOKENS=256 \
+    torchrun --standalone --nproc-per-node=8 tests/torchrun_megatron_adapter.py
+done
+```
+
+### 精度与权重生命周期
 
 设置 `WEFTMOE_FP8=1`（或 `MegatronAdapter(..., fp8=True)`）启用 routed experts 的
 blockwise FP8 FWD/BWD，dW 返回 BF16；模型参数和优化器精度不变。
@@ -42,14 +106,14 @@ blockwise FP8 FWD/BWD，dW 返回 BF16；模型参数和优化器精度不变。
 Megatron 的 `MegatronOptimizer` / `ChainedOptimizer` 包装器不支持此绑定，会明确抛出
 `TypeError`；不会递归绑定其内部 optimizer，以免在完整 step 结束前发布部分权重。
 AReaL GPU-staged AdamW 使用下面的 master 绑定；其他包装器保持每次 forward 异步现量化。
-router/shared experts 保持原实现。
+router 和共享专家保持原精度。
 
 **SM103 双 die 亲和的权重显存。** 未绑定优化器 hook 或 master 时，每次前向重新放置 BF16 权重或量化 FP8/NVFP4 权重。SM103 的 FP8 前反向共用一份权重和 32×32 block scale。这样能读到 Megatron 对参数桶的原地更新，且每个待反向的 micro-batch 都保留其前向使用的权重。
 
 对 BF16，若本 rank 某层的 routed expert 参数共 `W` 字节，该层有 `m` 个前向已完成、反向尚未完成的 micro-batch，则双域副本额外占 `m × W` 字节，加上原参数共 `(m + 1) × W` 字节。PP 1F1B 按本 stage 各层实际在途数累加；整层重算的首次 `no_grad` 前向不保留副本。生产训练建议用 `bind_fp32_masters`（支持的 AReaL GPU-staged AdamW/Muon）或 `bind_optimizer`（原生 PyTorch AdamW），让同一次参数更新内的 micro-batch 共用每层一份双域权重。
 
-AReaL 的 GPU-staged AdamW/Muon 接入需要配套的
-[AReaL 接入改动](https://github.com/areal-project/AReaL/pull/1890)，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
+AReaL 的 staged [AdamW](https://github.com/areal-project/AReaL/pull/1891) 和
+[Muon](https://github.com/areal-project/AReaL/pull/1892) 分别接入，在初始化后调用 `adapter.bind_fp32_masters(optimizer)`。
 当前支持 expert DP=1、ETP=1：routed expert 的 BF16 GPU storage 释放，不保留 CPU BF16 副本；
 Parameter 对象、DDP hooks 和 FP32 梯度 buffer 保留。每次更新直接在 optimizer compute stream
 从 FP32 master 生成计算权重，跳过 BF16 写回，所有 micro-batch 和重算复用。SM90 FP8 保存 W 和 Wᵀ，SM103 FP8 共用 W，并为前反向分别打包尺度。
@@ -177,39 +241,41 @@ B300 同时保留图引用的公共工作区。Hopper 释放独立的 prefill ru
 
 ## AReaL
 
-配套 AReaL 提交为 `88572016`（`feat/weftmoe-fp8-residency`），包含 FP8 AWEX 和权重
-生命周期改动；不是任意上游版本均已内置接入。
-关键位置：
+[AReaL #1891](https://github.com/areal-project/AReaL/pull/1891) 提供 v1 共卡 Megatron、AWEX 和 SGLang 接入。
+其 Megatron 引擎直接使用上述默认值。若需关闭某项优化，在 actor worker 的环境中设置对应变量。
+使用 SGLang 0.5.20 时还需配套的 AWEX 版本支持和 cache flush 适配。推理端使用 Triton MoE runner，
+关闭 SGLang 的 shared expert fusion，保持 AWEX 所需的共享专家布局。该设置不影响 Megatron 训练端融合。
 
 | AReaL 位置 | 职责 |
 | --- | --- |
 | `areal/engine/megatron_engine.py` | 创建 adapter，按 TP×CP 估算容量，offload/退出时调用生命周期 hook |
 | `areal/engine/awex/` | 权重交换、shared-expert 布局和共卡切换 |
-| `areal/v2/inference_service/sglang/` | SGLang server/scheduler worker 安装 hook |
-| `examples/cpu_staged_offload/` | DAPO RL、Muon 与 optimizer offload 配置 |
-| `benchmark/weftmoe/` | 真实训练回放、权重回放、profile 与分析工具 |
+| `areal/engine/awex/plugins/sglang_plugin.py` | 在 SGLang scheduler worker 安装 hook |
+| `examples/weftmoe/` | DAPO 的 baseline、BF16 和 FP8 示例 |
 
-在 **actor 和 rollout 各自的** `scheduling_spec[*].env_vars` 中传入：
+SM103 的 actor 和 rollout 进程能导入同一份 WeftMoE 源码或 wheel，并具备[编译依赖](blackwell.md#安装)时，通常只需在各自的 `scheduling_spec[*].env_vars` 启用后端。无需安装源码包、预编译、指定配置表或设置 `WEFTMOE_TENSOR_EXTENSION`。
 
 ```yaml
 AREAL_USE_WEFTMOE: "1"
-WEFTMOE_ROOT: "/absolute/path/to/weftmoe-cache"
-# 可选：默认读取 WEFTMOE_ROOT/tuning.json。
-# WEFTMOE_AUTOTUNE_TABLE: "/absolute/path/to/tuning.json"
-WEFTMOE_STATIC_RING_TOKENS: "2048"
-WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS: "2"
-WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS: "1"
 ```
+
+如使用源码，启动前可把仓库根目录加入 `PYTHONPATH`，也可用 WeftMoE 的 `tools/with_weftmoe.py` 包裹原启动命令。为远端 worker 挂载同一路径，确认调度器保留所需环境变量。若调度器重建环境，请在两端显式传入完整 `PYTHONPATH`、工具链及库路径。将 Triton 缓存留在节点本地。AReaL v1 launcher 默认由 `AREAL_CACHE_DIR` 生成该路径，worker 的 `TRITON_CACHE_DIR` 可覆盖它。可选的共享缓存、命中日志和训练预热见[缓存与预热](blackwell.md#缓存与预热)。
+
+[AReaL #1891 的启动脚本](https://github.com/areal-project/AReaL/blob/088ba9e4c4e50b80a827f9002dd61d31de54b430/examples/weftmoe/run.sh) 已允许扩展路径留空，默认调用 `examples/cpu_staged_offload/dapo-math_rl_cpu_staged.py`。准备好 AReaL、模型、数据及原训练环境后，可直接使用源码启动。
+
+```bash
+python /path/to/WeftMoE/tools/with_weftmoe.py bash /path/to/AReaL/examples/weftmoe/run.sh bf16
+```
+
+脚本将显式设置的 `WEFTMOE_ROOT`、`TORCH_EXTENSIONS_DIR` 和 `CUTLASS_INCLUDE_DIR` 传给两端，将共享专家、梯度直写和对称显存后端的覆盖项传给 actor。Hopper 配置见[使用说明](usage.md#hopper-安装与自动编译)。
 
 使用双域 BF16 时，配套 AReaL adapter 通过 `canonical_weights` 上下文提交 AWEX 在线更新。
 
-同时传递所需的 `PYTHONPATH`、`LD_LIBRARY_PATH`、开发依赖路径和网络环境。
-开启 autotune 表时分别核对 actor/rollout 的模式、精度、容量与图 bucket；
-共享表可包含训练和推理项，缺项按默认配置编译。显式固定库时才设置 `WEFTMOE_TENSOR_EXTENSION`。
+Hopper 可通过 `WEFTMOE_AUTOTUNE_TABLE`、`WEFTMOE_STATIC_RING_TOKENS` 和 `WEFTMOE_STATIC_RING_CONTRIBUTION_WINDOWS` 选择调优表及 ring 参数。显式固定库时才设置 `WEFTMOE_TENSOR_EXTENSION`。
 运行 DeepEP baseline 时两侧都去掉 WeftMoE 开关，
 Megatron 显式选择 Flex/DeepEP；两组保持模型、数据、并行策略和缓存口径一致。
 
-已通过的快速 RL 配置：35B Base、DAPO-Math-17k、8K、actor TP2×DP4/EP8、
+早期 Muon 接入分支已通过的快速 RL 配置为 35B Base、DAPO-Math-17k、8K、actor TP2×DP4/EP8、
 rollout TP8/EP8、Muon CPU-staged offload、整层重算、8 prompts ×4 samples、3 steps。
 对应例程为 `examples/cpu_staged_offload/dapo-math_rl_cpu_staged.py`；
 8K Muon 配置为同目录 `dapo-math_grpo_qwen3_5_122b_muon.yaml`，测试 35B 时覆盖

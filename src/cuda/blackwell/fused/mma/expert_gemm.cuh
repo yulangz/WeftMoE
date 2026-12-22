@@ -66,18 +66,30 @@ CUTLASS_DEVICE void issue_block_fp8(Storage &s, unsigned stage, unsigned acc, bo
 // BF16 dGrad reads the original [output,input] weight with an MN-major descriptor.
 enum class ExpertFormat { BF16, NVFP4, BlockFP8 };
 
-template <ExpertFormat Format, uint32_t M, uint32_t K, uint32_t MainStages, bool Backward = false,
-          class Scheduler, class Storage, class Pipeline>
-CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline &pipeline) {
+template <ExpertFormat Format, uint32_t M, uint32_t PanelK, uint32_t MainStages, bool Backward = false,
+          uint32_t SharedSlot = 0,
+          class Scheduler, class Storage, class Pipeline, class Observer = decltype(nullptr)>
+CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline &pipeline, Observer observe = nullptr) {
     using namespace cute::UMMA;
-    constexpr bool FP4 = Format == ExpertFormat::NVFP4, BlockFP8 = Format == ExpertFormat::BlockFP8;
-    constexpr bool TransposeWeight = Backward && !FP4;
-    constexpr int accumulators = BlockFP8 && M == 256 ? 1 : 2;
+    constexpr bool RoutedFP4 = Format == ExpertFormat::NVFP4, RoutedFP8 = Format == ExpertFormat::BlockFP8;
+    constexpr bool TransposeWeight = Backward && !RoutedFP4;
+    static_assert(!SharedSlot || (!Backward && ((RoutedFP4 && PanelK == 256) || (RoutedFP8 && PanelK == 128))));
+    constexpr int accumulators = RoutedFP8 && M == 256 ? 1 : 2;
     uint32_t iteration = 0;
     // The operand rings may have different depths. The TMEM accumulators
     // remain live across the phase change, so their iteration never resets.
-    auto compute = [&]<bool WeightGrad, uint32_t Stages>(auto &s, auto &operands, uint32_t &stage,
+    auto compute = [&]<bool WeightGrad, uint32_t Stages, bool Local = false>(auto &s, auto &operands, uint32_t &stage,
                                                         uint32_t &phase, const auto &task) {
+        // K256 NVFP4, K128 FP8 and K64 BF16 rows each occupy 128 bytes.
+        // Only the logical operand type changes, never the ring phase or TMEM slot.
+        constexpr bool FP4 = RoutedFP4 && !Local, BlockFP8 = RoutedFP8 && !Local;
+        constexpr uint32_t K = Local ? 64 : PanelK;
+        auto operand = [](auto *p) {
+            if constexpr (Local)
+                return reinterpret_cast<cutlass::bfloat16_t *>(p);
+            else
+                return p;
+        };
         constexpr auto act_major = WeightGrad ? Major::MN : Major::K;
         constexpr auto weight_major = TransposeWeight ? Major::MN : Major::K;
         constexpr uint32_t swizzle = FP4 ? K / 2 : 128;
@@ -92,11 +104,11 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline
             else
                 return make_instr_desc<cutlass::bfloat16_t, cutlass::bfloat16_t, float, 256, M, weight_major, act_major>();
         }();
-        auto act = mma::sm100::make_umma_desc<act_major, M / 2, atom_k, swizzle>(s.smem_a[0], 0, 0);
-        auto weight = mma::sm100::make_umma_desc<weight_major, 128, atom_k, swizzle>(s.smem_b[0], 0, 0);
+        auto act = mma::sm100::make_umma_desc<act_major, M / 2, atom_k, swizzle>(operand(s.smem_a[0]), 0, 0);
+        auto weight = mma::sm100::make_umma_desc<weight_major, 128, atom_k, swizzle>(operand(s.smem_b[0]), 0, 0);
         const uint32_t act_base = act.lo, weight_base = weight.lo;
         constexpr int k_tiles = [] {
-            if constexpr (BlockFP8) return Storage::k_tiles;
+            if constexpr (RoutedFP8) return Storage::k_tiles;
             else return 1;
         }();
         mma::sm100::update_instr_desc_with_umma_n(instr, task.get_umma_aligned_valid_m());
@@ -114,6 +126,9 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline
                 operands.full_barriers[stage].wait(phase);
                 ptx::tcgen05_after_thread_sync();
             }
+            if constexpr (!std::is_same_v<Observer, decltype(nullptr)>) {
+                if (block == 0 || block + 1 == blocks) observe(task, block == 0);
+            }
             if constexpr (BlockFP8) {
                 static_assert(K == 128 && M % 16 == 0);
                 if (TransposeWeight && M != 256 && !task.is_wgrad())
@@ -121,8 +136,9 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline
                 else
                     issue_block_fp8<false, M>(s, stage * k_tiles + part, acc, block != 0, task.get_umma_aligned_valid_m());
             } else if (cute::elect_one_sync()) {
-                const uint32_t a = act_base + stage * sizeof(s.smem_a[0]) / 16;
-                const uint32_t b = weight_base + stage * sizeof(s.smem_b[0]) / 16;
+                const uint32_t index = stage * k_tiles + part;
+                const uint32_t a = act_base + index * sizeof(s.smem_a[0]) / 16;
+                const uint32_t b = weight_base + index * sizeof(s.smem_b[0]) / 16;
                 if constexpr (FP4) {
                     constexpr uint32_t scale_m = Tile::scale_rows;
                     constexpr uint32_t sa = 2 * M, sb = sa + slots * (scale_m / 32);
@@ -182,14 +198,20 @@ CUTLASS_DEVICE void expert_gemm(Scheduler &scheduler, Storage &storage, Pipeline
     uint32_t stage = 0, phase = 0, dw_stage = 0, dw_phase = 0;
     typename Scheduler::task_info_t task;
     while (scheduler.get_next_task(task)) {
-        if constexpr (Backward && !FP4 && !BlockFP8) {
+        if constexpr (SharedSlot != 0) {
+            if (task.local_expert_idx == SharedSlot) {
+                compute.template operator()<false, MainStages, true>(storage, pipeline, stage, phase, task);
+                continue;
+            }
+        }
+        if constexpr (Backward && !RoutedFP4 && !RoutedFP8) {
             if (task.is_wgrad()) {
                 constexpr auto depth = std::extent_v<decltype(storage.dw_pipe.full_barriers)>;
                 compute.template operator()<true, depth>(storage.dw, storage.dw_pipe, dw_stage, dw_phase, task);
             } else {
                 compute.template operator()<false, MainStages>(storage.main, pipeline, stage, phase, task);
             }
-        } else if constexpr (Backward && FP4) {
+        } else if constexpr (Backward && RoutedFP4) {
             compute.template operator()<false, MainStages>(storage.main, pipeline, stage, phase, task);
         } else {
             compute.template operator()<false, MainStages>(storage, pipeline, stage, phase, task);

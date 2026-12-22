@@ -52,7 +52,7 @@ CUTLASS_DEVICE void merge_windows(const BackwardRail &rail, const BackwardIO &io
 }
 #endif
 template <bool FP4, int N, int I, int Experts, int SMs, int M, int K, int Stages, int Ranks, bool Affinity,
-          int FC2Left, int FC1Left>
+          int FC2Left, int FC1Left, int GradBytes = 0>
 CUTLASS_GLOBAL
 __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __grid_constant__ DgradMaps first,
                                         const __grid_constant__ DgradMaps second, const __grid_constant__ DgradState g,
@@ -60,7 +60,8 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
                                         const __grid_constant__ DgradMaps dw1,
                                         const __grid_constant__ BackwardQuant quant,
                                         const __grid_constant__ UpperWeights upper, const uint8_t *sm_domains,
-                                        const __grid_constant__ BackwardRail rail) {
+                                        const __grid_constant__ BackwardRail rail,
+                                        const __grid_constant__ GradientTargets<GradBytes ? 2 * Experts : 0> targets) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -342,7 +343,26 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         ptx::sync_aligned(epilogue_threads, 1);
 
         if (dw) {
-            if (!epi && cute::elect_one_sync()) {
+            if constexpr (GradBytes != 0) {
+                static_assert(GradBytes == 2 || GradBytes == 4);
+                using Grad = std::conditional_t<GradBytes == 4, float, cutlass::bfloat16_t>;
+                const auto addr = targets.words[1 + (dw_fc2 ? Experts : 0) + expert];
+                const unsigned width = dw_fc2 ? I : N;
+                const auto remote = io.remote_dw ? io.remote_dw[expert] : 0;
+                const auto offset = task.m_block_idx * M * width;
+                if (remote) {
+                    // This expert belongs to the other rank. Send only this
+                    // microbatch's rounded contribution to its exchange slot.
+                    auto *mailbox = reinterpret_cast<cutlass::bfloat16_t *>(remote) + (dw_fc2 ? 2 * I * N : 0);
+                    add_gradient_rows<M, epilogue_threads>(mailbox + offset, output, width, channel, task.valid_m,
+                                                           epi * 32 + lane, true);
+                } else {
+                    auto *dest = reinterpret_cast<Grad *>(addr) + offset;
+                    add_gradient_rows<M, epilogue_threads>(dest, output, width, channel, task.valid_m,
+                                                           epi * 32 + lane, targets.words[0] != 0);
+                }
+                // The next epilogue rendezvous protects reuse of s.dw.output.
+            } else if (!epi && cute::elect_one_sync()) {
                 auto *desc = dw_fc2 ? &dw2.dx : &dw1.dx;
                 unsigned dest = expert * (dw_fc2 ? N : 2 * I) + task.m_block_idx * M;
                 store_gradient_rows<M>(desc, output, channel, dest, task.valid_m);

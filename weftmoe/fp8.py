@@ -266,6 +266,14 @@ class PreparedFP8Weights:
             for tensor in self._tensors():
                 tensor.record_stream(stream)
 
+    def check_masters(self, x, w1, w2):
+        if (w1.shape != self.w1.shape or w2.shape != self.w2.shape
+                or w1.dtype not in (torch.bfloat16, torch.float32)
+                or w2.dtype not in (torch.bfloat16, torch.float32)
+                or w1.device != x.device or w2.device != x.device):
+            raise ValueError("FP8 autograd requires matching BF16/FP32 parameter tensors")
+        self.validate_parameters(w1, w2)
+
     def validate_parameters(self, w1, w2):
         """Reject a stale cache when prepared from these trainable parameters.
 

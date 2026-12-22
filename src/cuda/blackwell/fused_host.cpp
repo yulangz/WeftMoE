@@ -5,6 +5,7 @@
 #include <cstring>
 #include "fused/layout/block_fp8.h"
 #include "fused/layout/backward_rail.h"
+#include "fused/layout/shared_expert.h"
 #include <cuda.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -94,6 +95,16 @@ struct Workspace {
         : ranks(ranks), experts(experts), capacity(align_up(cap, decode_m ? 16 : layout::kLCMCandidateBlockM)), topk(topk), h(h),
           i(i), fp4(fp4) {
         WEFT_HOST_ASSERT(budget > 0 && budget <= kRingBytes);
+        if (i > 4096) {
+            // The warmup planner uses signed 32-bit products. Bound the
+            // padded FC1/FC2 ticket counts before evaluating any M variant.
+            WEFT_HOST_ASSERT(ranks > 0 && cap > 0 && topk > 0);
+            const sched::ScheduleColumns columns(2 * i, h, affinity);
+            const int64_t blocks = math::ceil_div(int64_t(cap) * ranks * topk, int64_t(layout::kMinCandidateBlockM))
+                                   + experts / ranks;
+            const int64_t tickets = blocks * (columns.first / 256 + columns.second / 256);
+            WEFT_HOST_ASSERT(tickets + 2LL * sms < (1LL << 31));
+        }
         if (decode_m) {
             // Every source slot can land on this owner, including duplicates.
             // Account for per-expert tail padding and every smaller tile the
@@ -205,6 +216,7 @@ struct Kernel {
     CUmodule module;
     CUfunction fn;
     int smem, sms;
+    mutable std::vector<size_t> parameter_bytes;
     Kernel(const std::string &path, int smem, int sms, int device)
         : context(device), smem(smem), sms(sms) {
         ScopedContext guard(context.value);
@@ -238,9 +250,38 @@ struct Kernel {
         }
     }
 
+    py::dict resources() const {
+        ScopedContext guard(context.value);
+        auto attribute = [&](CUfunction_attribute attr) {
+            int value;
+            check(cuFuncGetAttribute(&value, attr, fn));
+            return value;
+        };
+        py::dict result;
+        result["registers_per_thread"] = attribute(CU_FUNC_ATTRIBUTE_NUM_REGS);
+        result["local_bytes_per_thread"] = attribute(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES);
+        result["static_smem_bytes"] = attribute(CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES);
+        result["dynamic_smem_bytes"] = smem;
+        result["grid_ctas"] = sms;
+        return result;
+    }
+
+    // CUDA copies by-value arguments using the cubin's sizes. Never let a
+    // mismatched specialization read past a scalar or a gradient address list.
+    // Python holds the GIL while a specialization caches its sizes on first use.
+    void check_parameter(size_t index, size_t bytes) const {
+        if (index >= parameter_bytes.size())
+            parameter_bytes.resize(index + 1);
+        if (!parameter_bytes[index]) {
+            size_t offset;
+            check(cuFuncGetParamInfo(fn, index, &offset, &parameter_bytes[index]));
+        }
+        WEFT_HOST_ASSERT(parameter_bytes[index] == bytes);
+    }
+
     void run(const Workspace &b, const std::vector<int64_t> &peers, int rank, int rows, int m, int k, int store_m,
              Ptr output, std::array<Ptr, 4> weights, std::array<Ptr, 2> high, std::array<Ptr, 2> sf_strides, std::array<Ptr, 8> saved,
-             Ptr domains, std::array<float, 3> scales, Ptr stream, int saved_rows) const {
+             Ptr domains, std::array<float, 3> scales, Ptr stream, int saved_rows, const std::vector<Ptr>& shared) const {
         ScopedContext guard(context.value);
         using U = cuuint64_t;
         using B = cuuint32_t;
@@ -297,7 +338,32 @@ struct Kernel {
         if (fp4)
             args.insert(args.end(), {&scales[0], &scales[1], &inverse, &scales[2]});
         args.push_back(&checkpoint);
-        launch(args, stream);
+        if (shared.empty()) {
+            args.push_back(&rows);  // unused scalar in the routed-only specialization
+            return launch(args, stream, sizeof(rows));
+        }
+        const bool tp8 = shared.size() == 8;
+        if (tp8) {
+            WEFT_HOST_ASSERT(!fp4 && shared[7] == 128 && rows >= 0 && rows <= 0x1fffffff &&
+                             (!rows || shared[6]));
+        } else {
+            WEFT_HOST_ASSERT(shared.size() == (fp4 ? 7 : 6) && (!fp4 || k == 256));
+        }
+        const U j = tp8 ? shared[7] : i;
+        const U tokens = rows ? U(rows) * (tp8 ? 8 : 1) : 1;
+        // Shared operands are always BF16. Zero-token ranks issue no local tiles.
+        const Ptr x = (tp8 || fp4) && rows ? shared[6] : base + b.offsets[0];
+        constexpr auto bf = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+        const B shared_store = fp4 && m == 240 ? 8 : sm;
+        layout::SharedExpert<CUtensorMap> local{
+            tensor_map(x, bf, {h, tokens}, {h * 2}, {64, load}, 128),
+            gate_up_map(shared[0], bf, h, 2 * j, 1, h * 2, 64, 128),
+            tensor_map(shared[2], bf, {j, tokens}, {j * 2}, {64, shared_store}, 128),
+            tensor_map(shared[2], bf, {j, tokens}, {j * 2}, {64, load}, 128),
+            tensor_map(shared[1], bf, {j, h, 1}, {j * 2, h * j * 2}, {64, 128, 1}, 128),
+            (uint16_t*)shared[3], (void*)shared[4], (uint64_t*)shared[5]};
+        args.push_back(&local);
+        launch(args, stream, sizeof(local));
     }
 
     struct Maps {
@@ -312,6 +378,7 @@ struct Kernel {
         int64_t x_offset, dx_offset, dg_offset;
         int rank, rows, tokens, capacity, topk;
         int64_t dy_stride, dy_inner;
+        Ptr placement, remote_dw;
     };
     struct Quant {
         std::array<Ptr, 8> inputs{};
@@ -340,7 +407,7 @@ struct Kernel {
             operand(ptr[1], n, 128),
             {},
             {},
-            gradient_output(ptr[4],n,U(e)*outer)};
+            ptr[4] ? gradient_output(ptr[4], n, U(e) * outer) : CUtensorMap{}};
         if (fp4) {
             map.sa = sf(ptr[2], outer);
             map.sb = sf(ptr[3], n);
@@ -390,11 +457,22 @@ struct Kernel {
 
     void backward(bool fp4, int rows, int experts, int h, int i, int m, int k, const std::array<Ptr, 4> &fc2,
                   const std::array<Ptr, 4> &fc1, const std::array<Ptr, 7> &state, Ptr ends, Ptr counters, Ptr stream,
-                  int source_tokens, const std::array<Ptr, 18> &io_args, const std::array<Ptr, 5> &grad2,
+                  int source_tokens, const std::array<Ptr, 20> &io_args, const std::array<Ptr, 5> &grad2,
                   const std::array<Ptr, 5> &grad1, const std::array<Ptr, 8> &operands,
                   const std::array<float, 6> &scales, const std::array<Ptr, 4> &high, const std::array<int, 2> &left,
-                  Ptr domains, const std::vector<WindowWords> &windows) const {
+                  Ptr domains, const std::vector<WindowWords> &windows, std::vector<Ptr> targets) const {
         ScopedContext guard(context.value);
+        const auto placement = io_args[18], remote_dw = io_args[19];
+        WEFT_HOST_ASSERT(!placement || (windows.empty() && !(placement % alignof(int32_t))));
+        if (targets.size() == 1) {
+            WEFT_HOST_ASSERT(!remote_dw && grad1[4] && grad2[4]);
+        } else {
+            WEFT_HOST_ASSERT(windows.empty() && !grad1[4] && !grad2[4]);
+            WEFT_HOST_ASSERT(experts > 0 && targets.size() == 1 + 2 * size_t(experts) && targets[0] <= 1);
+            WEFT_HOST_ASSERT(!remote_dw || !(remote_dw % alignof(Ptr)));
+            for (size_t j = 1; j < targets.size(); ++j)
+                WEFT_HOST_ASSERT(targets[j] && !(targets[j] % 16));
+        }
         Quant q{operands, {grad1[1], grad1[3]}, scales};
         UpperWeights upper{};
         auto first = dgrad_maps(fp4, domains != 0, rows, experts, h, i, m, k, fc2, high[0], high[1], upper.w2,
@@ -408,16 +486,17 @@ struct Kernel {
                       io_args[9],           int64_t(io_args[10]), int64_t(io_args[11]),
                       int64_t(io_args[12]), int(io_args[13]),     rows,
                       source_tokens,        int(io_args[14]),     int(io_args[15]),
-                      int64_t(io_args[16]), int64_t(io_args[17])};
+                      int64_t(io_args[16]), int64_t(io_args[17]), io_args[18], io_args[19]};
         auto dw2 = wgrad_maps(fp4, rows, experts, h, i, m, k, grad2);
         auto dw1 = wgrad_maps(fp4, rows, experts, 2 * i, h, m, k, grad1);
         auto rail = backward_rail(windows);
-        std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains, &rail};
-        launch(args, stream);
+        std::vector<void *> args{&ends, &counters, &first, &second, &g, &io, &dw2, &dw1, &q, &upper, &domains, &rail, targets.data()};
+        launch(args, stream, targets.size() * sizeof(Ptr));
     }
 
     void block_fp8(const std::array<Ptr, 37> &pointers, const std::array<int64_t, 15> &sizes, int h, int i, int e,
-                   int rows, bool back, Ptr stream, const std::vector<WindowWords> &windows) const {
+                   int rows, bool back, Ptr stream, const std::vector<WindowWords> &windows,
+                   std::vector<Ptr> targets, Ptr remote_dw, Ptr placement, const std::vector<Ptr>& shared) const {
         ScopedContext guard(context.value);
         block_fp8::Sizes z;
         std::memcpy(&z, sizes.data(), sizeof(z));
@@ -431,6 +510,17 @@ struct Kernel {
         static_assert(sizeof(p) == sizeof(pointers));
         static_assert(sizeof(block_fp8::Sizes) == sizeof(sizes));
         std::memcpy(&p, pointers.data(), sizeof(p));
+        WEFT_HOST_ASSERT(!placement || (back && z.local_return && windows.empty() && !(placement % alignof(int32_t))));
+        const bool direct = targets.size() != 1;
+        if (direct) {
+            WEFT_HOST_ASSERT(back && windows.empty() && !p.dw1 && !p.dw2);
+            WEFT_HOST_ASSERT(e > 0 && targets.size() == 1 + 2 * size_t(e) && targets[0] <= 1);
+            WEFT_HOST_ASSERT(!remote_dw || (!z.dw_float && !(remote_dw % alignof(Ptr))));
+            for (size_t j = 1; j < targets.size(); ++j)
+                WEFT_HOST_ASSERT(targets[j] && !(targets[j] % 16));
+        } else {
+            WEFT_HOST_ASSERT(!remote_dw && (!back || (p.dw1 && p.dw2)));
+        }
         const size_t panels = rows / 128;
         const uint64_t r1 = uint64_t(e) * (2 * i) / (p.hi1 ? 2 : 1);
         const uint64_t r2 = uint64_t(e) * h / (p.hi2 ? 2 : 1);
@@ -476,16 +566,42 @@ struct Kernel {
         };
         maps.w1_sf = weight_sf(Ptr(p.sw1), true);
         maps.w2_sf = weight_sf(Ptr(p.sw2), false);
-        if (back && !z.dw_float) {
+        if (back && !z.dw_float && !direct) {
             maps.dw1 = gradient_output(Ptr(p.dw1), h, uint64_t(e) * 2 * i);
             maps.dw2 = gradient_output(Ptr(p.dw2), i, uint64_t(e) * h);
         }
         auto rail = backward_rail(windows);
-        std::vector<void *> args{&p, const_cast<int64_t *>(sizes.data()), &maps, &rail};
-        launch(args, stream);
+        std::vector<void *> args{&p, const_cast<int64_t *>(sizes.data()), &maps, &rail, targets.data(), &remote_dw,
+                                 &placement};
+        check_parameter(4, targets.size() * sizeof(Ptr));
+        if (shared.empty()) {
+            args.push_back(&rows);
+            return launch(args, stream, sizeof(rows));
+        }
+        const bool tp8 = shared.size() == 8;
+        WEFT_HOST_ASSERT(!back && windows.empty() && z.local_return && (tp8 || shared.size() == 7));
+        if (tp8) {
+            WEFT_HOST_ASSERT(shared[7] == 128 && z.tokens >= 0 && z.tokens <= 0x1fffffff &&
+                             (!z.tokens || shared[6]));
+        }
+        using U = cuuint64_t;
+        const auto bf = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+        // rows is the routed panel capacity. Only z.tokens counts local SP rows.
+        const U tokens = z.tokens ? U(z.tokens) * (tp8 ? 8 : 1) : 1;
+        const U hidden = h, inner = tp8 ? shared[7] : U(i);
+        const auto load = cuuint32_t(z.tile_m / 2);
+        layout::BlockShared<CUtensorMap> local{
+            tensor_map(z.tokens ? shared[6] : shared[0], bf, {hidden, tokens}, {hidden*2}, {64, load}, 128),
+            gate_up_map(shared[0], bf, hidden, 2*inner, 1, hidden*2, 64, 128),
+            tensor_map(shared[2], bf, {inner, tokens}, {inner*2}, {64, load}, 128),
+            tensor_map(shared[1], bf, {inner, hidden, 1}, {inner*2, hidden*inner*2}, {64, 128, 1}, 128),
+            (uint16_t*)shared[3], (uint16_t*)shared[2], (uint16_t*)shared[4], (uint64_t*)shared[5]};
+        args.push_back(&local);
+        launch(args, stream, sizeof(local));
     }
 
-    void launch(std::vector<void *> &args, Ptr stream) const {
+    void launch(std::vector<void *> &args, Ptr stream, size_t last_bytes) const {
+        check_parameter(args.size() - 1, last_bytes);
         CUlaunchAttribute attrs[1]{};
         attrs[0].id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
         attrs[0].value.clusterDim = {2, 1, 1};
@@ -530,6 +646,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, mod) {
     py::class_<Kernel>(mod, "Kernel")
         .def(py::init<const std::string &, int, int, int>(), py::arg("path"), py::arg("smem"),
              py::arg("sms"), py::arg("device"))
+        .def("resources", &Kernel::resources)
         .def("run", &Kernel::run)
         .def("backward", &Kernel::backward)
         .def("block_fp8", &Kernel::block_fp8);

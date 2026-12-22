@@ -1,6 +1,7 @@
 """Device-initiated inter-node slices across NCCL's rail team."""
 
 import ctypes
+import hashlib
 import weakref
 from functools import cache
 from pathlib import Path
@@ -34,13 +35,19 @@ def nccl_library():
 
 @cache
 def extension():
-    from torch.utils.cpp_extension import load
+    from ._blackwell_cache import load_extension
+    from .blackwell_cutlass import _toolchain
     from .jit import source_root
 
     lib, include = nccl_library()
     major, minor = torch.cuda.get_device_capability()
-    return load(
-        name=f"weftmoe_gin_{major}{minor}",
+    digest = hashlib.sha256(_toolchain()[3].encode())
+    for header in sorted(include.rglob("*.h")):
+        digest.update(header.read_bytes())
+    info = lib.stat()
+    digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
+    return load_extension(
+        name=f"weftmoe_gin_{major}{minor}_{digest.hexdigest()[:24]}",
         sources=[str(source_root() / "src/cuda/blackwell/gin.cu")],
         extra_include_paths=[str(include)],
         extra_cuda_cflags=["-std=c++17", f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}"],

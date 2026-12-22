@@ -12,6 +12,8 @@ import triton.language as tl
 class Tape:
     output: torch.Tensor
     state: tuple | None = None
+    placement: torch.Tensor | None = None
+    transfer: object | None = None
 
 
 @triton.jit
@@ -94,7 +96,7 @@ def checkpoint(buffer, tokens, device, alignment):
     return (ordinals, bounds, starts, x, ab, gates, origins), ends
 
 
-def gradients(runtime, tape, dy):
+def gradients(runtime, tape, dy, *, main_grads=None, overwrite=False):
     if tape not in runtime.tapes or tape.state is None:
         raise RuntimeError("Backward requires a live training tape from this runtime")
     routes, w1, w2, x, ab, gates, origins, ends = tape.state
@@ -106,7 +108,10 @@ def gradients(runtime, tape, dy):
         raise ValueError("Backward requires BF16 dY matching the forward output")
     from .blackwell_cutlass import fused_backward
 
-    result = fused_backward(runtime, w1, w2, x, ab, gates, origins, ends, dy=dy, routes=routes)
+    transfer = tape.transfer if main_grads is not None else None
+    result = fused_backward(runtime, w1, w2, x, ab, gates, origins, ends, dy=dy, routes=routes, placement=tape.placement,
+                            remote_dw=transfer._mailboxes if transfer is not None else None,
+                            main_grads=main_grads, overwrite=overwrite)
     tape.state = None
     runtime.tapes.discard(tape)
     return result

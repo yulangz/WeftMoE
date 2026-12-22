@@ -2,6 +2,7 @@
 #include "fused/mma/block_fp8.cuh"
 
 #include "backward_wgrad.cuh"
+#include "shared_block_fp8.cuh"
 #include "backward_comm.cuh"
 #include "fused/scheduler/decode.cuh"
 
@@ -175,9 +176,12 @@ CUTLASS_DEVICE void pull_forward(auto &s, const Args &a, const Sizes &z, unsigne
     __syncwarp();
 }
 
-template <int H, int I, int E, int Top, int World, int SMs, int Ring, int M, bool Save, bool Decode, class Scheduler>
+template <int H, int I, int E, int Top, int World, int SMs, int Ring, int M, bool Save, bool Decode, bool Trace, class Scheduler>
 CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler, auto &s,
-                             const layout::SymBuffer<World> &sym, uint32_t *ready, uint32_t *empty) {
+                             const layout::SymBuffer<World> &sym, uint32_t *ready, uint32_t *empty,
+                             uint64_t *trace) {
+    if constexpr (Trace)
+        if (!threadIdx.x) timestamp(trace + 8 * blockIdx.x);
     if constexpr (!Decode) {
         auto *counts = s.counts;
         if constexpr (!Save) {
@@ -192,6 +196,8 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
             scheduler.workspace, sym, blockIdx.x, threadIdx.x, [] { ptx::sync_aligned(128, 3); }, false, true);
     }
     scheduler.fetch_expert_recv_count();
+    if constexpr (Trace)
+        if (!threadIdx.x) timestamp(trace + 8 * blockIdx.x + 1);
     int warp = blockIdx.x * 4 + threadIdx.x / 32;
     unsigned phase = 0;
     if constexpr (Save)
@@ -227,11 +233,17 @@ CUTLASS_DEVICE void dispatch(const Args &a, const Sizes &z, Scheduler &scheduler
             while (ptx::ld_acq(empty + Pool::block(logical / M)) < target) {
             }
         }
+        if constexpr (Trace)
+            if (!threadIdx.x && t == warp) timestamp(trace + 8 * blockIdx.x + 2);
         pull_forward<H, Top, M, Save>(s, a, z, row, Save ? row : Pool::row(logical), Pool::block(logical / M),
                                 logical % M, src * z.cap + slot, phase);
         if (threadIdx.x % 32 == 0)
             ptx::red_add_rel(ready + logical / M, 1u);
+        if constexpr (Trace)
+            if (!threadIdx.x && t == warp) timestamp(trace + 8 * blockIdx.x + 7);
     }
+    if constexpr (Trace)
+        if (!threadIdx.x) timestamp(trace + 8 * blockIdx.x + 3);
 }
 
 // dW consumes whole 128-row blocks. Keep every column of a block on
@@ -579,17 +591,23 @@ template <int I> CUTLASS_DEVICE void backward_gate(auto &s, const Args &a, int m
 
 // Both dW schedules use the same K order and output layout. Each CTA
 // owns 128 output columns. Release TMEM before the asynchronous store.
-template <int H, int I, bool DWFloat>
+template <int H, int I, int E, bool DWFloat, int GradBytes>
 CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const sched::TaskInfo &task,
-                                const Args &a, const Maps &maps, uint32_t tmem, unsigned &iteration) {
+                                const Args &a, const Maps &maps, uint32_t tmem, unsigned &iteration,
+                                const GradientTargets<GradBytes ? 2 * E : 0> &targets, const uintptr_t *remote_dw) {
+    using Grad = std::conditional_t<GradBytes == 4, float, cutlass::bfloat16_t>;
     constexpr int rows = std::remove_reference_t<decltype(tile)>::rows;
     constexpr int slots = rows == 256 ? 1 : 2;
     const int tid = threadIdx.x;
     const bool fc2 = task.block_phase == sched::BlockPhase::Weight2;
     const int h = fc2 ? H : 2 * I, w = fc2 ? I : H;
     const int n = (task.n_cluster_idx * 2 + side()) * 128;
-    const int dest = task.local_expert_idx * h + task.m_block_idx * rows;
-    if constexpr (!DWFloat) {
+    const int expert = task.local_expert_idx, row = task.m_block_idx * rows;
+    const int dest = expert * h + row;
+    Grad *local = nullptr;
+    if constexpr (GradBytes)
+        local = reinterpret_cast<Grad *>(targets.words[1 + (fc2 ? E : 0) + expert]) + int64_t(row) * w;
+    if constexpr (!DWFloat && !GradBytes) {
         if (tid == 256)
             cute::tma_store_wait<0>();
         ptx::sync_aligned(256, 1);
@@ -599,9 +617,14 @@ CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const s
     ptx::tcgen05_after_thread_sync();
     scheduler.release_task_info();
     if constexpr (DWFloat) {
-        auto *dst = reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1);
-        if (n < w)
-            store_accum(tmem, acc * rows, rows, dst + int64_t(dest) * w + n, w);
+        if (n < w) {
+            if constexpr (GradBytes) {
+                store_accum(tmem, acc * rows, rows, local + n, w, targets.words[0] != 0);
+            } else {
+                auto *dst = reinterpret_cast<float *>(fc2 ? a.dw2 : a.dw1);
+                store_accum(tmem, acc * rows, rows, dst + int64_t(dest) * w + n, w, true);
+            }
+        }
     } else {
         read_gradient_tile<false, rows>(tile.output, acc, rows / 2, tid / 32 % 4, tid % 32, 1.f,
                                         (tid - 256) / 128 * (rows / 2));
@@ -610,16 +633,39 @@ CUTLASS_DEVICE void store_wgrad(auto &tile, auto &pipe, auto &scheduler, const s
     pipe.tmem_empty_barriers[acc].arrive(0u);
     if constexpr (!DWFloat) {
         ptx::sync_aligned(256, 1);
-        if (tid == 256 && n < w)
+        if constexpr (GradBytes) {
+            // Match the original TMA store's BF16 rounding even for FP32 targets.
+            const auto remote = remote_dw ? remote_dw[expert] : 0;
+            if (remote) {
+                auto *mailbox = reinterpret_cast<cutlass::bfloat16_t *>(remote) + (fc2 ? 2LL * I * H : 0);
+                add_gradient_rows<rows, 256>(mailbox + int64_t(row) * w, tile.output, w, n, rows, tid - 256, true);
+            } else {
+                add_gradient_rows<rows, 256>(local, tile.output, w, n, rows, tid - 256, targets.words[0] != 0);
+            }
+            // The narrow pipeline can immediately reuse output for a dGrad tile.
+            ptx::sync_aligned(256, 1);
+        } else if (tid == 256 && n < w)
             store_gradient_rows<rows>(fc2 ? &maps.dw2 : &maps.dw1, tile.output, n, dest, rows);
     }
 }
 
 template <int H, int I, int E, int Top, int World, bool Back, bool DWFloat, bool Affinity,
           int SMs, int Ring, int M, bool Save, int KTiles = 1, int Depth = 0,
-          int DecodeCapacity = 0, int Groups = 1, bool Bounded = false>
+          int DecodeCapacity = 0, int Groups = 1, bool Bounded = false, int GradBytes = 0, int SharedMode = 0>
 __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
-                                                           const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail) {
+        const __grid_constant__ Maps maps, const __grid_constant__ BackwardRail rail,
+        const __grid_constant__ GradientTargets<GradBytes ? 2 * E : 0> targets, const uintptr_t *remote_dw,
+        const int32_t *placement,
+        const __grid_constant__ std::conditional_t<SharedMode != 0, LocalExpert, uint32_t> local) {
+    constexpr bool WithShared = SharedMode != 0, Trace = SharedMode == 2 || SharedMode == 6;
+    static_assert(!WithShared || (!Back && !DecodeCapacity && H % 256 == 0 && I % 128 == 0));
+    uint64_t *trace = nullptr;
+    // Sequence parallel mode receives all eight local row slices. Each rank
+    // owns a 64- or 128-wide BF16 FFN shard, rounded up to one 128-wide tile.
+    constexpr int SharedI = SharedMode == 4 ? 128 : I;
+    static_assert(SharedMode != 4 || (I == 512 || I == 1024));
+    if constexpr (Trace) trace = local.trace;
+    static_assert(!GradBytes || (Back && (GradBytes == 2 || GradBytes == 4)));
     extern __shared__ __align__(1024) uint8_t storage[];
     using Shared = Storage<M, Back, KTiles, Depth>;
     using Tile = typename Shared::Tile;
@@ -683,6 +729,9 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     io.dx = reinterpret_cast<cutlass::bfloat16_t *>(a.y);
     io.dg = a.dg;
     io.routes32 = a.routes;
+    // Wait for the physical worker, but recover gate slots from logical routes.
+    if constexpr (Back)
+        io.placement = placement;
     io.dx_offset = z.out;
     io.dg_offset = z.dg;
     io.rank = z.rank;
@@ -722,7 +771,8 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     }
     if (warp < 4) {
         if constexpr (!Back) {
-            dispatch<H, I, E, Top, World, SMs, Ring, M, Save, Decode>(a, z, scheduler, shared, sym, pulled, first_empty);
+            dispatch<H, I, E, Top, World, SMs, Ring, M, Save, Decode, Trace>(
+                a, z, scheduler, shared, sym, pulled, first_empty, trace);
         } else {
             gather_dy_rows<H, Top>(shared, a, z, pulled);
             prepare_columns<H, 128>(shared.dy, a.dy, a.dyt, blocks, columns, pulled);
@@ -802,19 +852,22 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         else if constexpr (Back)
             schedule_backward<H, I, E, 128>(scheduler, a.domains, a.ends, counters, dw_cursor);
         else
-            scheduler.template mainloop<first_width, H>(a.domains);
+            scheduler.template mainloop<first_width, H, WithShared, SharedI>(
+                a.domains, nullptr, nullptr, nullptr, z.tokens * (SharedMode == 4 ? 8 : 1));
     };
     unsigned iter = 0;
     auto epilogue = [&](const sched::TaskInfo &task) {
         if constexpr (Back && !wide) {
             if (task.is_wgrad()) {
-                store_wgrad<H, I, DWFloat>(s, shared.pipe, scheduler, task, a, maps, shared.tmem, iter);
+                store_wgrad<H, I, E, DWFloat, GradBytes>(s, shared.pipe, scheduler, task, a, maps, shared.tmem,
+                                                          iter, targets, remote_dw);
                 return;
             }
         }
         const bool producer = task.block_phase == sched::BlockPhase::Linear1;
         int m = task.pool_block_idx, e = task.local_expert_idx;
-        int row = Save ? (e ? a.ends[e - 1] : 0) + task.m_block_idx * M : m * M;
+        int row = Save && !(WithShared && e == E) ?
+                  (e ? a.ends[e - 1] : 0) + task.m_block_idx * M : m * M;
         int n = (task.n_cluster_idx * 2 + side()) * 128;
         if (!Back && producer)
             n = task.n_cluster_idx * 128;
@@ -843,6 +896,12 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             if (producer && n < I)
                 wait_gate_tape();
         ptx::sync_aligned(256, 1);
+        if constexpr (WithShared) {
+            if (e == E) {
+                store_shared<H, SharedI, M, SharedMode>(local, s, task);
+                return;
+            }
+        }
         if (producer) {
             if constexpr (Back) {
                 if (n < I)
@@ -897,7 +956,18 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
     };
     auto combine = [&]() {
         if (z.local_return) {
-            BackwardComm<World, SMs>(io, z.directory).template combine<H, E * World, Back, Groups>();
+            BackwardComm<World, SMs> comm(io, z.directory);
+            if constexpr (Trace) {
+                if (!blockIdx.x && !tid) {
+                    trace[4] = Groups;
+                    trace[5] = 4;
+                }
+                comm.template combine<H, E * World, Back, Groups>([&](unsigned row, bool done) {
+                    constexpr int cols = (2 * I + H) / 256;
+                    timestamp(trace + 8 * SMs + 2 * (((z.tokens + M - 1) / M) * cols + row) + done);
+                });
+            } else
+                comm.template combine<H, E * World, Back, Groups>();
         }
 #ifdef WEFT_USE_GIN
         else if constexpr (Back) {
@@ -906,8 +976,68 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
         }
 #endif
     };
-    run_expert_pipeline<ExpertFormat::BlockFP8, M, 128, stages, Back>(scheduler, s, shared.pipe, load_task,
-                                                                     reserve, epilogue, combine, shared.returned);
+    if constexpr (WithShared) {
+        // Only the A loader needs the complete shared intermediate. It meets
+        // the epilogue before either waits for a shared FC2 accumulator. Empty
+        // and short stripes also participate exactly once, after their last task.
+        auto tail = [](const auto &t) {
+            return t.local_expert_idx == E && t.block_phase == sched::BlockPhase::Linear2;
+        };
+        auto join = [&] {
+            if (warp >= 8) shared.returned.arrive();  // release routed combine
+            ptx::sync_unaligned(288, 5);
+            if (warp == 4) {
+                comm::grid_sync<SMs, 1>(workspace, blockIdx.x, tid - 128, [] { __syncwarp(); });
+                ptx::fence_async_global();
+            }
+        };
+        bool joined = false;
+        sched::TaskInfo task;
+        if (warp < 4) {
+            shared.returned.wait(0);
+            combine();
+        } else if (warp < 6) {
+            unsigned stage = 0, phase = 0;
+            while (scheduler.get_next_task(task)) {
+                if (task.local_expert_idx == E) {
+                    if (warp == 4 && !joined && tail(task)) {
+                        join();
+                        joined = true;
+                    }
+                    load_shared<M, KTiles, stages>(local, s, shared.pipe, task, stage, phase);
+                } else
+                    load_task(task, stage, phase);
+            }
+            if (warp == 4 && !joined) join();
+        } else if (warp == 6) {
+            if (!side()) {
+                auto observe = [&](const auto &t, bool begin) {
+                    if constexpr (Trace) {
+                        if (t.local_expert_idx == E && tid == 192) {
+                            int tile = t.m_block_idx * ((2 * I + H) / 256) + t.n_cluster_idx +
+                                       (tail(t) ? 2 * I / 256 : 0);
+                            timestamp(trace + 8 * SMs + 2 * tile + !begin);
+                        }
+                    }
+                };
+                expert_gemm<ExpertFormat::BlockFP8, M, 128, stages, false, E>(scheduler, s, shared.pipe, observe);
+            }
+        } else if (warp == 7) {
+            if (!side()) reserve();
+        } else {
+            while (scheduler.get_next_task(task)) {
+                if (!joined && tail(task)) {
+                    join();
+                    joined = true;
+                }
+                epilogue(task);
+            }
+            if (!joined) join();
+        }
+    } else {
+        run_expert_pipeline<ExpertFormat::BlockFP8, M, 128, stages, Back>(
+            scheduler, s, shared.pipe, load_task, reserve, epilogue, combine, shared.returned);
+    }
     if constexpr (wide) {
         if (warp >= 4) {
             // Both CTAs must drain the dGrad pipeline before either starts to
@@ -936,13 +1066,14 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
             };
             unsigned dw_iter = 0;
             auto store = [&](const sched::TaskInfo &task) {
-                store_wgrad<H, I, DWFloat>(data, pipe, next, task, a, maps, shared.tmem, dw_iter);
+                store_wgrad<H, I, E, DWFloat, GradBytes>(data, pipe, next, task, a, maps, shared.tmem,
+                                                          dw_iter, targets, remote_dw);
             };
             run_expert_pipeline<ExpertFormat::BlockFP8, 256, 128, WideTile::stages, true, false>(
                 next, data, pipe, fetch, claim, store, [] {}, shared.returned);
         }
     }
-    if constexpr (Back && !DWFloat)
+    if constexpr (Back && !DWFloat && !GradBytes)
         if (tid == 256)
             ptx::tma_store_wait<0>();
     cute::cluster_sync();

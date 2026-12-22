@@ -6,7 +6,6 @@ and the BF16 gate/up values needed to reproduce the forward SwiGLU.
 """
 
 from functools import cache
-import json
 import os
 from pathlib import Path
 from typing import NamedTuple
@@ -16,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ._blackwell_cache import read_profile, report
 from .blackwell_backward import Tape, checkpoint_routes
 from .blackwell_locality import weight_row_ptr
 
@@ -215,14 +215,32 @@ def training_profile_path():
     return Path(os.environ.get("WEFTMOE_SM103_FP8_PROFILE") or cache_root() / "sm103-fp8-training.json")
 
 
+def training_tiles(sms, world, experts, hidden, intermediate, top_k, die_affinity):
+    from .blackwell_cutlass import FORWARD_TILES, sm103_key, _toolchain
+
+    shape = sm103_key(sms, world, experts, hidden, intermediate, top_k, "fp8")
+    key = f"{shape}-aff{int(die_affinity)}-{_toolchain()[3]}"
+    tiles = {}
+    entries = read_profile(training_profile_path())
+    for rows, values in entries.get(key, {}).items():
+        config = TrainingTile(**values)
+        if (any(type(v) is not int for v in config)
+                or config.m not in (*FORWARD_TILES, 256) or config.forward_k not in (128, 256)
+                or config.backward_k not in (128, 256) or config.backward_stages < 2
+                or config.backward_stages * (config.backward_k // 128) > 5):
+            raise ValueError(f"Invalid SM103 FP8 training profile entry: {values}")
+        tiles[int(rows)] = config
+    return key, tiles
+
+
 @cache
 def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False,
-                    k=128, depth=0, decode_capacity=0, groups=1, bounded=False):
+                    k=128, depth=0, decode_capacity=0, groups=1, bounded=False, grad_bytes=0, shared_mode=0):
     from .blackwell_cutlass import _compile
 
     spec = ",".join(
         str(int(v)) for v in (h, i, experts, top, world, back, dw_float, affinity, sms, ring, m, save,
-                              k // 128, depth, decode_capacity, groups, bounded)
+                              k // 128, depth, decode_capacity, groups, bounded, grad_bytes, shared_mode)
     )
     code = (
         '#include "fused/impls/block_fp8.cuh"\n'
@@ -291,21 +309,10 @@ class BlockFP8Runtime:
             decode_max_tokens is None and all(full for _, _, full, _ in plan.values()),
         )
         self.training_profile = {}
+        self._reported_tiles = set()
         if training and self.local_return:
-            from .blackwell_cutlass import sm103_key, _toolchain
-
-            shape = sm103_key(self.sms, self.world, experts, hidden, intermediate, top_k, "fp8")
-            self.profile_key = f"{shape}-aff{int(die_affinity)}-{_toolchain()[3]}"
-            path = training_profile_path()
-            if path.exists():
-                for rows, values in json.loads(path.read_text()).get(self.profile_key, {}).items():
-                    config = TrainingTile(**values)
-                    if (any(type(v) is not int for v in config)
-                            or config.m not in self.rings or config.forward_k not in (128, 256)
-                            or config.backward_k not in (128, 256) or config.backward_stages < 2
-                            or config.backward_stages * (config.backward_k // 128) > 5):
-                        raise ValueError(f"Invalid SM103 FP8 training profile entry: {values}")
-                    self.training_profile[int(rows)] = config
+            self.profile_key, self.training_profile = training_tiles(
+                self.sms, self.world, experts, hidden, intermediate, top_k, die_affinity)
         self.control_bytes = native().dispatch_signal_bytes
         self.directory = triton.cdiv(self.return_end, 128) * 128
         directory_bytes = native().signal_bytes + experts * slots * 4
@@ -338,6 +345,13 @@ class BlockFP8Runtime:
                 sf, x.scales if external else None,
                 h, n, *data.stride(), x.block_cols if external else 0, 8, 256,
             )
+
+    def training_tile(self, rows):
+        tile = self.training_profile.get(rows)
+        if (tile is None) not in self._reported_tiles:
+            self._reported_tiles.add(tile is None)
+            report("FP8 rows=%s %s", rows, tile or "dynamic")
+        return tile or TrainingTile()
 
     def tile_m(self, rows):
         from .blackwell_cutlass import tile_m
@@ -374,8 +388,37 @@ class BlockFP8Runtime:
         derivative=None,
         windows=(),
         tuning=TrainingTile(),
+        main_grads=None,
+        overwrite=False,
+        remote_dw=None,
+        placement=None,
+        shared=None,
+        shared_x=None,
     ):
         back = grad_dtype is not None
+        if placement is not None:
+            if not back or windows or not self.local_return:
+                raise ValueError("Physical worker waits require single-node backward")
+            if (placement.device != q.device or placement.dtype != torch.int32
+                    or placement.shape != (self.experts,) or not placement.is_contiguous()
+                    or not placement.data_ptr()):
+                raise ValueError("Expected one physical slot per logical expert")
+        grad_bytes, targets = 0, [0]
+        if main_grads is not None:
+            from .gradient_add import destinations
+
+            if not back or windows:
+                raise ValueError("Direct dW accumulation requires single-node training")
+            grad_bytes, targets = destinations(main_grads, self.owned, self.h, self.i, q.device, overwrite)
+            if remote_dw is not None:
+                if grad_dtype != torch.bfloat16:
+                    raise ValueError("Expert exchange mailboxes require BF16 dW contributions")
+                if (remote_dw.device != q.device or remote_dw.dtype != torch.int64
+                        or remote_dw.shape != (self.owned,) or not remote_dw.is_contiguous()
+                        or not remote_dw.data_ptr()):
+                    raise ValueError("Expected one resident mailbox address per local expert")
+        elif overwrite or remote_dw is not None:
+            raise ValueError("overwrite and direct mailboxes require main_grads")
         if back:
             blocks = len(origins) // 128
         elif bounds is None:
@@ -403,8 +446,9 @@ class BlockFP8Runtime:
             ut, sut = self.panels(blocks * 128, self.i, columns=True)
             dat, sdat = self.panels(blocks * 128, 2 * self.i, columns=True)
             partial = torch.empty((blocks * 128, self.i // 128), dtype=torch.float32, device=q.device)
-            dw1 = torch.empty(weights.w1.shape, dtype=grad_dtype, device=q.device)
-            dw2 = torch.empty(weights.w2.shape, dtype=grad_dtype, device=q.device)
+            if main_grads is None:
+                dw1 = torch.empty(weights.w1.shape, dtype=grad_dtype, device=q.device)
+                dw2 = torch.empty(weights.w2.shape, dtype=grad_dtype, device=q.device)
         tokens = len(derivative) if back else len(routes)
 
         def spans(w, index):
@@ -442,7 +486,14 @@ class BlockFP8Runtime:
                 decode_capacity,
                 groups or 1,
                 inference and not decode_capacity and m in self.bounded,
+                grad_bytes,
+                shared.kernel_mode if shared is not None else 0,
             )
+            shared_ptrs = []
+            if shared is not None:
+                shared_ptrs = shared.pointers(self, tokens, m, bounds is not None)
+                if shared.kernel_mode != 4:
+                    shared_ptrs.append(shared_x.data_ptr())
             buffers = (
                 q,
                 sf,
@@ -504,13 +555,20 @@ class BlockFP8Runtime:
                 back,
                 torch.cuda.current_stream(q.device).cuda_stream,
                 windows,
+                targets,
+                remote_dw.data_ptr() if remote_dw is not None else 0,
+                placement.data_ptr() if placement is not None else 0,
+                shared_ptrs,
             )
+            if main_grads is not None:
+                torch.autograd.graph.increment_version(main_grads)
         if not self.local_return and not back:
             y, dg = self.combine(routes)
         return y, dg, dw1, dw2
 
     def forward_fp8(
-        self, x, routes, gates, weights, synchronize=True, retain_backward_state=True, weight_grad_fp32=True
+        self, x, routes, gates, weights, synchronize=True, retain_backward_state=True, weight_grad_fp32=True,
+        *, placement=None, shared=None,
     ):
         if len(routes) > self.cap:
             raise ValueError("Submitted more rows than the prepared MoE capacity")
@@ -540,11 +598,12 @@ class BlockFP8Runtime:
                     self.experts,
                     self.k,
                     triton.next_power_of_2(self.k),
+                    placement,
                 )
         else:
             staged_gates.copy_(gates)
             staged_routes = routes
-        tuning = self.training_profile.get(len(routes), TrainingTile()) if save else TrainingTile()
+        tuning = self.training_tile(len(routes)) if save else TrainingTile()
         m = tuning.m or self.tile_m(len(routes))
         sf_rows = triton.cdiv(m, 128) * 128
         if save:
@@ -576,8 +635,10 @@ class BlockFP8Runtime:
             m=m,
             saved_x_sf=saved_x_sf,
             tuning=tuning,
+            shared=shared,
+            shared_x=x,
         )
-        tape = Tape(y)
+        tape = Tape(y, placement=placement)
         if save:
             tape.state = (
                 routes.clone(),
@@ -599,7 +660,7 @@ class BlockFP8Runtime:
             self.stream.synchronize()
         return tape
 
-    def backward_async(self, tape, dy):
+    def backward_async(self, tape, dy, *, main_grads=None, overwrite=False):
         if tape not in self.tapes or tape.state is None:
             raise ValueError("Backward requires a live FP8 tape from this runtime")
         routes, weights, origins, ends, x, sx, gate, ab, fp32 = tape.state
@@ -610,10 +671,15 @@ class BlockFP8Runtime:
         weights.wait(training=True)
         windows = getattr(tape, "windows", ())
         dtype = torch.float32 if fp32 else torch.bfloat16
+        # Ordinary dW is exchanged by the caller after the launch.
+        transfer = tape.transfer if main_grads is not None else None
         dx, dg, dw1, dw2 = self.compute(
             weights, origins, ends, x, sx, gate, ab, routes, grad_dtype=dtype,
             derivative=dy, windows=windows,
-            tuning=self.training_profile.get(len(dy), TrainingTile()) if not fp32 else TrainingTile(),
+            main_grads=main_grads, overwrite=overwrite,
+            remote_dw=transfer._mailboxes if transfer is not None else None,
+            placement=getattr(tape, "placement", None),
+            tuning=self.training_tile(len(dy)) if not fp32 else TrainingTile(),
         )
         tape.state = None
         self.tapes.discard(tape)

@@ -881,15 +881,18 @@ def _release_prefill():
     torch.cuda.empty_cache()
 
 
-def _decode_graph_runner(model_runner):
-    return getattr(model_runner, "decode_cuda_graph_runner", None) or getattr(model_runner, "graph_runner", None)
+def _graph_runner(model_runner, name):
+    # SGLang 0.5.20 also stores EagerRunner in the split graph slots.
+    # It owns no captured addresses and must survive suspend/resume.
+    runner = getattr(model_runner, name, None)
+    return runner if getattr(runner, "backend", None) is not None else None
 
 
 def suspend(model_runner, *, discard_fp8=False):
     """FP8 releases weight addresses; BF16 can retain its decode graphs."""
     global _recapture, _recapture_prefill
     torch.cuda.synchronize()
-    prefill = getattr(model_runner, "prefill_cuda_graph_runner", None)
+    prefill = _graph_runner(model_runner, "prefill_cuda_graph_runner")
     if prefill is not None:
         prefill.backend.cleanup()
         model_runner.prefill_cuda_graph_runner = None
@@ -897,7 +900,8 @@ def suspend(model_runner, *, discard_fp8=False):
     if _use_fp8() or os.environ.get("WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS", "1") == "0":
         # Prepared FP8 versions are immutable. Rebuild plans after AWEX rather
         # than leaving captured graphs pointing at the previous weight version.
-        _recapture = _recapture or _decode_graph_runner(model_runner) is not None
+        _recapture = (_recapture or _graph_runner(model_runner, "decode_cuda_graph_runner") is not None
+                      or getattr(model_runner, "graph_runner", None) is not None)
         close(model_runner, keep_fp8=_use_fp8(), discard_fp8=discard_fp8, keep_bf16_bindings=True)
         for holder in _sglang_bf16._layers.values():
             if holder.nvfp4 is not None and isinstance(holder.nvfp4.fc1[0], torch.Tensor):
@@ -969,7 +973,7 @@ def close(model_runner, *, keep_fp8=False, discard_fp8=False, keep_bf16_bindings
     global _decode_runtime, _fp8_offloaded, _fp8_needs_update, _recapture, _recapture_prefill
     torch.cuda.synchronize()
     for name in ("decode_cuda_graph_runner", "prefill_cuda_graph_runner"):
-        modern = getattr(model_runner, name, None)
+        modern = _graph_runner(model_runner, name)
         if modern is not None:
             modern.backend.cleanup()
             setattr(model_runner, name, None)

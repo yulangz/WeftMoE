@@ -1,5 +1,6 @@
 """Weight publication, optimizer invalidation and residency regressions."""
 
+from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -8,6 +9,14 @@ import torch
 
 from weftmoe.megatron import MegatronAdapter
 from weftmoe._master_weights import MasterWeights
+
+
+def isolated_adapter():
+    """Use the same unbound controller state as __init__ without a distributed model."""
+    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager.eplb = manager._suspended_eplb = manager._pre_step_hook = None
+    manager.path_counts = Counter()
+    return manager
 
 
 requires_sm90_fp8 = pytest.mark.skipif(
@@ -21,7 +30,7 @@ requires_sm90_fp8 = pytest.mark.skipif(
 def test_bind_masters_negotiates_before_allocation(monkeypatch, fp8, local):
     from weftmoe import _master_weights, blackwell_locality
 
-    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager = isolated_adapter()
     manager.layers = [object()]
     manager.fp8 = fp8
     manager.resident_weights = {}
@@ -57,7 +66,7 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     monkeypatch.setattr(
         fp8, "prepare_fp8_weights", lambda a, b, **kw: Snapshot(a.clone())
     )
-    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager = isolated_adapter()
     manager.fp8 = True
     manager.master_weights = None
     manager._optimizer_hook = None
@@ -67,12 +76,16 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     manager.weight_version = 0
     manager.get_runtime = lambda layer: SimpleNamespace(
         die_affinity=False,
+        precision="fp8",
         forward_fp8=lambda x, r, g, weights, **kw: weights
     )
     layer = object()
     parameter = torch.nn.Parameter(torch.ones(2, 2))
     parameters = [parameter, parameter]
-    forward = lambda: manager.forward_experts(layer, None, None, None, parameters)
+
+    def forward():
+        return manager.forward_experts(layer, None, None, None, parameters)
+
     first = forward()
     assert first._cache_key == 0
     version = parameter._version
@@ -97,7 +110,9 @@ def test_unbound_data_updates_do_not_reuse_quantized_weights(monkeypatch):
     updated = forward()
     assert not torch.equal(updated.value, cached.value)
     assert torch.equal(updated.value, parameter.unsqueeze(0))
+    assert manager.path_counts == {"fp8": 7}
     manager._optimizer_hook.remove()
+    manager._pre_step_hook.remove()
 
 
 def test_close_does_not_discard_materialized_parameters(monkeypatch):
@@ -105,7 +120,7 @@ def test_close_does_not_discard_materialized_parameters(monkeypatch):
     parameter._weftmoe_fp8_storage = parameter.untyped_storage()
     parameter._weftmoe_fp8_writer = None
     parameter.untyped_storage().resize_(0)
-    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager = isolated_adapter()
     manager.runtime = None
     manager.session = object()
     manager.packed = {}
@@ -258,7 +273,7 @@ def test_sglang_offload_preserves_or_requires_full_update(
 
 
 def test_master_dirty_blocks_forward_until_publication():
-    manager = MegatronAdapter.__new__(MegatronAdapter)
+    manager = isolated_adapter()
     manager.master_weights = SimpleNamespace(dirty=True)
     manager.weight_version = 4
     manager.get_runtime = lambda _: pytest.fail("must reject before touching runtime")
@@ -413,7 +428,10 @@ def test_master_detach_restores_writers_and_group_sync():
             return "class method"
 
     inherited, overridden = Group(), Group()
-    original = lambda force_sync=False: "instance override"
+
+    def original(force_sync=False):
+        return "instance override"
+
     overridden.start_param_sync = original
     groups = [(g, g.__dict__.get("start_param_sync")) for g in (inherited, overridden)]
     for group, _ in groups:

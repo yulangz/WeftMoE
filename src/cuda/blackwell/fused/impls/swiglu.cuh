@@ -25,6 +25,29 @@ CUTLASS_DEVICE SwiGLUValues swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float
     const auto activation = __fmul2_rn(silu, __bfloat1622float2(up));
     return {sigmoid, silu, activation, __fmul2_rn(activation, weight)};
 }
+// All routed formats share the same BF16 local expert. Standalone SiLU
+// rounds before the multiply. Fused Inductor (3/4) and TE (5/6) round once
+// and use div.full and div.rn respectively.
+template <int Mode>
+CUTLASS_DEVICE __nv_bfloat162 shared_swiglu(__nv_bfloat162 gate, __nv_bfloat162 up) {
+    const auto g = __bfloat1622float2(gate);
+    auto silu = [](float x) {
+        const float denom = 1.f + expf(-x);
+        if constexpr (Mode >= 5)
+            return __fdiv_rn(x, denom);
+        if constexpr (Mode >= 3) {
+            float y;
+            asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(x), "f"(denom));
+            return y;
+        } else
+            return x / denom;
+    };
+    const float2 f = {silu(g.x), silu(g.y)};
+    if constexpr (Mode >= 3)
+        return __float22bfloat162_rn(__fmul2_rn(f, __bfloat1622float2(up)));
+    return __hmul2(__float22bfloat162_rn(f), up);
+}
+
 struct SwiGLUGradient {
     __nv_bfloat162 da, db;
 };

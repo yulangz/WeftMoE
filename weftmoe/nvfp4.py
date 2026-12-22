@@ -347,22 +347,37 @@ class NVFP4Runtime(BlackwellRuntime):
             pointers = self.dy_handle.buffer_ptrs if self.dy_handle else [self.dy_buffer.data_ptr()]
             self.dy_peers = torch.tensor(pointers, device=stream.device, dtype=torch.int64)
 
-    def _run(self, x, routes, gates, w1, w2, *, save=False):
+    def _run(self, x, routes, gates, w1, w2, *, save=False, shared=None, placement=None):
         from .blackwell_backward import Tape, checkpoint
 
+        if placement is not None:
+            raise ValueError("NVFP4 does not support expert placement")
+        b = self.buffer
+        if shared is not None and (
+            not self.training or torch.cuda.current_stream() != self.stream
+            or b.intermediate_hidden % 256 or b.hidden % 256
+            or x.device != self.stream.device or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.data_ptr() % 16
+            or shared.w1.shape != (2 * b.intermediate_hidden, b.hidden)
+            or shared.w2.shape != (b.hidden, b.intermediate_hidden)
+        ):
+            raise ValueError("Shared NVFP4 requires aligned BF16 input on the training stream and H/I multiples of 256")
         sx, s1, sm, s2 = self.scales[:4]
         weights, w1, w2 = forward_weights(w1, w2, (s1, s2), self.buffer.die_affinity, save)
-        if not save:
+        if not save and shared is None:
             return self.inference(x, routes, gates, weights, sx, sm)
-        if len(self.tapes) >= self.max_saved:
+        if save and len(self.tapes) >= self.max_saved:
             raise RuntimeError("Blackwell training tape capacity exhausted")
-        b = self.buffer
+        if not save:
+            validate_prepared(b, self.stream.device, x, routes, gates, weights, sx, sm)
         stage_nvfp4(b, x, routes, gates, sx)
-        buffers, ends = checkpoint(b, len(x), x.device, self.alignment)
+        buffers, ends = checkpoint(b, len(x), x.device, self.alignment) if save else ((), None)
         y = torch.empty_like(x)
         self.launch(
-            y, weights.fc1, weights.fc2, b, tensor_scales=(sx * s1, sm, sm * s2), saved=buffers
+            y, weights.fc1, weights.fc2, b, tensor_scales=(sx * s1, sm, sm * s2), saved=buffers,
+            shared=shared, shared_x=x,
         )
+        if not save:
+            return y
         saved_x, ab, expert_gates, origins = buffers[-4:]
         tape = Tape(y, (routes.clone(), w1, w2, saved_x, ab, expert_gates, origins, ends))
         self.tapes.add(tape)

@@ -14,7 +14,8 @@ from weftmoe import blackwell_cutlass as bc
 def host():
     from torch.utils.cpp_extension import CUDA_HOME
 
-    if not CUDA_HOME or not (Path(CUDA_HOME) / "bin/nvcc").is_file():
+    cuda_home = CUDA_HOME or os.environ.get("CUDA_HOME")
+    if not cuda_home or not (Path(cuda_home) / "bin/nvcc").is_file():
         pytest.skip("requires CUDA toolkit")
     if not (Path(os.getenv("CUTLASS_INCLUDE_DIR", "third_party/cutlass/include")) / "cute/tensor.hpp").is_file():
         pytest.skip("requires CUTLASS headers")
@@ -71,17 +72,51 @@ def test_activation_budget(host, shape, capacity):
             assert (blocks + 1) * block_bytes > limit
 
 
-def test_interleaved_dependencies(host, tmp_path):
+@pytest.mark.parametrize("name", ["interleaved", "readiness"])
+def test_scheduler_dependencies(host, tmp_path, name):
     import subprocess
 
     src, cuda, include, _ = bc._toolchain()
-    exe = tmp_path / "check_interleaved"
+    exe = tmp_path / f"check_{name}"
     subprocess.run([
         os.getenv("CXX", "c++"), "-std=c++20", f"-I{src}", f"-I{include}",
         f"-I{cuda}/include", f"-I{cuda}/include/cccl",
-        str(Path(__file__).with_name("test_sm103_interleaved.cpp")), "-o", str(exe)
+        str(Path(__file__).with_name(f"test_sm103_{name}.cpp")), "-pthread", "-o", str(exe)
     ], check=True)
-    subprocess.run([exe], check=True)
+    subprocess.run([exe], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("i", [512, 4096, 4224, 8192, 8320, 8448, 16384])
+@pytest.mark.parametrize("fp4", [False, True])
+def test_readiness_layout(host, i, fp4):
+    # Reconstruct every host offset independently. The mask reuses the
+    # original signal slab, including for streaming and full decode.
+    ranks, experts, cap, k, h = 8, 256, 8192, 8, 2048
+    for decode in (0, 64):
+        ws = host.Workspace(ranks, experts, cap, k, h, i, 148, fp4, 0, True, decode)
+        words = (2 * i // 128 + 63) // 64
+        assert ws.ring // min(bc.FORWARD_TILES) * words <= 1 << 20
+        n = ws.capacity
+        pool = n * ranks * k + experts // ranks * (max(bc.FORWARD_TILES) - 1)
+        pool = (pool + 1919) // 1920 * 1920
+        token = host.signal_bytes + experts * n * k * 4 + pool * 12
+        data = h // 2 if fp4 else h * 2
+        scale = h // 16 if fp4 else 0
+        sf = token + data * n
+        ids = sf + scale * n
+        gates = ids + n * k * 8
+        first = gates + n * k * 4
+        first_sf = first + data * ws.ring
+        second = first_sf + scale * ws.sf_ring + ws.ring * 4
+        second_sf = second + (i // 2 if fp4 else 2 * i) * ws.ring
+        end = second_sf + (i // 16 if fp4 else 0) * ws.sf_ring
+        assert list(ws.offsets) == [token, sf, ids, gates, first, first_sf, second, second_sf]
+        assert ws.bytes == end + n * k * h * 2
+
+
+def test_wide_ticket_overflow(host):
+    with pytest.raises(ValueError, match="tickets"):
+        host.Workspace(8, 256, 1 << 24, 8, 2048, 16384, 148, False, 0)
 
 
 @pytest.mark.parametrize("requested", [0, 128, 640, 8192])
@@ -157,6 +192,13 @@ def test_short_inference_protocol(monkeypatch, precision, decode_only, capabilit
                 decode_only=decode_only)
     runtime = TensorRuntime(**args)
     assert workspace.call_args.kwargs["decode_max_tokens"] == expected
+    for width in (4096, 4224, 8192, 8320, 16384):
+        TensorRuntime(**dict(args, intermediate=width))
+    for width in (4225, 16512):
+        with pytest.raises(ValueError, match="shape|intermediate"):
+            TensorRuntime(**dict(args, intermediate=width))
+    with pytest.raises(ValueError, match="int32"):
+        TensorRuntime(**dict(args, hidden=65536, intermediate=16384))
     if capability == (10, 0):
         with pytest.raises(ValueError, match="SM103"):
             runtime.decode_batch(64)

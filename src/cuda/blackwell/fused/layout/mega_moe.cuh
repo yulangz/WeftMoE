@@ -63,6 +63,13 @@ struct TokenSrcMetadata {
         rank_idx(rank_idx), token_idx(token_idx), topk_idx(topk_idx) {}
 };
 
+// FC1 has two I-wide projections. Each 128-column N tile toggles one bit.
+// Both host planning and the specialized device scheduler use the same stride.
+static constexpr uint32_t kRoutedBlockN = 128;
+CUTLASS_HOST_DEVICE constexpr uint32_t l2_mask_words(uint32_t blocks) {
+    return blocks / 64 + (blocks % 64 != 0);
+}
+
 struct alignas(128) MegaMoESignals {
     static constexpr uint32_t kNumMaxGridSyncCounters = 4;
     static constexpr uint32_t kNumMaxExperts = 2048;
@@ -92,6 +99,8 @@ struct alignas(128) MegaMoESignals {
     // Routed-expert ring signals, `l2_full_mask` has one bit per L1 N block
     uint32_t l1_full_count[kNumMaxRingBlocks];
     uint32_t l1_empty_count[kNumMaxRingBlocks];
+    // Consecutive words for each physical slot. Wide activations have fewer
+    // slots under the ring byte budget, so the existing slab suffices.
     uint64_t l2_full_mask[kNumMaxRingBlocks];
     uint32_t l2_empty_count[kNumMaxRingBlocks];
 
@@ -235,9 +244,9 @@ struct Workspace {
         return signals->l1_empty_count + ring_block_idx;
     }
 
-    CUTLASS_DEVICE
-    uint64_t* get_l2_full_mask_ptr(const uint32_t& ring_block_idx = 0) const {
-        return signals->l2_full_mask + ring_block_idx;
+    template <uint32_t Words>
+    CUTLASS_HOST_DEVICE uint64_t* get_l2_full_mask_ptr(uint32_t ring_block_idx) const {
+        return signals->l2_full_mask + ring_block_idx * Words;
     }
 
     CUTLASS_DEVICE
@@ -381,6 +390,11 @@ struct MegaMoEBuffer {
         // Workspace
         workspace = Workspace(base, num_ranks, num_experts,
                               num_max_tokens_per_rank, num_topk, num_ring_tokens);
+
+        // A single allocation serves all M specializations, including decode.
+        // Use the physical ring, not this invocation's shorter active ring.
+        const auto words = l2_mask_words(intermediate_hidden / (kRoutedBlockN / 2));
+        WEFT_UNIFIED_ASSERT(uint64_t(num_ring_tokens / kMinCandidateBlockM) * words <= MegaMoESignals::kNumMaxRingBlocks);
 
         // Layouts
         const auto input_token_layout = layout::Data(nvfp4 ? hidden / 2 : hidden * 2);

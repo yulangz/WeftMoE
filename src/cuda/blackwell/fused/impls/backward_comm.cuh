@@ -19,6 +19,8 @@ struct BackwardIO {
     int64_t x_offset, dx_offset, dg_offset;
     int rank, rows, tokens, capacity, topk;
     int64_t dy_stride, dy_inner;
+    const int32_t *placement;
+    const uintptr_t *remote_dw;
 };
 
 template <int Ranks, int SMs> struct BackwardComm {
@@ -191,7 +193,8 @@ template <int Ranks, int SMs> struct BackwardComm {
             }
         }
     }
-    template <int H, int Experts, bool ReturnGate = true, int Groups = 1> CUTLASS_DEVICE void combine() {
+    template <int H, int Experts, bool ReturnGate = true, int Groups = 1, class Observe = decltype(nullptr)>
+    CUTLASS_DEVICE void combine(Observe observe = nullptr) {
         static_assert(Groups > 0 && (Groups == 1 || (!ReturnGate && H % 256 == 0)));
         // Publish all of this rank's return stores before any peer reads its slots.
         const uint32_t epoch = ptx::ld_acq(workspace.get_launch_epoch_ptr()) + 1u;
@@ -214,7 +217,10 @@ template <int Ranks, int SMs> struct BackwardComm {
                     e = id;
             }
             const int live = __popc(__ballot_sync(0xffffffff, e < Experts));
-            const auto *ready = workspace.get_combine_ready_grid_idx_ptr(e < Experts ? e / (Experts / Ranks) : 0);
+            // Wait on the physical worker. The dGate ordering below still
+            // follows the logical id used to sort the forward mailboxes.
+            int worker = (io.placement && e < Experts) ? io.placement[e] : e;
+            const auto *ready = workspace.get_combine_ready_grid_idx_ptr(e < Experts ? worker / (Experts / Ranks) : 0);
             comm::wait_until(
                 [&] { return __all_sync(0xffffffff, e == Experts || ptx::ld_acq_sys(ready) == epoch); },
                 [&] { printf("WeftMoE backward combine timeout: rank=%d row=%d epoch=%u\n", io.rank, row, epoch); });
@@ -228,6 +234,8 @@ template <int Ranks, int SMs> struct BackwardComm {
                 if (lane < io.topk)
                     io.dg[row * io.topk + lane] = e < Experts ? gate[row * io.topk + pos] : 0;
             }
+            if constexpr (!std::is_same_v<Observe, decltype(nullptr)>)
+                if (!lane && !(task % Groups)) observe(row, false);
             for (int c = (task % Groups) * 256 + lane * 8; c < H; c += Groups * 256) {
                 float sums[8] = {};
                 for (int s = 0; s < live; ++s) {
@@ -244,6 +252,8 @@ template <int Ranks, int SMs> struct BackwardComm {
                     vals[j] = cutlass::bfloat16_t(sums[j]);
                 *reinterpret_cast<uint4 *>(io.dx + int64_t(row) * H + c) = *reinterpret_cast<uint4 *>(vals);
             }
+            if constexpr (!std::is_same_v<Observe, decltype(nullptr)>)
+                if (!lane && !(task % Groups)) observe(row, true);
         }
         sync<63>();
     }

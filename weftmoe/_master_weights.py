@@ -229,6 +229,9 @@ class MasterWeights:
             raise RuntimeError("Restore compute weights before optimizer.step")
         layer, kind, expert, _ = self.bindings[id(parameter)]
         if not self.dirty:
+            controller = getattr(self.adapter, "eplb", None)
+            if controller is not None and (controller.pending or controller.live):
+                raise RuntimeError("Drain expert transfers before publishing a new weight version")
             self.adapter.weight_version += 1
             self.dirty = True
         stream = torch.cuda.current_stream(self.device)

@@ -11,6 +11,7 @@
 #include "fused/common/utils.cuh"
 #include "fused/comm/barrier.cuh"
 #include "fused/layout/sym_buffer.cuh"
+#include "fused/layout/shared_expert.h"
 #include "fused/layout/mega_moe.cuh"
 #include "fused/mma/expert_gemm.cuh"
 #include "fused/scheduler/mega_moe.cuh"
@@ -39,6 +40,7 @@ template <
     bool kSave = false,
     uint32_t kDecodeCapacity = 0, bool kSingleDispatchCTA = false, bool kStaticRaster = false, uint32_t kForwardWaveBlocks = 0, bool kDieAffinity = false,
     uint32_t kCombineGroups = 0, bool kBounded = false, uint32_t kActiveRingTokens = kNumRingTokens,
+    uint32_t kSharedMode = 0,  // 0 routed, 1 shared, 2 trace, 3 compiled SwiGLU, 4 TP8 compiled SwiGLU, 5 TE, 6 TE trace
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -66,12 +68,30 @@ routed_bf16(void* y,
                          const __grid_constant__ cute::TmaDescriptor high_w1,
                          const __grid_constant__ cute::TmaDescriptor high_w2,
                          const uint8_t* sm_locality_domains,
-                         const __grid_constant__ layout::BF16Checkpoint checkpoint) {
+                         const __grid_constant__ layout::BF16Checkpoint checkpoint,
+                         const __grid_constant__ std::conditional_t<kSharedMode != 0,
+                             layout::SharedExpert<cute::TmaDescriptor>, uint32_t> local) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000)) or defined(__CLION_IDE__)
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
 
-    static_assert(BLOCK_N == 128);
+    static_assert(BLOCK_N == layout::kRoutedBlockN);
+    constexpr bool kShared = kSharedMode != 0, kTrace = kSharedMode == 2 || kSharedMode == 6;
+    // TP8 gathers SP rows and pads each local gate/up projection independently.
+    // Only shared tasks use this geometry. Routed traffic stays rank-local.
+    constexpr uint32_t kSharedJ = kSharedMode == 4 ? 128 : L2_SHAPE_K;
+    const uint32_t shared_rows = kSharedMode == 4 ? num_tokens * 8u : num_tokens;
+    static_assert(!kShared || (!kDecodeCapacity && !kStaticRaster && !kCombineGroups && kHidden % 256 == 0));
+    auto is_shared = [](const task_info_t& task) {
+        return kShared && task.local_expert_idx == kNumExpertsPerRank;
+    };
+    auto stamp = [&](uint32_t index) {
+        if constexpr (kTrace) {
+            uint64_t t;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
+            local.trace[index] = t;
+        }
+    };
     constexpr sched::ScheduleColumns columns(L1_SHAPE_N, L2_SHAPE_N, kDieAffinity);
 
     // Template checks
@@ -94,6 +114,13 @@ routed_bf16(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_l1_output);
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
+        if constexpr (kShared) {
+            cute::prefetch_tma_descriptor(&local.x);
+            cute::prefetch_tma_descriptor(&local.w1);
+            cute::prefetch_tma_descriptor(&local.mid_store);
+            cute::prefetch_tma_descriptor(&local.mid_load);
+            cute::prefetch_tma_descriptor(&local.w2);
+        }
     }
 
     // Workspaces and Buffer
@@ -110,6 +137,10 @@ routed_bf16(void* y,
     static_assert(kActiveRingTokens <= kNumRingTokens && kActiveRingTokens % BLOCK_M == 0);
     using Pool = layout::RowPool<(kDecodeCapacity != 0), BLOCK_M, kActiveRingTokens>;
     using L2KBlockDependency = sched::L2KBlockDependency<L1_SHAPE_N, BLOCK_N, BLOCK_K>;
+    static_assert(uint64_t(kNumRingBlocks) * L2KBlockDependency::kWords <= layout::MegaMoESignals::kNumMaxRingBlocks);
+    auto readiness = [&](uint32_t block) {
+        return workspace.get_l2_full_mask_ptr<L2KBlockDependency::kWords>(block);
+    };
 
     // Data types
     using a_dtype_t = cutlass::bfloat16_t;
@@ -275,9 +306,9 @@ routed_bf16(void* y,
     // Adjust registers
     // NOTES: more experts per rank will cost more schedulers' registers
     constexpr bool kUseMoreEpilogueRegisters = kNumExpertsPerRank <= 64;
-    constexpr uint32_t kNumDispatchRegisters = kUseMoreEpilogueRegisters ? 48 : 96;
+    constexpr uint32_t kNumDispatchRegisters = kUseMoreEpilogueRegisters ? (kShared ? 64 : 48) : 96;
     constexpr uint32_t kNumNonEpilogueRegisters = kUseMoreEpilogueRegisters ? 40 : 88;
-    constexpr uint32_t kNumEpilogueRegisters = kUseMoreEpilogueRegisters ? 208 : 160;
+    constexpr uint32_t kNumEpilogueRegisters = kUseMoreEpilogueRegisters ? (kShared ? 200 : 208) : 160;
     WEFT_STATIC_ASSERT(kNumDispatchRegisters * kNumDispatchThreads +
                      kNumNonEpilogueRegisters * kNumNonEpilogueThreads +
                      kNumEpilogueRegisters * kNumEpilogueThreads <= 64512,
@@ -305,12 +336,52 @@ routed_bf16(void* y,
         }
     }
 
+    // The initial dispatch barrier has a different participant count.
+    // Use a separate named barrier to allow early-arriving token loaders.
+    auto join_tail = [&] {
+        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads + (kShared ? 32 : 0),
+                            kShared ? 5 : kDispatchWithEpilogueBarrierIdx);
+    };
+    auto finish_routed = [&](uint32_t epilogue_thread_idx) {
+        // All local L2 writes are done after this grid sync
+        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
+            workspace, sm_idx, epilogue_thread_idx,
+            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
+        );
+
+        // All CTAs consumed their inputs and computed FC2. The next local
+        // launch reads the incremented counter after this kernel completes.
+        if (sm_idx == 0 && epilogue_thread_idx == 0)
+            *workspace.get_launch_epoch_ptr() = epoch;
+        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
+            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), epoch);
+
+        // The shared FC2 input loader joins this rendezvous too. At this
+        // point every shared FC1 TMA store is complete across the grid.
+        join_tail();
+    };
+
+    // Let the four dispatch warps make progress during shared FC2, then
+    // bring back all eight epilogue warps with their two-stage TMA reduction.
+    // Give the register path whole CTA waves to keep the split balanced.
+    const uint32_t early_rows = kShared ? cute::min(num_tokens,
+        math::ceil_div(num_tokens, 4 * kNumSMs) * kNumSMs) : 0;
+    auto trace_reduction = [&](uint32_t token, bool done) {
+        if constexpr (kTrace) {
+            constexpr uint32_t cols = (L1_SHAPE_N + L2_SHAPE_N) / 256;
+            if (!lane_idx)
+                stamp(8 * kNumSMs + 2 * (math::ceil_div(num_tokens, BLOCK_M) * cols + token) + done);
+        }
+    };
+
     // Different warp roles
     if (warp_idx < kNumDispatchWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumDispatchRegisters>();
 
         // Dispatch warps
+        if constexpr (kTrace)
+            if (!thread_idx) stamp(8 * sm_idx);
         if constexpr (!kDecodeCapacity) {
             comm::dispatch_training<kNumExperts, kNumTopk, kNumRanks, kNumSMs, kNumDispatchThreads,
                               kDispatchBarrierIdx, kDispatchGridSyncIndex, kSave>(
@@ -321,6 +392,11 @@ routed_bf16(void* y,
                 [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); }, false, true);
         }
 
+        // Cache counts *before* joining the epilogue. Its grid rendezvous
+        // then protects every reader from cleanup, even on zero-recv ranks.
+        scheduler.fetch_expert_recv_count();
+        if constexpr (kTrace)
+            if (!thread_idx) stamp(8 * sm_idx + 1);
         // Ensure the epilogue barrier cannot run with the pull barrier
         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
 
@@ -330,9 +406,6 @@ routed_bf16(void* y,
         const auto pull_mbarrier = &shared_storage.dispatch_barriers[warp_idx];
 
         comm::PullCursor<kNumRanks> cursor;
-        // Wait token data arrival
-        scheduler.fetch_expert_recv_count();
-
         constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
         for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
             if constexpr (kDecodeCapacity && kNumExpertsPerRank <= 32 && kNumRanks <= 32) {
@@ -374,6 +447,8 @@ routed_bf16(void* y,
                     saved = math::advance_ptr(checkpoint.x + size_t(checkpoint_row) * kHidden, i * kNumBytesPerPull);
                 comm::finish_pull<kNumBytesPerPull, kSave>(dst, pull_buffer.get_base_ptr(), pull_mbarrier, pull_mbarrier_phase, saved);
             };
+            if constexpr (kTrace)
+                if (!thread_idx && token_idx == sm_idx * kNumDispatchWarps) stamp(8 * sm_idx + 2);
             // Load the weight first, so that its remote latency overlaps with the token pull below
             const auto weight = *sym_buffer.map(
                 buffer.input_topk_weights_buffer.get_base_ptr<float>() + src_token_topk_idx,
@@ -411,11 +486,22 @@ routed_bf16(void* y,
                 );
             }
             __syncwarp();
+            if constexpr (kTrace)
+                if (!thread_idx && token_idx == sm_idx * kNumDispatchWarps) stamp(8 * sm_idx + 7);
         }
 
-        // Clean workspace for the next usage, and also do cumulative stats
-        // NOTES: it is overlapped with combine reduction epilogue
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kTrace)
+            if (!thread_idx) stamp(8 * sm_idx + 3);
+        join_tail();
+        if constexpr (kShared) {
+            // Use vector loads, not the epilogue's still-live TMA staging
+            // area. The ordinary release/acquire peer epoch protects reads.
+            decode::combine<kHidden, kNumTopk, kNumExpertsPerRank, kNumSMs, kNumDispatchWarps, 1>(
+                buffer, y, early_rows, warp_idx, epoch, trace_reduction);
+            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+        }
+
+        // Clean workspace for the next usage.
 
         WEFT_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
         if (sm_idx == 0) {
@@ -457,11 +543,13 @@ routed_bf16(void* y,
                     __syncwarp();
                 }
 
-                // Clean L1 and L2 full stuffs and ring buffer counts
+                // The logical pool is dense. Only its first lap clears each
+                // physical slot, even if multiple experts wrapped onto it.
                 for (uint32_t j = thread_idx; j < num_recv_m_blocks; j += kNumDispatchThreads) {
-                    const auto block = Pool::block(expert_pool_block_offset + j);
+                    const auto block = expert_pool_block_offset + j;
+                    if (block >= kNumRingBlocks) break;
                     *workspace.get_l1_full_count_ptr(block) = 0;
-                    *workspace.get_l2_full_mask_ptr(block) = 0;
+                    L2KBlockDependency::clear(readiness(block));
                     if constexpr (!kDecodeCapacity) {
                         *workspace.get_l1_empty_count_ptr(block) = 0;
                         *workspace.get_l2_empty_count_ptr(block) = 0;
@@ -492,9 +580,22 @@ routed_bf16(void* y,
 
         // GEMM TMA load warp for tokens
         task_info_t task_info;
+        bool joined = false;
         while (scheduler.get_next_task(task_info)) {
-            const auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
+            auto tensor_map_a_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &tensor_map_l1_acts :
                                           &tensor_map_l2_acts;
+            const bool shared = is_shared(task_info);
+            if constexpr (kShared) {
+                if (shared) {
+                    const bool fc1 = task_info.block_phase == sched::BlockPhase::Linear1;
+                    tensor_map_a_ptr = fc1 ? &local.x : &local.mid_load;
+                    if (!fc1 && !joined) {
+                        join_tail();
+                        ptx::fence_async_global();
+                        joined = true;
+                    }
+                }
+            }
             const auto num_k_blocks = math::ceil_div(task_info.shape_k, BLOCK_K);
 
             // Compute pool block offset for this expert
@@ -502,7 +603,7 @@ routed_bf16(void* y,
             const uint32_t ring_block_idx = Pool::block(pool_block_idx);
 
             // Wait the token arrival
-            if (task_info.block_phase == sched::BlockPhase::Linear1) {
+            if (!shared && task_info.block_phase == sched::BlockPhase::Linear1) {
                 const auto ptr = workspace.get_l1_full_count_ptr(ring_block_idx);
                 const auto num_expected_tokens = BLOCK_M * (Pool::generation(pool_block_idx) + 1);
                 while (ptx::ld_acq(ptr) != num_expected_tokens);
@@ -513,22 +614,22 @@ routed_bf16(void* y,
                 // retired the previous generation. Its old mask may alias
                 // the expected parity two wraps later.
                 const auto generation = Pool::generation(pool_block_idx);
-                if (task_info.block_phase == sched::BlockPhase::Linear2 && generation > 0)
+                if (!shared && task_info.block_phase == sched::BlockPhase::Linear2 && generation > 0)
                     while (ptx::ld_acq(workspace.get_l2_empty_count_ptr(ring_block_idx)) <
                            generation * (L2_SHAPE_N / BLOCK_N)) {}
             }
-            L2KBlockDependency l2_k_block_dependency(workspace.get_l2_full_mask_ptr(ring_block_idx), Pool::generation(pool_block_idx));
+            L2KBlockDependency l2_k_block_dependency(readiness(ring_block_idx), Pool::generation(pool_block_idx));
 
             // Issue TMA
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                if (task_info.block_phase == sched::BlockPhase::Linear2)
+                if (!shared && task_info.block_phase == sched::BlockPhase::Linear2)
                     l2_k_block_dependency.wait(k_block_idx);
 
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 
                 // Compute token offset from ring block index
-                uint32_t m_idx = ring_block_idx * BLOCK_M;
+                uint32_t m_idx = (shared ? pool_block_idx : ring_block_idx) * BLOCK_M;
                 uint32_t k_idx = k_block_idx * BLOCK_K;
 
                 // Add 2 CTA offsets for non-leader CTA
@@ -549,6 +650,9 @@ routed_bf16(void* y,
                 __syncwarp();
             }
         }
+        // This cluster may have no shared FC2 tile, including on empty ranks.
+        if constexpr (kShared)
+            if (!joined) join_tail();
     } else if (warp_idx == kNumDispatchWarps + 1) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -564,9 +668,12 @@ routed_bf16(void* y,
             const auto num_k_blocks = math::ceil_div(shape_k, BLOCK_K);
 
             const uint32_t n_idx = n_block_idx * BLOCK_N;
-            const bool high = kDieAffinity && n_idx >= shape_n / 2;
+            const bool shared = is_shared(task_info);
+            if constexpr (kShared)
+                if (shared) tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &local.w1 : &local.w2;
+            const bool high = !shared && kDieAffinity && n_idx >= shape_n / 2;
             const uint32_t local_n = high ? n_idx - shape_n / 2 : n_idx;
-            const uint32_t expert_idx = task_info.local_expert_idx;
+            const uint32_t expert_idx = shared ? 0 : task_info.local_expert_idx;
             if (high)
                 tensor_map_b_ptr = task_info.block_phase == sched::BlockPhase::Linear1 ? &high_w1 : &high_w2;
 
@@ -601,15 +708,30 @@ routed_bf16(void* y,
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        if (is_leader_cta)
-            expert_gemm<ExpertFormat::BF16, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
+        if (is_leader_cta) {
+            if constexpr (kTrace) {
+                // First and last K-panel issue per shared two-CTA tile.
+                auto observe = [&](const auto& task, bool first) {
+                    if (is_shared(task) && lane_idx == 0) {
+                        constexpr uint32_t a = L1_SHAPE_N / 256, b = L2_SHAPE_N / 256;
+                        const uint32_t tile = task.m_block_idx * (a + b) + task.n_cluster_idx +
+                            (task.block_phase == sched::BlockPhase::Linear1 ? 0 : a);
+                        stamp(8 * kNumSMs + 2 * tile + !first);
+                    }
+                };
+                expert_gemm<ExpertFormat::BF16, BLOCK_M, BLOCK_K, kNumStages>(
+                    scheduler, shared_storage, shared_storage, observe);
+            } else
+                expert_gemm<ExpertFormat::BF16, BLOCK_M, BLOCK_K, kNumStages>(scheduler, shared_storage, shared_storage);
+        }
     } else if (warp_idx == kNumDispatchWarps + 3) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
         // Do mainloop by the leader CTA
         if (!kStaticRaster && is_leader_cta)
-            scheduler.template mainloop<L1_SHAPE_N, L2_SHAPE_N>(sm_locality_domains);
+            scheduler.template mainloop<L1_SHAPE_N, L2_SHAPE_N, kShared, kSharedJ>(
+                sm_locality_domains, nullptr, nullptr, nullptr, shared_rows);
     } else if (warp_idx >= kNumDispatchWarps + kNumMMANonEpilogueWarps) {
         // Adjust registers
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -648,7 +770,17 @@ routed_bf16(void* y,
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
         task_info_t task_info;
+        bool joined = false;
         while (scheduler.get_next_task(task_info)) {
+            const bool shared = is_shared(task_info);
+            // Join before waiting for the first shared FC2 accumulator.
+            // Its TMA producer is waiting for this same rendezvous.
+            if constexpr (kShared) {
+                if (shared && task_info.block_phase == sched::BlockPhase::Linear2 && !joined) {
+                    finish_routed(epilogue_thread_idx);
+                    joined = true;
+                }
+            }
             // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
@@ -663,7 +795,7 @@ routed_bf16(void* y,
             const uint32_t valid_m = ptx::exchange(task_info.valid_m, 0);
             const uint32_t pool_block_idx = task_info.pool_block_idx;
             const uint32_t ring_block_idx = Pool::block(pool_block_idx);
-            const uint32_t ring_m_idx = ring_block_idx * BLOCK_M;  // Ring-buffer offset for reusable data buffers
+            const uint32_t ring_m_idx = (shared ? pool_block_idx : ring_block_idx) * BLOCK_M;  // Ring-buffer offset for reusable data buffers
             const uint32_t pool_m_idx = pool_block_idx * BLOCK_M;  // Full-pool offset for non-ring metadata
             const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             uint32_t n_idx = n_block_idx * BLOCK_N;
@@ -672,7 +804,7 @@ routed_bf16(void* y,
                 // Wait L2 block empty
                 const auto l2_empty_ptr = workspace.get_l2_empty_count_ptr(ring_block_idx);
                 const auto num_expected_blocks = (L2_SHAPE_N / BLOCK_N) * Pool::generation(pool_block_idx);
-                while (!kDecodeCapacity && ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
+                while (!shared && !kDecodeCapacity && ptx::ld_acq(l2_empty_ptr) != num_expected_blocks);
 
                 // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
                 // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
@@ -699,7 +831,7 @@ routed_bf16(void* y,
 
                         // Load weights from global into register cache per 32 tokens
                         WEFT_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
-                        if ((j * ATOM_M) % 32 == 0 and
+                        if (!shared && (j * ATOM_M) % 32 == 0 and
                             (WG_BLOCK_M % 32 == 0 or j * ATOM_M + lane_idx < WG_BLOCK_M)) {
                             stored_cached_weight = *buffer.l1_topk_weights_buffer
                                 .get_data_buffer(ring_m_idx + epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + lane_idx)
@@ -739,19 +871,29 @@ routed_bf16(void* y,
                                 const uint32_t row = epilogue_wg_idx * WG_BLOCK_M + j * ATOM_M + 2 * (lane_idx % 4);
                                 const uint32_t col = n_idx / 2 + 16 * warp_idx_in_wg + k * 8 + lane_idx / 4;
                                 auto saved = reinterpret_cast<nv_bfloat16*>(checkpoint.gate_up);
-                                const size_t first = checkpoint.expert_starts[task_info.local_expert_idx]
+                                if constexpr (kShared)
+                                    if (shared) saved = reinterpret_cast<nv_bfloat16*>(local.gate_up);
+                                const size_t first = (shared ? 0 : checkpoint.expert_starts[task_info.local_expert_idx])
                                                    + task_info.m_block_idx * BLOCK_M + row;
+                                const uint32_t width = shared ? kSharedJ : kIntermediateHidden;
+                                const uint32_t stride = shared ? 2 * kSharedJ : L1_SHAPE_N;
                                 if (row < valid_m) {
-                                    saved[first * L1_SHAPE_N + col] = bf16_gate.x;
-                                    saved[first * L1_SHAPE_N + kIntermediateHidden + col] = bf16_up.x;
+                                    saved[first * stride + col] = bf16_gate.x;
+                                    saved[first * stride + width + col] = bf16_up.x;
                                 }
                                 if (row + 1 < valid_m) {
-                                    saved[(first + 1) * L1_SHAPE_N + col] = bf16_gate.y;
-                                    saved[(first + 1) * L1_SHAPE_N + kIntermediateHidden + col] = bf16_up.y;
+                                    saved[(first + 1) * stride + col] = bf16_gate.y;
+                                    saved[(first + 1) * stride + width + col] = bf16_up.y;
                                 }
                             }
-                            const auto u = swiglu<kFastMath, kActivationClamp>(bf16_gate, bf16_up, weights).weighted;
-                            bf16x2_output[i * 2 + k] = __float22bfloat162_rn(u);
+                            if constexpr (kShared) {
+                                if (shared) {
+                                    bf16x2_output[i * 2 + k] = shared_swiglu<kSharedMode>(bf16_gate, bf16_up);
+                                    continue;
+                                }
+                            }
+                            const auto u = swiglu<kFastMath, kActivationClamp>(bf16_gate, bf16_up, weights);
+                            bf16x2_output[i * 2 + k] = __float22bfloat162_rn(u.weighted);
                         }
                     }
 
@@ -779,7 +921,9 @@ routed_bf16(void* y,
                     // Issue TMA store after all atoms in this store block
                     if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
                         uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N;
-                        const auto tensor_map_l1_output_ptr = &tensor_map_l1_output;
+                        auto tensor_map_l1_output_ptr = &tensor_map_l1_output;
+                        if constexpr (kShared)
+                            if (shared) tensor_map_l1_output_ptr = &local.mid_store;
                         cute::tma_store_fence();
                         cute::SM90_TMA_STORE_2D::copy(
                             tensor_map_l1_output_ptr,
@@ -795,8 +939,8 @@ routed_bf16(void* y,
                 // TODO: less epilogue sync scope
                 ptx::tma_store_wait<0>();
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (epilogue_warp_idx == 0 and cute::elect_one_sync()) {
-                    L2KBlockDependency::arrive(workspace.get_l2_full_mask_ptr(ring_block_idx), n_block_idx);
+                if (!shared && epilogue_warp_idx == 0 and cute::elect_one_sync()) {
+                    L2KBlockDependency::arrive(readiness(ring_block_idx), n_block_idx);
 
                     // Increment L1 empty count for this physical slot (one per N block)
                     if constexpr (!kDecodeCapacity)
@@ -805,7 +949,7 @@ routed_bf16(void* y,
                 __syncwarp();
             } else {
                 // Increment L2 empty count for this physical slot (one per N block)
-                if (!kDecodeCapacity && epilogue_warp_idx == 0 and cute::elect_one_sync()) {
+                if (!shared && !kDecodeCapacity && epilogue_warp_idx == 0 and cute::elect_one_sync()) {
                     ptx::red_add(
                         workspace.get_l2_empty_count_ptr(ring_block_idx), 1u);
                 }
@@ -830,7 +974,7 @@ routed_bf16(void* y,
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
                         const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
-                        if (m_idx_in_block < valid_m)
+                        if (!shared && m_idx_in_block < valid_m)
                             cached_src_metadata[j] = *workspace.get_token_src_metadata_ptr(pool_m_idx + m_idx_in_block);
                     }
                     __syncwarp();
@@ -881,7 +1025,6 @@ routed_bf16(void* y,
                         if (m_idx_in_block >= valid_m)
                             break;
 
-                        const auto& [dst_rank_idx, dst_token_idx, dst_topk_idx] = cached_src_metadata[j];
 
                         // Read from shared memory
                         const auto smem_ptr = shared_storage.smem_d.l2[epilogue_wg_idx] +
@@ -890,6 +1033,14 @@ routed_bf16(void* y,
                             (bank_group_idx ^ row_in_atom) * (kNumBankGroupBytes / sizeof(d_dtype_t));
                         const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
 
+                        if constexpr (kShared) {
+                            if (shared) {
+                                const size_t element = size_t(pool_m_idx + m_idx_in_block) * kHidden + n_idx;
+                                static_cast<float4*>(local.output)[element / 8 + lane_idx % 16] = packed;
+                                continue;
+                            }
+                        }
+                        const auto& [dst_rank_idx, dst_token_idx, dst_topk_idx] = cached_src_metadata[j];
                         // Write into remote
                         const auto dst_token = buffer.combine_token_buffer.get_rank_buffer(dst_topk_idx)
                                                .get_data_buffer(dst_token_idx);
@@ -904,6 +1055,9 @@ routed_bf16(void* y,
                 ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
             }
         }
+
+        if constexpr (kShared)
+            if (!joined) finish_routed(epilogue_thread_idx);
 
         // Deallocate tensor memory
         // NOTES: must be called by the same logical warp ID on both CTAs
@@ -923,6 +1077,12 @@ routed_bf16(void* y,
         // NOTES: Restrict on both smem and register
         constexpr uint32_t kNumChunks =
             kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
+        if constexpr (kTrace) {
+            if (!sm_idx && !epilogue_thread_idx) {
+                local.trace[4] = early_rows;
+                local.trace[5] = kNumChunks;
+            }
+        }
         constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
         constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
         constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / 32;
@@ -953,26 +1113,15 @@ routed_bf16(void* y,
 
         WEFT_STATIC_ASSERT(kNumRanks <= kNumEpilogueThreads, "Insufficient threads for combine readiness");
 
-        // All local L2 writes are done after this grid sync
-        comm::grid_sync<kNumSMs, kEpilogueGridSyncIndex>(
-            workspace, sm_idx, epilogue_thread_idx,
-            [&]() { ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx); }
-        );
-
-        // All CTAs consumed their inputs and computed FC2. The next local
-        // launch reads the incremented counter after this kernel completes.
-        if (sm_idx == 0 && epilogue_thread_idx == 0)
-            *workspace.get_launch_epoch_ptr() = epoch;
-        if (sm_idx == 0 and epilogue_thread_idx < kNumRanks)
-            ptx::st_rel_sys(sym_buffer.map(workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx), epilogue_thread_idx), epoch);
-
-        // Barrier with dispatch warps, so that they can do clean workspace
-        ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+        if constexpr (kShared)
+            ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
+        else
+            finish_routed(epilogue_thread_idx);
 
         if constexpr (kCombineGroups) {
             decode::combine<kHidden, kNumTopk, kNumExpertsPerRank, kNumSMs, kNumEpilogueWarps, kCombineGroups>(
                 buffer, y, num_tokens, epilogue_warp_idx, epoch);
-        } else for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx;
+        } else for (uint32_t token_chunk_idx = early_rows * kNumChunks + epilogue_warp_idx * kNumSMs + sm_idx;
                     token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
             const uint32_t token_idx = token_chunk_idx / kNumChunks;
             const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
@@ -993,6 +1142,8 @@ routed_bf16(void* y,
             __syncwarp();
             ptx::fence_async_global();
 
+            if constexpr (kTrace)
+                if (!chunk_idx) trace_reduction(token_idx, false);
             const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
 
             // Move mask and load
@@ -1070,6 +1221,8 @@ routed_bf16(void* y,
                 cute::tma_store_arrive();
             }
             __syncwarp();
+            if constexpr (kTrace)
+                if (!chunk_idx) trace_reduction(token_idx, true);
         }
     }
 #else

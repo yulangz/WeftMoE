@@ -114,6 +114,13 @@ CUTLASS_HOST_DEVICE constexpr InterleavedTile interleaved_tile(uint32_t ticket, 
     return col < A ? InterleavedTile{true, i + lead, col} : InterleavedTile{false, i, col - A};
 }
 
+// The last producer precedes the final L+1 blocks of FC2 tickets. The
+// interleaved stream is used only when blocks > ring > lead.
+template <uint32_t A, uint32_t B>
+CUTLASS_HOST_DEVICE constexpr uint32_t interleaved_drain(uint32_t blocks, uint32_t lead) {
+    return blocks * A + (blocks - lead - 1) * B;
+}
+
 enum class BlockPhase : uint32_t {
     None = 0,
     Linear1 = 1,
@@ -168,35 +175,84 @@ struct alignas(16) TaskInfo {
 
 };
 
+struct L2MaskAccess;
 #if defined(__CUDACC__) or defined(__CLION_IDE__)
+struct L2MaskAccess {
+    CUTLASS_DEVICE static void toggle(const uint64_t* ptr, uint64_t bits) { ptx::red_xor_rel(ptr, bits); }
+    CUTLASS_DEVICE static uint64_t load(const uint64_t* ptr) { return ptx::ld_acq_gpu(ptr); }
+};
+#endif
 
-// Each finished L1 N block toggles its bit in `l2_full_mask`, so L2 K blocks can start as soon as they are fed
-// NOTES: the mask parity per ring generation relies on the ring capacity, see `get_num_max_live_pool_blocks`
-template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K>
+// Each FC1 N tile toggles its bit after publication. Slot retirement protects
+// the alternating expected parity from reuse two generations later.
+template <uint32_t L1_SHAPE_N, uint32_t BLOCK_N, uint32_t BLOCK_K, class Access = L2MaskAccess>
 struct L2KBlockDependency {
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
     static constexpr uint32_t kNumL1BlockNsPerL2KBlock = BLOCK_K / (BLOCK_N / 2);
-    static constexpr uint64_t kFullMask = kNumL1BlockNs == 64 ? ~0ull : (1ull << kNumL1BlockNs) - 1;
-    WEFT_STATIC_ASSERT(kNumL1BlockNs <= 64, "Too many L1 N blocks for the L2 readiness mask");
-    WEFT_STATIC_ASSERT(BLOCK_K % (BLOCK_N / 2) == 0, "Invalid L1/L2 shape relationship");
+    static constexpr uint32_t kWords = layout::l2_mask_words(kNumL1BlockNs);
+    static_assert(kWords && L1_SHAPE_N % BLOCK_N == 0);
+    static_assert(BLOCK_K % (BLOCK_N / 2) == 0 && kNumL1BlockNsPerL2KBlock <= 64);
+    static_assert(kNumL1BlockNs % kNumL1BlockNsPerL2KBlock == 0);
 
+    // Counts are in [1, 64]. No shift by the width of the operand.
+    CUTLASS_HOST_DEVICE static constexpr uint64_t low_bits(uint32_t count) {
+        return ~uint64_t(0) >> (64 - count);
+    }
+    static constexpr uint64_t kTail = low_bits(1 + (kNumL1BlockNs - 1) % 64);
+
+    // No K group extends past the real N tiles. Unused high bits in the last
+    // word remain zero and never participate in a wait, including on odd laps.
+    static constexpr uint64_t kFirst = kWords == 1 ? kTail : ~uint64_t(0);
     const uint64_t* mask_ptr;
-    uint64_t expected_mask, pending_mask = kFullMask;
+    uint64_t expected_mask, pending_mask = kFirst;
+    uint32_t cached_word = 0;
 
-    CUTLASS_DEVICE L2KBlockDependency(const uint64_t* mask_ptr, const uint32_t& generation_idx):
-        mask_ptr(mask_ptr), expected_mask(generation_idx & 1 ? 0ull : kFullMask) {}
+    CUTLASS_DEVICE L2KBlockDependency(const uint64_t* ptr, uint32_t generation):
+        mask_ptr(ptr), expected_mask(generation & 1 ? 0ull : kFirst) {}
 
-    CUTLASS_DEVICE static void arrive(const uint64_t* mask_ptr, const uint32_t& n_block_idx) {
-        ptx::red_xor_rel(mask_ptr, 1ull << n_block_idx);
+    CUTLASS_DEVICE static void clear(uint64_t* ptr) {
+        for (uint32_t w = 0; w < kWords; ++w) ptr[w] = 0;
     }
 
-    // Re-read the mask only when the K block is not fed yet
-    CUTLASS_DEVICE void wait(const uint32_t& k_block_idx) {
-        const auto k_block_mask = ((1ull << kNumL1BlockNsPerL2KBlock) - 1) << (k_block_idx * kNumL1BlockNsPerL2KBlock);
-        while (pending_mask & k_block_mask)
-            pending_mask = ptx::ld_acq_gpu(mask_ptr) ^ expected_mask;
+    CUTLASS_DEVICE static void arrive(const uint64_t* ptr, uint32_t n_block_idx) {
+        // The scheduler removes padded clusters before issuing a real N tile.
+        if constexpr (kWords == 1)
+            Access::toggle(ptr, 1ull << n_block_idx);
+        else
+            Access::toggle(ptr + n_block_idx / 64, 1ull << (n_block_idx % 64));
+    }
+
+    // Keep only one pending word in registers. Changing words must force an
+    // acquire even on odd generations, where the expected bits are zero.
+    CUTLASS_DEVICE void wait_word(uint32_t word, uint64_t bits) {
+        if constexpr (kWords > 1) {
+            if (word != cached_word) {
+                cached_word = word;
+                pending_mask = ~uint64_t(0);
+            }
+        }
+        while (pending_mask & bits)
+            pending_mask = Access::load(mask_ptr + word) ^ expected_mask;
+    }
+
+    CUTLASS_DEVICE void wait(uint32_t k_block_idx) {
+        constexpr auto count = kNumL1BlockNsPerL2KBlock;
+        const uint32_t first = k_block_idx * count;
+        const uint32_t word = kWords == 1 ? 0 : first / 64;
+        const uint32_t bit = kWords == 1 ? first : first % 64;
+        // BF16 K64 and NVFP4 K128/K256 are aligned groups of 1, 2 or 4 bits.
+        if constexpr (64 % count != 0) {
+            if (bit + count > 64) {
+                wait_word(word, ~uint64_t(0) << bit);
+                wait_word(word + 1, low_bits(bit + count - 64));
+                return;
+            }
+        }
+        wait_word(word, low_bits(count) << bit);
     }
 };
+
+#if defined(__CUDACC__) or defined(__CLION_IDE__)
 
 template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L1_SHAPE_N, uint32_t L1_SHAPE_K,
@@ -204,7 +260,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t kNumExpertsPerRank,
           uint32_t kNumSMs, uint32_t kNumRanks,
           uint32_t kNumRingBlocks, uint32_t kNumLocalityDomains, bool kDecode, bool kStaticRaster, uint32_t kForwardWaveBlocks,
-          bool kBounded = false, uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
+          bool kBounded = false,
+          uint32_t kNumExpertsPerLane = math::constexpr_ceil_div(kNumExpertsPerRank, 32u),
           uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N,
           uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N,
           uint32_t kNumL1Clusters = kNumL1BlockNs / 2,
@@ -424,12 +481,13 @@ struct MegaMoEScheduler {
 
     template <uint32_t kNumClusters>
     CUTLASS_DEVICE bool get_next_task_idx(const uint32_t* counters, uint32_t blocks,
-                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx) const {
+                                          uint32_t& m_block_idx, uint32_t& n_cluster_idx,
+                                          uint32_t steal_begin = 0) const {
         constexpr uint32_t width = kNumClusters / kNumLocalityDomains;
         const uint32_t count = blocks * width;
         DomainTicket tile;
         if (!claim_domain_tile<kNumLocalityDomains>(counters, sm_locality_domain_idx, count,
-                kNumLocalityDomains == 2 ? count : 0, kNumSMs / 2, tile))
+                kNumLocalityDomains == 2 ? count : 0, kNumSMs / 2, tile, steal_begin))
             return false;
         m_block_idx = tile.index / width;
         n_cluster_idx = tile.domain * width + tile.index % width;
@@ -442,8 +500,12 @@ struct MegaMoEScheduler {
         // before FC2(i) has a lower ticket. Even R=1 is a valid schedule.
         constexpr uint32_t waves = math::constexpr_ceil_div(4u * (kNumSMs / 2), cute::min(kNumL1Clusters, kNumL2Clusters));
         constexpr uint32_t lead = cute::min(kNumRingBlocks / 2, waves);
+        // A cluster can have two outstanding tasks. Stealing a remote FC1
+        // behind a local FC2 that waits for it creates a cycle. Only steal
+        // from the FC2-only suffix, after both domains have claimed all FC1s.
+        const uint32_t steal_begin = interleaved_drain<a, b>(num_total_m_blocks, lead);
         uint32_t ticket, domain;
-        if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain))
+        if (!get_next_task_idx<kNumLocalityDomains>(counters, num_total_m_blocks * (a + b), ticket, domain, steal_begin))
             return task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0);
         const auto tile = interleaved_tile<a, b>(ticket, num_total_m_blocks, lead);
         if (tile.first)
@@ -496,9 +558,30 @@ struct MegaMoEScheduler {
         advance_sched_pipeline();
     }
 
-    template <uint32_t FirstN = L1_SHAPE_N, uint32_t SecondN = L2_SHAPE_N, class Tail = decltype(nullptr)>
+    // One deterministic stripe per two-CTA cluster. The out-of-range local
+    // expert id never enters the routed queues, ring credits or token directory.
+    template <BlockPhase Phase, uint32_t Width, uint32_t Depth>
+    CUTLASS_DEVICE void shared_tiles(uint32_t rows) {
+        static_assert(Width % (2 * BLOCK_N) == 0);
+        constexpr uint32_t cols = Width / (2 * BLOCK_N);
+        const uint32_t count = math::ceil_div(rows, BLOCK_M) * cols;
+        for (uint32_t t = blockIdx.x / 2; t < count; t += kNumSMs / 2) {
+            const uint32_t m = t / cols;
+            if constexpr (Phase == BlockPhase::Linear1)
+                task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+            publish_task(task_info_t(Phase, kNumExpertsPerRank, m, t % cols, m,
+                                     cute::min(BLOCK_M, rows - m * BLOCK_M), Width, Depth));
+            if constexpr (Phase == BlockPhase::Linear2)
+                task_info_empty_barriers[sched_stage_idx].wait(sched_phase ^ 1);
+        }
+    }
+
+    template <uint32_t FirstN = L1_SHAPE_N, uint32_t SecondN = L2_SHAPE_N, bool Shared = false,
+              uint32_t SharedJ = L2_SHAPE_K, class Tail = decltype(nullptr)>
     CUTLASS_DEVICE void mainloop(const uint8_t* sm_locality_domains, const int* row_ends = nullptr,
-                                 const uint32_t* counters = nullptr, Tail tail = nullptr) {
+                                 const uint32_t* counters = nullptr, Tail tail = nullptr, uint32_t rows = 0) {
+        if constexpr (Shared)
+            shared_tiles<BlockPhase::Linear1, 2 * SharedJ, L1_SHAPE_K>(rows);
         if constexpr (kNumLocalityDomains == 2) {
             const auto sm = ptx::get_sm_idx();
             sm_locality_domain_idx = sm_locality_domains ? sm_locality_domains[sm] : (sm / 2) % 2;
@@ -560,6 +643,8 @@ struct MegaMoEScheduler {
             }
         }
         // The final unsuccessful claim already owns an empty slot.
+        if constexpr (Shared)
+            shared_tiles<BlockPhase::Linear2, SecondN, SharedJ>(rows);
         publish_task(task_info_t(BlockPhase::None, 0, 0, 0, 0, 0, 0, 0));
     }
 };

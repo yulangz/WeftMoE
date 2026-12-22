@@ -1,12 +1,10 @@
 """WeftMoE's CUTLASS/CuTe routed forward, specialization cache and NVLink workspace."""
 
-import fcntl
 import hashlib
 import json
 import math
 import os
 import subprocess
-import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import cache
@@ -15,6 +13,7 @@ from types import SimpleNamespace
 
 import torch
 
+from ._blackwell_cache import artifact, binary_root, load_extension, read_profile, report
 from .jit import source_root
 from .tuning import cache_root
 
@@ -32,9 +31,10 @@ def cutlass_include():
 def _toolchain():
     from torch.utils.cpp_extension import CUDA_HOME
 
-    if not CUDA_HOME:
+    cuda_home = CUDA_HOME or os.environ.get("CUDA_HOME")
+    if not cuda_home:
         raise RuntimeError("CUDA_HOME must point to a CUDA toolkit with nvcc")
-    cuda = Path(CUDA_HOME)
+    cuda = Path(cuda_home)
     src = source_root() / "src/cuda/blackwell"
     include = cutlass_include()
     version = subprocess.check_output([cuda / "bin/nvcc", "--version"])
@@ -49,10 +49,8 @@ def _toolchain():
 
 @cache
 def native():
-    from torch.utils.cpp_extension import load
-
     src, cuda, include, version = _toolchain()
-    return load(
+    return load_extension(
         name=f"weft_cutlass_host_{version}",
         sources=[str(src / "fused_host.cpp")],
         extra_include_paths=[str(include), str(src), str(cuda / "include"), str(cuda / "include/cccl")],
@@ -63,11 +61,9 @@ def native():
 
 @cache
 def quantize_extension(major, minor):
-    from torch.utils.cpp_extension import load
-
     src, _, include, version = _toolchain()
     arch = f"{major}{minor}a"
-    return load(
+    return load_extension(
         name=f"weftmoe_nvfp4_quantize_sm{arch}_{version}",
         sources=[str(src / "nvfp4_quantize.cu")],
         extra_include_paths=[str(include), str(src)],
@@ -81,6 +77,15 @@ def quantize_extension(major, minor):
 
 
 FORWARD_TILES = (16, 32, 64, 128, 192, 240)
+
+
+def check_routed_width(hidden, intermediate):
+    # Limit the new BF16/NVFP4 shapes to the range covered by the kernels.
+    if intermediate > 16384:
+        raise ValueError("Blackwell BF16/NVFP4 supports intermediate <= 16384")
+    # The training mailbox offset in backward.cuh is a signed int expression.
+    if intermediate > 4096 and 2 * intermediate * hidden >= 1 << 31:
+        raise ValueError("Wide Blackwell experts require 2 * intermediate * hidden to fit int32")
 
 
 class DecodePlan:
@@ -133,13 +138,18 @@ def tile_m(ranks, experts, rows, topk):
     return next(m for m in FORWARD_TILES[2:] if blocks * m >= covered)
 
 
+def forward_profile_path():
+    path = os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE")
+    return Path(path).expanduser() if path else cache_root() / "sm103-forward.json"
+
+
 def sm103_key(sms, ranks, experts, hidden, intermediate, topk, precision):
     return f"sm103-{sms}-ep{ranks}-e{experts}-h{hidden}-i{intermediate}-k{topk}-{precision}"
 
 
 @cache
 def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m, save, exact, forward_wave_blocks=0,
-            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0):
+            die_affinity=False, decode_capacity=0, groups=0, bounded=False, active_ring=0, shared_mode=0):
     k = (256 if i % 256 == 0 else 128) if fp4 else 64
     store = 8 if m == 16 else 16 if m <= 64 else 32 if m <= 192 else 24 if fp4 else 40
     store2 = 8 if fp4 and m == 240 else store
@@ -187,6 +197,12 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     if fp4:
         args.append(int(exact))
     args.extend([decode_capacity, 0, 0, forward_wave_blocks, int(die_affinity), groups, int(bounded), active_ring or ring])
+    if shared_mode:
+        if shared_mode == 4 and (fp4 or i not in (512, 1024)):
+            raise ValueError("Mode 4 requires BF16 routed weights and I=512 or 1024")
+        if (fp4 and k != 256) or decode_capacity or groups or shared_mode not in (1, 2, 3, 4, 5, 6):
+            raise ValueError("Shared expert requires BF16 or K256 NVFP4 training")
+        args.append(shared_mode)
     code = (
         f'#include "fused/impls/{name}.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto kernel = &weftmoe::sm100::{name}<{','.join(map(str, args))}>; }}\n"
@@ -194,9 +210,14 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
     return _compile(code, device, smem, sms), k, store
 
 
+# The offline prewarmer requests the identical specialization without loading
+# a driver module, touching a device, or constructing a process group.
+OFFLINE_SM103 = object()
+
+
 def _compile(code, device, smem, sms, *, gin=False):
     src, cuda, include, version = _toolchain()
-    arch = "".join(map(str, torch.cuda.get_device_capability(device))) + "a"
+    arch = "103a" if device is OFFLINE_SM103 else "".join(map(str, torch.cuda.get_device_capability(device))) + "a"
     gin_flags = []
     if gin:
         from .blackwell_gin import nccl_library
@@ -206,43 +227,38 @@ def _compile(code, device, smem, sms, *, gin=False):
             digest.update(header.read_bytes())
         code = "#define WEFT_USE_GIN 1\n// " + digest.hexdigest() + "\n" + code
         gin_flags = ["-I", str(headers)]
-    directory = cache_root() / "blackwell" / version / arch
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / (hashlib.sha256(code.encode()).hexdigest() + ".cubin")
-    if not target.exists():
-        with target.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not target.exists():
-                with tempfile.TemporaryDirectory(dir=directory) as tmp:
-                    cu = Path(tmp) / "kernel.cu"
-                    cu.write_text(code)
-                    binary = cu.with_suffix(".cubin")
-                    subprocess.run(
-                        [
-                            cuda / "bin/nvcc",
-                            "--cubin",
-                            f"-arch=sm_{arch}",
-                            "-std=c++20",
-                            "--expt-relaxed-constexpr",
-                            "--expt-extended-lambda",
-                            "-O3",
-                            "-I",
-                            include,
-                            "-I",
-                            src,
-                            *gin_flags,
-                            cu,
-                            "-o",
-                            binary,
-                        ],
-                        check=True,
-                    )
-                    os.replace(binary, target)
+    flags = [f"-arch=sm_{arch}", "-std=c++20", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-O3"]
+    overrides = [os.getenv(k, "") for k in ("NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS")]
+    key = hashlib.sha256(json.dumps([flags, overrides, code]).encode()).hexdigest()
+    target = binary_root() / version / arch / (key + ".cubin")
+
+    def build(tmp):
+        # Older caches used the same source, NVCC, CUTLASS and architecture
+        # fingerprints but no checksum. Let the driver validate the image first.
+        legacy = cache_root() / "blackwell" / version / arch / (hashlib.sha256(code.encode()).hexdigest() + ".cubin")
+        if device is not OFFLINE_SM103 and not any(overrides) and legacy.is_file() and legacy.stat().st_size:
+            try:
+                native().Kernel(str(legacy), smem, sms, device)
+            except RuntimeError:
+                report("legacy image rejected %s", legacy)
+            else:
+                report("reusing legacy cubin %s", legacy)
+                return legacy, None
+        cu = tmp / "kernel.cu"
+        cu.write_text(code)
+        binary = cu.with_suffix(".cubin")
+        subprocess.run([cuda / "bin/nvcc", "--cubin", *flags, "-I", include, "-I", src,
+                        *gin_flags, cu, "-o", binary], check=True)
+        return binary, None
+
+    artifact(target, build)
+    if device is OFFLINE_SM103:
+        return target
     return native().Kernel(str(target), smem, sms, device)
 
 
 @cache
-def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False):
+def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False, grad_bytes=0):
     m, k = (128, 128) if fp4 else (256, 64)
     if fp4:
         stage_bytes = (m // 2 + 128) * (k // 2) + 16 * k + 16
@@ -256,12 +272,12 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
     code = (
         '#include "fused/impls/backward.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
-        f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left}>; }}\n"
+        f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left},{grad_bytes}>; }}\n"
     )
     return _compile(code, device, smem, sms, gin=gin), m, k
 
 
-def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=()):
+def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, windows=(), placement=None, remote_dw=None, main_grads=None, overwrite=False):
     """Dispatch dY, compute expert gradients and combine source slots in one launch."""
     b = rt.buffer
     rows, h = len(x), b.hidden
@@ -299,7 +315,17 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
             high = ptrs((hi2, None, hi1, None))
         fc2, fc1 = (recv, w2, None, None), (dab, w1, None, None)
         grad2, grad1 = (recv, u, None, None), (dab, x, None, None)
-    dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
+    grad_bytes, targets = 0, [0]
+    if main_grads is None:
+        if overwrite:
+            raise ValueError("overwrite requires main_grads")
+        dw1, dw2 = ab.new_empty((experts, 2 * i, h)), ab.new_empty((experts, h, i))
+    else:
+        from .gradient_add import destinations
+        if windows:
+            raise ValueError("Direct dW accumulation requires single-node training")
+        grad_bytes, targets = destinations(main_grads, experts, h, i, device, overwrite)
+        dw1, dw2 = None, None
     partial = gates.new_empty((rows, i // 128))
     counters = torch.empty(5 + (4 if b.fp4 else 2) * (rows // 128), device=device, dtype=torch.int32)
     dx = dy.new_empty(dy.shape)
@@ -328,11 +354,13 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
         cap,
         topk,
         *(dy.stride() if dy is not None else (0, 0)),
+        placement.data_ptr() if placement is not None else 0,
+        remote_dw.data_ptr() if remote_dw is not None else 0,
     ]
     with torch.cuda.device(device):
         sms = torch.cuda.get_device_properties(device).multi_processor_count if windows else b.sms
         kernel, m, k = _backward_kernel(
-            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows)
+            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows), grad_bytes
         )
         kernel.backward(
             b.fp4,
@@ -358,11 +386,69 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
             left,
             b.domains.data_ptr() if b.die_affinity else 0,
             windows,
+            targets,
         )
+        if main_grads is not None:
+            torch.autograd.graph.increment_version(main_grads)
     return dx, dg, dw1, dw2
 
 
-class ExpertWorkspace:
+class ForwardSchedule:
+    def __init__(self, shape, rings, die_affinity, *, automatic=True):
+        self._shape, self._rings = shape, rings
+        self.die_affinity = die_affinity
+        self.forward_tuning = {}
+        self._wave_sources = {}
+        self._reported = set()
+        self.forward_wave_blocks = None
+        self._explicit_profile = bool(os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE"))
+        width = os.environ.get("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS")
+        if width is not None:
+            self.forward_wave_blocks = int(width)
+            if self.forward_wave_blocks < 0:
+                raise ValueError("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS must be nonnegative")
+            return
+        if self._explicit_profile:
+            profiles = [("explicit", forward_profile_path())]
+        elif automatic and not die_affinity:
+            profiles = [("bundled", source_root() / "configs/profiles/sm103_forward.json"),
+                        ("tuned", forward_profile_path())]
+        else:
+            return
+        for origin, path in profiles:
+            entries = read_profile(path)
+            for save in (False, True):
+                key = self.forward_profile_key(save)
+                for rows, wave in entries.get(key, {}).items():
+                    if type(wave) is not int or wave < 0:
+                        raise ValueError(f"Invalid forward wave width for {key}: {wave}")
+                    self.forward_tuning[save, int(rows)] = wave
+                    self._wave_sources[save, int(rows)] = origin
+
+    def forward_wave(self, rows, save, *, shared=False, active_ring=None):
+        if self.die_affinity:
+            wave, origin = 0, "die affinity"
+        elif self.forward_wave_blocks is not None:
+            wave, origin = self.forward_wave_blocks, "forced"
+        elif active_ring is not None and active_ring != self._rings[save]:
+            # A collective decode context can change the live ring after setup.
+            wave, origin = 0, "changed ring"
+        elif shared and not self._explicit_profile:
+            # Bundled and offline measurements cover the routed-only schedule.
+            wave, origin = 0, "shared expert"
+        else:
+            wave = self.forward_tuning.get((save, rows), 0)
+            origin = self._wave_sources.get((save, rows), "dynamic")
+        if (save, origin) not in self._reported:
+            self._reported.add((save, origin))
+            report("forward %s rows=%s wave=%s (%s)", self.forward_profile_key(save), rows, wave, origin)
+        return wave
+
+    def forward_profile_key(self, save):
+        return f"{self._shape}-ring{self._rings[save]}-save{int(save)}"
+
+
+class ExpertWorkspace(ForwardSchedule):
     def __init__(
         self,
         group,
@@ -375,6 +461,7 @@ class ExpertWorkspace:
         fp4=False,
         compute_sms=None,
         decode_max_tokens=None,
+        single_node=True,
     ):
         import torch.distributed._symmetric_memory as symm
 
@@ -404,22 +491,9 @@ class ExpertWorkspace:
         )
         self.logical_capacity = capacity
         cap = self.num_max_tokens_per_rank = layout.capacity
-        self.forward_tuning = {}
-        self.forward_wave_blocks = None
-        width = os.environ.get("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS")
-        if width is not None:
-            self.forward_wave_blocks = int(width)
-            if self.forward_wave_blocks < 0:
-                raise ValueError("WEFTMOE_SM103_FORWARD_WAVE_BLOCKS must be nonnegative")
-        elif profile := os.environ.get("WEFTMOE_SM103_FORWARD_PROFILE"):
-            with open(profile) as file:
-                entries = json.load(file)
-            for save in (False, True):
-                key = self.forward_profile_key(save)
-                for rows, wave in entries.get(key, {}).items():
-                    if type(wave) is not int or wave < 0:
-                        raise ValueError(f"Invalid forward wave width for {key}: {wave}")
-                    self.forward_tuning[save, int(rows)] = wave
+        shape = sm103_key(self.sms, group.size(), experts, hidden, intermediate, topk, "nvfp4" if fp4 else "bf16")
+        super().__init__(shape, (self.ring_rows(False), self.ring_rows(True)), self.die_affinity,
+                         automatic=single_node and torch.cuda.get_device_capability(self.device) == (10, 3))
         allocator = torch if group.size() == 1 else symm
         self.buffer = allocator.empty(layout.bytes, dtype=torch.int8, device=self.device)
         self.handle = (
@@ -445,24 +519,14 @@ class ExpertWorkspace:
         self.topk_weights = view(3, torch.float32, topk)
         self.peers = self.handle.buffer_ptrs
 
-    def forward_wave(self, rows, save):
-        if self.forward_wave_blocks is not None:
-            return self.forward_wave_blocks
-        return self.forward_tuning.get((save, rows), 0)
-
     def ring_rows(self, save):
         return self.layout.ring if not save and self.decode_plan.capacity() else self.layout.active_ring
-
-    def forward_profile_key(self, save):
-        shape = sm103_key(self.sms, self.group.size(), self.num_experts, self.hidden,
-                          self.intermediate_hidden, self.num_topk, "nvfp4" if self.fp4 else "bf16")
-        return f"{shape}-ring{self.ring_rows(save)}-save{int(save)}"
 
     def destroy(self):
         self.handle = self.buffer = self.x = self.x_sf = self.topk_idx = self.topk_weights = None
 
 
-def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0)):
+def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.0), shared=None, shared_x=None):
     b = workspace
     rows = y.size(0)
     if rows > b.logical_capacity:
@@ -472,12 +536,11 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
     decode_capacity = 0 if saved else b.decode_plan.capacity(rows)
     active_ring = b.ring_rows(bool(saved))
     m = tile_m(b.group.size(), b.num_experts, rows, b.num_topk)
-    wave = b.forward_wave(rows, bool(saved))
+    wave = b.forward_wave(rows, bool(saved), shared=shared is not None, active_ring=active_ring)
     local = None
     if b.die_affinity:
         data = (first[0], second[0]) if b.fp4 else (first, second)
         local = [w.halves for w in data]
-        wave = 0
     kernel, k, store = _kernel(
         b.device,
         b.fp4,
@@ -494,7 +557,9 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         bool(saved),
         b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
         min(wave, active_ring // m) if wave else 0, b.die_affinity,
-        decode_capacity, 0 if saved else combine_groups(rows, b.hidden), b.layout.bounded and not decode_capacity, active_ring,
+        decode_capacity, 0 if saved or shared is not None else combine_groups(rows, b.hidden),
+        b.layout.bounded and not decode_capacity, active_ring,
+        *(() if shared is None else (shared.kernel_mode,)),
     )
     extra = [0, 0]
     if local:
@@ -509,6 +574,10 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
                    else [first.data_ptr(), 0, second.data_ptr(), 0])
     saved_ptrs = [t.data_ptr() for t in saved] if saved else [0] * 7
     saved_ptrs.append(saved_ptrs[3] + len(saved[3]) * (b.hidden // 2) if b.fp4 and saved else 0)
+    shared_ptrs = [] if shared is None else shared.pointers(b, rows, m, bool(saved))
+    if shared is not None and b.fp4:
+        # Unlike BF16, the symmetric workspace holds only packed X and scales.
+        shared_ptrs.append(shared_x.data_ptr())
     kernel.run(
         b.layout,
         b.peers,
@@ -525,4 +594,5 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         tensor_scales,
         torch.cuda.current_stream(b.device).cuda_stream,
         len(saved[3]) if saved else 0,
+        shared_ptrs,
     )

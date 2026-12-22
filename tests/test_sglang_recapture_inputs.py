@@ -69,3 +69,38 @@ def test_tms_private_api_guard(monkeypatch):
     monkeypatch.setattr(torch.cuda.memory, "_cuda_releasePool", None)
     with pytest.raises(RuntimeError, match="allocation-pool"):
         _check_fp8_tms_compatibility(impl)
+
+
+@pytest.mark.parametrize("prefill_graph,decode_graph", [(False, False), (True, False), (False, True), (True, True)])
+def test_split_runner_lifetime(monkeypatch, prefill_graph, decode_graph):
+    from weftmoe import sglang as sg
+
+    monkeypatch.setenv("WEFTMOE_SGLANG_KEEP_DECODE_GRAPHS", "0")
+    monkeypatch.setenv("WEFTMOE_FP8", "0")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(sg, "_recapture", False)
+    monkeypatch.setattr(sg, "_recapture_prefill", False)
+    events = []
+
+    def slot(kind, captured):
+        return SimpleNamespace(backend=SimpleNamespace(
+            cleanup=lambda: events.append(("free", kind)))) if captured else object()
+
+    prefill, decode = slot("prefill", prefill_graph), slot("decode", decode_graph)
+    model = SimpleNamespace(
+        prefill_cuda_graph_runner=prefill, decode_cuda_graph_runner=decode,
+        init_prefill_cuda_graph=lambda: events.append(("init", "prefill")),
+        init_decode_cuda_graph=lambda: events.append(("init", "decode")),
+    )
+    sg.suspend(model)
+    assert model.prefill_cuda_graph_runner is (None if prefill_graph else prefill)
+    assert model.decode_cuda_graph_runner is (None if decode_graph else decode)
+    sg.resume(model)
+    sg.resume(model)
+    sg.close(model)
+    for kind, captured in (("prefill", prefill_graph), ("decode", decode_graph)):
+        assert [op for op, name in events if name == kind] == (["free", "init"] if captured else [])
+    if not prefill_graph:
+        assert model.prefill_cuda_graph_runner is prefill
+    if not decode_graph:
+        assert model.decode_cuda_graph_runner is decode

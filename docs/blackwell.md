@@ -4,13 +4,53 @@ WeftMoE 在 B300（SM103）上支持 BF16、blockwise FP8 和 NVFP4 的 routed e
 
 ## 安装
 
-准备 Linux、支持 SM103 的 PyTorch 和 Triton、CUDA 13 的 `nvcc` 及支持 C++20 的宿主编译器。WeftMoE 使用仓库固定版本的 CUTLASS/CuTe 头文件。首次遇到新的前向特化会调用 NVCC，后续从 `$WEFTMOE_ROOT/blackwell` 复用 cubin，默认缓存根目录为 `~/.cache/weftmoe`。
+准备 Linux、Python 3.10+、支持 SM103 的 PyTorch 和 Triton、CUDA 13 Toolkit（含 nvcc、开发头文件和驱动 stub）、支持 C++20 的宿主编译器、Ninja 和可加载的 `libcuda.so.1`。分布式训练还需要 NCCL，跨机需要匹配的 NCCL device 头文件。CUDA 13.4+ 的双 die 依赖见[亲和说明](#b300-双-die-亲和)。
+
+每个 worker 都能读取源码时，可直接把仓库根目录放在 `PYTHONPATH`，或从任意目录使用以下启动器。请预先备好固定版本的 `third_party/cutlass/include`，也可用 `CUTLASS_INCLUDE_DIR` 指向已有的兼容 include 目录。启动器和运行时均不会下载依赖、安装包或改写共享 Python 环境。
 
 ```bash
-git submodule update --init third_party/cutlass
-export CUDA_HOME=/usr/local/cuda-13.0
-python -m pip install --no-build-isolation .
+export CUDA_HOME=/usr/local/cuda-13.4
+python /path/to/WeftMoE/tools/with_weftmoe.py python train.py
 ```
+
+启动器仅修改子进程的搜索路径和未指定的 `TRITON_CACHE_DIR`。也可以使用已经构建好的 wheel，其中包含 CUDA 源码、CUTLASS 头文件和内置表。任一方式都需保留本地工具链和头文件，运行时会使用它们识别匹配的缓存。
+
+选择本地安装时，在已备齐构建依赖和 CUTLASS 子模块的仓库根目录执行 `python -m pip install --no-index --no-deps --no-build-isolation .`。
+
+## 缓存与预热
+
+- 首次使用时按当前形状和配置查询 host 扩展与 cubin。命中时直接加载，缺失或校验失败时按需构建。没有匹配表项就使用动态调度和默认流水。运行时不搜索、不计时。设置 `WEFTMOE_CACHE_LOG=1` 可在 rank 0 查看缓存路径及选型来源。
+- 默认二进制目录为 Python 临时目录下的 `weftmoe-<uid>/blackwell`，请让 `TMPDIR` 指向节点本地、可执行的文件系统。指定 `WEFTMOE_ROOT` 后，二进制存入 `$WEFTMOE_ROOT/blackwell`。调优表位于 `$WEFTMOE_ROOT`，未指定时仍在 `~/.cache/weftmoe`。
+- 已预热的 `WEFTMOE_ROOT` 可以只读挂载。命中时只读取并校验二进制和 `.json`，无需写入或打开锁。缺失或校验失败时仍需可写目录。新发布的文件遵循构建者的 umask 和目录默认 ACL。跨用户读取时需授予目录遍历和文件读取权限，旧的 `0600` 文件需调整权限或在新目录重新预热。
+- 构建在独立临时目录进行。未命中时每个键使用内核管理的 `flock`，持锁复查后才构建。先在目标目录原子替换文件，再发布长度及 SHA-256。进程退出会释放锁。残留的 `.lock` 是锁载体，请勿删除。等锁超过 15 分钟会报错。旧版同特化 cubin 可在设备加载时经驱动校验复用。缺少兼容性记录的旧 Torch 扩展会重新构建一次。
+- 仅在可信、支持跨客户端排他锁和同目录原子重命名的共享文件系统上设置公共 `WEFTMOE_ROOT`。统一各节点的工具链、调优表和选项。若无法确认挂载语义，保留节点本地二进制，单独分发调优表。Triton 独立管理自身缓存，请在导入框架前将 `TRITON_CACHE_DIR` 设在节点本地，避免并发替换中间文件导致共享挂载上的 stale file handle。
+- 可选的离线预热只编译 SM103 单机训练的 host、重算前向、保存激活的前向和反向 cubin。无需模型、GPU 或 process group。每个节点使用与 worker 相同的依赖、容量、精度、亲和开关和特化参数。示例按 148 SM、EP8、每秩 8192 个 token、融合激活和 FP32 梯度直写准备。
+
+```bash
+WEFTMOE_CACHE_LOG=1 python -m weftmoe.prewarm --hidden 2048 --intermediate 512 \
+  --experts 256 --top-k 8 --ep 8 --capacity 8192 --tokens 8192 --precision bf16 --shared fused
+```
+
+`--tokens` 可传多项。`--shared none|silu|fused|te` 对应不融合、独立 SiLU、融合激活和 TE 激活，`--no-grad-add` 选择普通 dW。预热不探测实际驱动是否支持双 die。若 worker 回退到普通布局，用 `WEFTMOE_SM103_DIE_AFFINITY=0` 准备该布局。其他特化、量化和亲和辅助扩展、GIN、Triton 仍按需构建。多机首次运行请为框架的 collective 留足编译时间。
+
+## 中间维度
+
+BF16 和 NVFP4 的路由专家支持中间维度 I 为 128 的倍数，当前范围为 128 到 16384。16384 是本次保守开放的上限。I 超过 4096 时，训练梯度交换区偏移 `2 × I × hidden` 还需小于 2³¹。hidden 仍须为 256 的倍数，超过 4096 时须为 512 的倍数。NVFP4 仅在 I 为 256 的倍数时选择 K256 和支持共享专家融合，其他可用形状走 K128。BF16 仍使用 K64。EP 形状、路由索引、调度计数器、TMA 对齐、共享内存与可用显存等限制仍适用。多机的 4096 token 切分阈值独立于 I。
+
+FC1 每 128 列发布一位。编译器按实际的 `2I / 128` 个 N 块计算每个物理 ring 槽所需的 64 位字数，即 `ceil(I / 4096)`。原有信号区按该步长复用，既有张量偏移保持不变。I 不超过 4096 时仍走单字路径。较宽时，FC2 随 K 块切换所等的字，仅检查需要的位。未使用的尾位不参与等待。FP8 保持原路径，I 大于 4096 时使用整块完成计数。
+
+在已准备好上述工具链和驱动库的 CPU 节点，可运行 `python -m pytest -q tests/test_sm103_ring.py` 核对布局与并发。用 `python -m weftmoe.prewarm --hidden 2048 --intermediate 4224 --experts 256 --top-k 8 --tokens 8192 --precision nvfp4 --shared none` 离线编译两字位图的训练特化。
+
+以下 GPU 对照需要单机 8 张 SM103，须预先具备完整运行环境。对每个宽度检查完整 decode 与小 ring 推理，比较两种训练布局的输出和四个梯度，另用显式量化或 BF16 参考核对输出及末尾 128 列的贡献。
+
+```bash
+for affinity in 0 1; do
+  WEFTMOE_SM103_DIE_AFFINITY="$affinity" python tools/with_weftmoe.py \
+    torchrun --standalone --nproc-per-node=8 tests/torchrun_sm103_readiness.py
+done
+```
+
+## 多机通信
 
 多机要求各节点使用相同数量的 GPU，EP rank 按节点连续排列。在初始化 NCCL 进程组前配置 HCA 和 GIN。仓库的启动脚本支持本次实测的每 GPU 双 400G RoCE 拓扑。其他集群按实际 HCA 名称和 GIN 后端配置。[网络配置与端口验证](benchmarks-sm100.md#每卡双路-400g-roce)
 
@@ -108,20 +148,29 @@ python tools/autotune.py --arch sm100 --precision fp8 --model qwen35b --gpus-per
 
 ### 单机 training / prefill 的静态调度
 
-BF16 和 NVFP4 默认动态领取 FC1、FC2 tile。静态调度给每对 CTA 分配固定步长的任务序列，每个窗口先排 FC1、再排 FC2。窗口以 M block 计数，上限取本次工作区的 ring 深度。两种调度共用 M/N/K 选择、路由和累加顺序。
+BF16 和 NVFP4 在没有匹配配置时动态领取 FC1、FC2 tile。静态调度给每对 CTA 分配固定步长的任务序列，每个窗口先排 FC1、再排 FC2。窗口以 M block 计数，上限取本次工作区的 ring 深度。两种调度共用 M/N/K 选择、路由和累加顺序。
 
 单机 B300 上可用以下命令分别为训练前向与 prefill 选窗口。两者使用同一权重布局，训练计时包括写出反向所需的中间结果。
 
 ```bash
 WEFTMOE_SM103_DIE_AFFINITY=0 torchrun --standalone --nproc-per-node=8 tools/autotune_sm103_forward.py \
   --model qwen35b --precision bf16 --capacity 20480 --tokens 512 1024 2048 8192 20480 \
-  --waves 16 32 48 64 --output build/forward-profile.json
-export WEFTMOE_SM103_FORWARD_PROFILE="$PWD/build/forward-profile.json"
+  --waves 16 32 48 64
 ```
 
 在相同路由上交错测量动态和静态候选，用独立路由复测动态与最快的静态候选。静态 p50 至少降低 1.5% 时写入该窗口，否则写入 0。创建 runtime 时读取配置，按模型形状、精度、EP、SM 数、ring 大小、是否保存反向状态和每卡 token 数精确匹配。未命中时使用动态调度。也可用 `WEFTMOE_SM103_FORWARD_WAVE_BLOCKS=32` 强制静态窗口，设为 `0` 强制动态。
 
-本仓库的 B300 EP8 训练前向实测表可通过 `WEFTMOE_SM103_FORWARD_PROFILE="$PWD/configs/profiles/sm103_forward.json"` 启用。[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)
+调优命令把通过验证的结果原子合并至 `sm103-forward.json`。采用相同缓存根和亲和设置的下一个 runtime 会自动读取，已创建的 runtime 与图保持原配置。单机、关闭 die 亲和的纯路由路径优先采用离线结果，缺项再精确匹配仓库的 `configs/profiles/sm103_forward.json`。旧数据中的 ring 容量可能不同，不使用邻近值。共享专家融合及多节点路径不自动套用纯路由表。双 die 亲和始终使用动态调度。
+
+内置表仅含 SM103、148 SM、EP8、256 专家、保存激活的前向。下表按当前单机训练布局、默认 3 GiB 环形缓冲预算和每秩 8192 行展示实际命中范围。表项为 0 表示验证后选用动态调度。旧 ring 大于当前容量上限的条目仍保留，需用当前布局重新调优才能得到可用配置。
+
+| H / I / top-k | 表中 ring | BF16 | NVFP4 |
+| --- | --- | --- | --- |
+| 2048 / 512 / 8 | 693120 | 上限 627840，未命中 | 容量 21061–21120 命中 16 |
+| 3072 / 1024 / 8 | 460800 | 上限 391680，未命中 | 容量 21064–21153 命中 0 |
+| 4096 / 2048 / 6 | 3840 | 容量 8192 时命中 0 | 容量 8192 时命中 0 |
+
+用 `--output PATH` 可指定发布目标。设置 `WEFTMOE_SM103_FORWARD_PROFILE=PATH` 后只读取指定表，缺表或缺项使用动态调度。显式窗口宽度优先于表。见[分模型性能](benchmarks-sm100.md#单机-ep8-training--prefill-前向调度)。
 
 ### 前向 ring 容量和有界交错调度
 
@@ -131,7 +180,7 @@ B300 每个本地工作区的两个激活 ring **合计最多 3 GiB**，包括 F
 
 预留行数和循环使用的行数可以不同。短批直接寻址可用全部预留空间。流式路径只在在途块数估计对应的前缀内循环，避免为满足短批最坏路由而拉长长批的复用距离。物理布局、scale 步长和 mailbox 地址保持不变。
 
-若预算截断了常规容量，且本卡实际收到的 M 块数超过物理槽数 R，动态调度器使用 `BOUNDED_INTERLEAVED`。每个调度域先发 L 块 FC1，再逐块发 FC1(i+L) 和 FC2(i)，最后排空 L 块 FC2。L 取较小阶段约四波的块数，最多为 `R // 2`。这样 FC2(i) 的领取顺序早于 FC1(i+R)。跨域完成次序仍由原有的槽释放计数和 panel 就绪信号保证，BF16/NVFP4 在绕回时还会先检查上一代 FC2 已释放，再读复用的奇偶 mask。显式静态窗口仍受 ring 深度限制。
+若预算截断了常规容量，且本卡实际收到的 M 块数超过物理槽数 R，动态调度器使用 `BOUNDED_INTERLEAVED`。每个调度域先发 L 块 FC1，再逐块发 FC1(i+L) 和 FC2(i)，最后排空 L 块 FC2。L 取较小阶段约四波的块数，最多为 `R // 2`。这样 FC2(i) 的领取顺序早于 FC1(i+R)。跨域完成次序仍由原有的槽释放计数和 panel 就绪信号保证，BF16/NVFP4 在绕回时还会先检查上一代 FC2 已释放，再读复用的奇偶 mask。BF16、NVFP4 和 FP8 的有界双域交错调度仅在对端剩下的任务全是 FC2 时允许跨域领取，防止同一 CTA 对把 FC1 排在依赖它的 FC2 后面。显式静态窗口仍受 ring 深度限制。
 
 ### 单机推理
 
