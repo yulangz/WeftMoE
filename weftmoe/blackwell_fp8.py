@@ -319,6 +319,12 @@ class BlockFP8Runtime:
         self.buffer = allocator.empty(self.directory + directory_bytes, dtype=torch.uint8, device=device)
         self.buffer[self.directory : self.directory + self.control_bytes].zero_()
         self.handle = symm.rendezvous(self.buffer, group=group) if self.world > 1 else None
+        # NCCL symmetric memory exposes peer pointers but lacks handle.barrier().
+        self._ep_fence = (
+            torch.zeros(1, dtype=torch.int32, device=device)
+            if training and self.local_return and self.handle is not None and symm.get_backend("cuda") == "NCCL"
+            else None
+        )
         self.peers = torch.tensor(
             self.handle.buffer_ptrs if self.handle else [self.buffer.data_ptr()],
             dtype=torch.int64,
@@ -326,7 +332,10 @@ class BlockFP8Runtime:
         )
 
     def barrier(self):
-        if self.handle is not None:
+        if self._ep_fence is not None:
+            # Order packet writes and signal reset before peer reads on the caller stream.
+            torch.distributed.all_reduce(self._ep_fence, group=self.group, async_op=True).wait()
+        elif self.handle is not None:
             self.handle.barrier()
 
     def stage(self, x):
