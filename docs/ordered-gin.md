@@ -76,9 +76,14 @@ For example, four nodes with NVFP4, `C=32768, H=4096, I=1280, K=8, E=16` reserve
 
 ### Reverting the whole group
 
+The pre-change `main` commit is `768b8a006fc67e28e0b0c04dca52342fe6b9fe30`. Qualify its matching build and caller **before** rollout. A squash merge need not retain intermediate review commits such as `69984f9` on `main`.
+
+* That baseline lacks the NVFP4 SwiGLU and quantization rounding fixes. Outputs, weight gradients and subsequent updates can differ. It also lacks the invariant shared-expert API. Do not assume bitwise continuity across versions.
+* It uses a single registration per rail window and lacks the FP8 GIN fence for NCCL symmetric memory. Verify the window sizes and backend on the target cluster. If the workload requires these fixes or exact numerical continuity, block rollout until a compatible recovery build is archived and tested.
+
 1. For a healthy group, stop admitting batches. Finish all outstanding backward passes and collectives, release all tapes, and call `runtime.close()` collectively at the same step boundary in the same order on all ranks. The example above assumes every rank can participate.
 2. Stop all affected processes. If a rank failed or a collective stalled, use the job supervisor to stop the whole group instead of relying on collective close. Recovery may require replay or lose work since the last consistent application state.
-3. Restart **every rank** with the matching caller and build from `69984f9038e1ea86e88905e558a89e558181752b`. Omit `gin_policy` from `TensorRuntime(...)`. That revision defaults to `"default"`, selecting direct FP8 and two-window NVFP4 for the shapes above. It rejects `"direct"`. Remove any old `"ordered"` or `"balanced"` request. Retain the FP8 opt-in when using FP8.
+3. Restart **every rank** with the same qualified build and caller. For the pre-change baseline, omit `gin_policy` and `invariant_shared`. If using shared experts, restore the matching shared path for training and decode, including any gate. That build has no `invariant_dense`. Keep the FP8 opt-in when using FP8. This baseline uses direct FP8 returns and two NVFP4 windows for the eligible training shapes above.
 4. Recreate process groups and runtimes. Restore weights, optimizer state and the data cursor from the same consistent step. Reuse the calibrated scales and republish packed weights. Discard prior tapes and captured graphs. Check a known batch through backward, update and decode, then recheck memory and latency before resuming.
 
 ## Validation
