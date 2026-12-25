@@ -56,23 +56,19 @@ def _apply_training_symm_backend(backend, group, world):
             raise ValueError(f"Blackwell preparation failed: {message}")
 
 
-def _validate_gin_policy(policy, capability, precision, training, nodes, world,
-                         hidden, intermediate, experts, top_k, capacity):
-    if policy == "default":
-        return
-    if policy not in ("ordered", "balanced"):
-        raise ValueError("gin_policy must be default, ordered or balanced")
-    if (capability != (10, 3) or not training or precision not in ("fp8", "nvfp4")
-            or nodes not in (2, 4) or world != 8 * nodes):
-        raise ValueError("Ordered GIN requires SM103 FP8 or NVFP4 training on two or four eight-rank nodes")
-    # The relay packs each node's count in a nibble. The two-node path
-    # reserves space for one FP32 prefix and a separate BF16 suffix.
-    if (top_k not in (8, 10) or hidden not in (2048, 3072, 4096)
-            or not 4096 <= capacity <= 32768 or (nodes == 2 and capacity * hidden < 2**24)):
-        raise ValueError("Unsupported ordered GIN shape or capacity")
-    if policy == "balanced" and (precision != "nvfp4" or experts // world not in (8, 16, 32, 64)
-                                 or experts // world * hidden * intermediate * 6 >= 2**31):
-        raise ValueError("Balanced GIN requires 8/16/32/64 NVFP4 experts per rank and a bounded dW mailbox")
+def _ordered_gin(capability, precision, training, nodes, world, hidden, top_k, capacity):
+    # Four peers encode each owner's slot count in a nibble. Two peers
+    # reserve distinct slices for an FP32 prefix and a BF16 suffix.
+    return (capability == (10, 3) and training and precision in ("fp8", "nvfp4")
+            and nodes in (2, 4) and world == 8 * nodes and top_k in (8, 10)
+            and hidden in (2048, 3072, 4096) and 4096 <= capacity <= 32768
+            and (nodes == 4 or capacity * hidden >= 2**24))
+
+
+def _exchange_supported(precision, die_affinity, local, hidden, intermediate):
+    # The dW mailbox uses signed byte offsets within a local expert shard.
+    return (precision == "nvfp4" and die_affinity and local in (8, 16, 32, 64)
+            and 6 * local * hidden * intermediate < 2**31)
 
 
 class TensorRuntime:
@@ -100,7 +96,6 @@ class TensorRuntime:
         batch_invariant: bool = True,
         allow_unvalidated_shape: bool = False,
         decode_plan: dict | None = None,
-        gin_policy: str = "default",
     ):
         if group is None:
             raise ValueError("Pass the explicit expert process group")
@@ -175,7 +170,7 @@ class TensorRuntime:
             max_tokens=max_tokens, max_saved=max_saved, batch_invariant=batch_invariant,
             fp8_workspace=fp8_workspace, decode_only=decode_only, decode_max_tokens=decode_max_tokens,
             allow_unvalidated_shape=allow_unvalidated_shape, decode_plan=decode_plan,
-            die_affinity=affinity_requested, symm_backend=symm_backend, gin_policy=gin_policy,
+            die_affinity=affinity_requested, symm_backend=symm_backend,
         )
         dist.all_gather_object(requests, (request, build_error, affinity_error), group=group)
         for _, error, _ in requests:
@@ -183,10 +178,8 @@ class TensorRuntime:
                 raise ValueError(f"Blackwell preparation failed: {error}")
         if any(r != request for r, _, _ in requests):
             raise ValueError("EP ranks requested incompatible WeftMoE configurations")
-        # Validate only after agreement, before any rank enters GIN bootstrap.
-        _validate_gin_policy(gin_policy, capability, self.precision, training, self.nodes, self.world,
-                             hidden, intermediate, experts, top_k, max_tokens)
-        ordered = gin_policy != "default"
+        ordered = _ordered_gin(capability, self.precision, training, self.nodes, self.world,
+                               hidden, top_k, max_tokens)
         if decode_max_tokens is not None and (
             type(decode_max_tokens) is not int or not 0 <= decode_max_tokens <= max_tokens
         ):
@@ -200,8 +193,6 @@ class TensorRuntime:
                 locality.disable_for_peer(torch.cuda.current_device(), unavailable, requests[unavailable[0]][2])
                 die_affinity = False
         self.die_affinity = die_affinity
-        # A peer without die-local placement disables the exchange on every rank.
-        self.gin_policy = "ordered" if gin_policy == "balanced" and not die_affinity else gin_policy
         self.shared_stream = torch.cuda.Stream(device=self.stream.device) if ordered else None
         self.die_local_bf16 = die_affinity and self.precision == "bf16"
         if decode_plan is not None:
@@ -263,7 +254,8 @@ class TensorRuntime:
                 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
                 backend = NVFP4MultiNodeRuntime if nvfp4 else MultiNodeRuntime
                 self.native = backend(*args, nodes=self.nodes, ordered=ordered)
-                if self.gin_policy == "balanced":
+                if ordered and _exchange_supported(self.precision, die_affinity, experts // self.world,
+                                                   hidden, intermediate):
                     from .blackwell_gin_balance import LocalExchange
 
                     self.local_exchange = LocalExchange(self)

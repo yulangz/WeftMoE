@@ -1,9 +1,6 @@
-"""Exercise the GIN rematcher and packed NVFP4 exchange on CPU."""
+"""Exercise the GIN rematcher and packed NVFP4 exchange on one GPU."""
 
 import os
-from pathlib import Path
-import subprocess
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,19 +8,20 @@ import pytest
 import torch
 
 
+@pytest.mark.skipif(os.environ.get("WEFTMOE_TEST_SM103_GIN_ROWS") != "1", reason="needs SM103 and GIN headers")
 def test_nvfp4_exchange():
-    pytest.importorskip("triton")
-    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1",
-               PYTHONPATH=os.pathsep.join(map(str, sys.path)))
-    subprocess.run([sys.executable, __file__], cwd=Path(__file__).resolve().parents[1], env=env, check=True)
+    with torch.device("cuda"):
+        check_rematch()
+        with patch("weftmoe.blackwell_locality.empty", lambda shape, dtype, *_: torch.empty(shape, dtype=dtype)):
+            check_exchange()
 
 
 def check_rematch():
-    from weftmoe.blackwell_gin_balance import LocalExchange, remap
+    from weftmoe.blackwell_gin_balance import LocalExchange, remap_
 
     ctrl = object.__new__(LocalExchange)
     ctrl.rank, ctrl.lanes, ctrl.local, ctrl.swaps = 1, 8, 8, 4
-    ctrl.count, ctrl.words, ctrl.unit = 64, 64, 4096
+    ctrl.count, ctrl.words, ctrl.unit, ctrl.start = 64, 64, 4096, 0
     arenas = torch.zeros((8, ctrl.words + 2 * ctrl.count), dtype=torch.bfloat16)
     ctrl.peers = torch.tensor([t.data_ptr() for t in arenas])
     ctrl.arena, ctrl.barrier = arenas[ctrl.rank], lambda: None
@@ -33,8 +31,9 @@ def check_rematch():
     assert torch.equal(placement[placement.long()], torch.arange(64))
     assert moved.view(8, 4)[0].tolist() == [0, 1, 2, 3]
     # The packet already sorted logical ids. Never re-sort by physical id.
-    ids = torch.tensor([[0, 1, 1, 2, 3, 4, -1, -1]], dtype=torch.int32)
-    assert remap(ids, placement).tolist() == [[56, 48, 48, 32, 24, 4, -1, -1]]
+    ids = torch.tensor([[0, 1, 1, 2, 3, 4, -1, -1]], dtype=torch.int64)
+    remap_(ids, placement)
+    assert ids.tolist() == [[56, 48, 48, 32, 24, 4, -1, -1]]
     for rank, slots in enumerate(moved.view(8, 4).tolist()):
         for j, slot in enumerate(slots):
             if slot >= 0:
@@ -47,7 +46,7 @@ def check_exchange():
     from weftmoe.nvfp4 import _training_storage
 
     # FC1 has a single WT partition, FC2 splits WT into 256 and 128 columns.
-    local, swaps, h, i = 2, 2, 256, 384
+    local, swaps, h, i = 2, 4, 256, 384
     shapes = ((local, 2 * i, h), (local, h, i))
     scales = (0.011, 0.013)
     words = 3 * h * i * swaps
@@ -65,7 +64,7 @@ def check_exchange():
         ctrl.nv_spare = None
         ctrl.plan = lambda plan: plan
         controllers.append(ctrl)
-        pair = tuple(_training_storage(torch.empty(shape, device="cpu"), scale, True)
+        pair = tuple(_training_storage(torch.empty(shape, device="cuda"), scale, True)
                      for shape, scale in zip(shapes, scales))
         weights.append(pair)
         assert pair[0].transposed_high == (None, None)
@@ -87,7 +86,9 @@ def check_exchange():
         return out
 
     def forward(perm, moved, save=True):
-        plan = torch.tensor(perm, dtype=torch.int32), torch.tensor(moved, dtype=torch.int32)
+        exchanges = torch.full((2, swaps), -1, dtype=torch.int32)
+        exchanges[:, :2] = torch.tensor(moved, dtype=torch.int32).view(2, 2)
+        plan = torch.tensor(perm, dtype=torch.int32), exchanges.flatten()
 
         def run(rank):
             def check(image):
@@ -143,10 +144,3 @@ def check_exchange():
     assert controllers[0].nv_spare is spare
     updated = forward([3, 1, 2, 0], [-1, 0, -1, 1])
     assert updated[0].state is spare
-
-
-if __name__ == "__main__":
-    assert os.environ.get("TRITON_INTERPRET") == "1"
-    check_rematch()
-    with patch("weftmoe.blackwell_locality.empty", lambda shape, dtype, *_: torch.empty(shape, dtype=dtype)):
-        check_exchange()

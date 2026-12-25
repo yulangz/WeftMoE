@@ -1,7 +1,7 @@
 """Hierarchical Blackwell MoE. Each remote source row traverses the rail once.
 
-NVLink delivers expert outputs into per-slot mailboxes. The default returns
-individual slots. Ordered GIN can combine a leading FP32 prefix before transfer.
+NVLink delivers expert outputs into per-slot mailboxes. Eligible training groups
+combine a leading FP32 prefix before transfer. Other shapes keep individual slots.
 """
 
 import torch
@@ -184,27 +184,6 @@ def _finish(Mail, Rx, Keys, RemotePrefix, Out, n, CAP: tl.constexpr, BCAP: tl.co
     tl.store(Out + row * H + cols, acc, cols < H)
 
 
-@triton.jit
-def _finish_gates(Local, Rx, Keys, Incoming, Out, rows, CAP: tl.constexpr, ORDERED: tl.constexpr,
-                  H: tl.constexpr, K: tl.constexpr, NODE: tl.constexpr, NODES: tl.constexpr,
-                  LOCAL_E: tl.constexpr, BK: tl.constexpr, STRIDE: tl.constexpr, BLOCK: tl.constexpr,
-                  Totals):
-    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    slots = rows * K
-    key = tl.load(Keys + index, index < slots, 0)
-    owner = key // (BK * LOCAL_E)
-    destination = (index // K) * K + key % BK
-    source = index if ORDERED else destination
-    mask = (index < slots) & (owner < NODES)
-    local = tl.load(Local + NODE * CAP * K + source, mask & (owner == NODE), 0.)
-    remote = mask & (owner != NODE)
-    ordinal = tl.load(Incoming + owner * slots + source, remote, 0)
-    count = tl.load(Totals + owner, remote, 0)
-    packet = Rx + owner.to(tl.int64) * STRIDE + count.to(tl.int64) * (2 * H)
-    gate = tl.load(packet.to(tl.pointer_type(tl.float32)) + ordinal - 1, remote, 0.)
-    tl.store(Out + destination, tl.where(owner == NODE, local, gate), index < slots)
-
-
 def sparse_dy_map(incoming, prefix, cap, rows, top_k):
     """One-based compact row indices for the four sends, four receives and send counts."""
     # Each increment is one routed slot. Collapse multiple hits on the
@@ -357,13 +336,13 @@ class MultiNodeRuntime(NodeTransport, BlackwellRuntime):
             )
             ids = b.topk_idx[: cap * nodes].view(nodes, cap * k)
             if getattr(self, 'worker_map', None) is not None:
-                from .blackwell_gin_balance import remap
+                from .blackwell_gin_balance import remap_
 
                 if self.worker_ready is not None:
                     torch.cuda.current_stream().wait_event(self.worker_ready)
                     self.worker_map.record_stream(torch.cuda.current_stream())
 
-                ids.copy_(remap(ids, self.worker_map))
+                remap_(ids, self.worker_map)
             prefix = route_prefix(ids >= 0)
             owners = keys // (bk * (self.experts // nodes))
             remote_prefix = route_prefix(owners[None, :] == self.owner_ids)

@@ -45,7 +45,7 @@ def extension():
     _, cuda, _, version = _toolchain()
     digest = hashlib.sha256(version.encode())
     root = source_root() / "src/cuda/blackwell"
-    for header in (root / "gin_rows.cuh", root / "fused/comm/gin.cuh"):
+    for header in (*sorted(root.glob("gin_*.cuh")), root / "fused/comm/gin.cuh"):
         digest.update(header.read_bytes())
     for header in sorted(include.rglob("*.h")):
         digest.update(header.read_bytes())

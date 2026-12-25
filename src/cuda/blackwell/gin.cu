@@ -5,6 +5,10 @@
 #include "fused/comm/gin.cuh"
 #include "gin_rows.cuh"
 #include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+#include <array>
+#include "gin_balance.cuh"
+#include "gin_prefix.cuh"
 #include <algorithm>
 #include <cstdint>
 #include <cassert>
@@ -196,7 +200,156 @@ public:
     }
 };
 
+namespace gr = weftmoe::gin_return;
+using Addr = uintptr_t;
+using Geometry = std::array<int64_t, 8>;
+using RelayMap = std::array<Addr, 8>;
+using PrefixMap = std::array<Addr, 7>;
+
+static gr::Shape geometry(const Geometry &g) {
+    auto [cap, bcap, rows, h, k, local, node, stride] = g;
+    if (cap <= 0 || cap > 32768 || rows < 0 || rows > cap || h < 1024 || h > 4096 ||
+        h % 1024 || (k != 8 && k != 10) || local < 1 || local > 2048 || node < 0 || node > 3)
+        throw std::invalid_argument("Invalid ordered GIN geometry");
+    return {int(cap), int(bcap), int(rows), int(h), int(k), int(local), int(node), stride};
+}
+
+static gr::Relay relay_map(const RelayMap &m) {
+    return {(int *)m[0], (int *)m[1], (int *)m[2], (uint8_t *)m[3],
+            (int *)m[4], (int *)m[5], (int *)m[6], (int *)m[7]};
+}
+
+static gr::Prefix prefix_map(const PrefixMap &m) {
+    return {(int *)m[0], (int *)m[1], (int *)m[2], (int *)m[3], (gr::Row *)m[4],
+            (char *)m[5], (char *)m[6]};
+}
+
+static void bind_returns(py::module_ &m) {
+    m.def("relay_count", [](Geometry g, Addr data, int payload, Addr counts, Addr bound, Addr perm, Addr stream) {
+        auto s = geometry(g);
+        gr::count_routes<<<(4 * s.cap + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            s, (char *)data, payload, (int *)counts, (int *)bound, (uint8_t *)perm);
+        runtime(cudaGetLastError());
+    });
+    m.def("relay_choose", [](Geometry g, Addr bound, Addr load, Addr candidate, Addr stream) {
+        auto s = geometry(g);
+        gr::choose<<<(4 * s.cap + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            s, (int *)bound, (int *)load, (int *)candidate);
+        runtime(cudaGetLastError());
+    });
+    m.def("relay_lengths", [](Geometry g, Addr counts, Addr candidate, Addr fit, Addr dest, Addr desc,
+                              Addr length, Addr tail, Addr stream) {
+        auto s = geometry(g);
+        gr::lengths<<<(4 * s.cap + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            s, (int *)counts, (int *)candidate, (bool *)fit, (int *)dest, (int *)desc, (int *)length, (int *)tail);
+        runtime(cudaGetLastError());
+    });
+    m.def("relay_pack", [](Geometry g, RelayMap map, Addr mail, Addr tx, Addr stream) {
+        auto s = geometry(g);
+        gr::pack_relay<<<dim3(4 * s.cap, s.h / 1024), 128, 0, cudaStream_t(stream)>>>(
+            s, relay_map(map), (gr::Row *)mail, (char *)tx);
+        runtime(cudaGetLastError());
+    });
+    m.def("relay_reduce", [](Geometry g, RelayMap map, Addr mail, Addr rx, Addr tx_tail, Addr out, Addr stream) {
+        auto s = geometry(g);
+        gr::reduce_relay<<<dim3(4 * s.cap, s.h / 1024), 128, 0, cudaStream_t(stream)>>>(
+            s, relay_map(map), (gr::Row *)mail, (char *)rx, (gr::Row *)tx_tail, (gr::Row *)out);
+        runtime(cudaGetLastError());
+    });
+    m.def("relay_collect", [](Geometry g, RelayMap map, Addr rx_tail, Addr out, Addr stream) {
+        auto s = geometry(g);
+        gr::collect<<<s.rows, 256, 0, cudaStream_t(stream)>>>(s, relay_map(map), (gr::Row *)rx_tail, (gr::Row *)out);
+        runtime(cudaGetLastError());
+    });
+    m.def("return_gates", [](Geometry g, Addr keys, Addr gates, Addr rx, Addr dg, Addr incoming, Addr totals, Addr stream) {
+        auto s = geometry(g);
+        gr::gates<<<(s.rows * s.k + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            s, (int *)keys, (float *)gates, (char *)rx, (float *)dg, (int *)incoming, (int *)totals);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_flags", [](Addr prefix, Addr flags, int rows, int cap, int k, Addr stream) {
+        gr::flags<<<(cap + 255) / 256, 256, 0, cudaStream_t(stream)>>>((int *)prefix, (int *)flags, rows, cap, k);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_match", [](Addr prefix, Addr map, int cap, int k, Addr stream) {
+        gr::match<<<(cap + 255) / 256, 256, 0, cudaStream_t(stream)>>>((int *)prefix, (int *)map, cap, k / 2);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_keys", [](Geometry g, Addr ids, Addr keys, Addr map, Addr sizes, int header,
+                            Addr gates, Addr prefix, Addr tx, Addr stream) {
+        auto s = geometry(g);
+        gr::peer_keys<<<(s.cap * s.k + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            s, (void *)ids, (int *)keys, (int *)map, (int64_t *)sizes, header);
+        if (header) gr::send_gates<<<(header / 4 + 255) / 256, 256, 0, cudaStream_t(stream)>>>(
+            (float *)gates, (int *)prefix, (float *)tx, s.cap * s.k, header / 4);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_send", [](Geometry g, PrefixMap map, Addr first, Addr tail, Addr stream) {
+        auto s = geometry(g);
+        if (s.node == 0)
+            gr::partial<<<dim3(s.cap, s.h / 1024), 128, 0, cudaStream_t(stream)>>>(
+                s, prefix_map(map), (gr::Sum *)first, (gr::Sum *)tail);
+        else
+            gr::short_slots<<<s.cap * s.k, 256, 0, cudaStream_t(stream)>>>(s, prefix_map(map), (gr::Row *)first);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_complete", [](Geometry g, PrefixMap map, Addr tail, Addr stream) {
+        auto s = geometry(g);
+        gr::long_rows<<<dim3(s.cap, s.h / 1024), 128, 0, cudaStream_t(stream)>>>(s, prefix_map(map), (gr::Row *)tail);
+        runtime(cudaGetLastError());
+    });
+    m.def("prefix_merge", [](Geometry g, PrefixMap map, Addr out, Addr stream) {
+        auto s = geometry(g);
+        gr::merge<<<dim3(s.rows, s.h / 1024), 128, 0, cudaStream_t(stream)>>>(s, prefix_map(map), (gr::Row *)out);
+        runtime(cudaGetLastError());
+    });
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    namespace gb = weftmoe::gin_balance;
+    m.def("gin_histogram", [](uintptr_t ids, uintptr_t hist, int n, int first, int count, uintptr_t stream) {
+        if (count <= 0 || count > gb::max_experts || n <= 0)
+            throw std::invalid_argument("Invalid expert histogram shape");
+        gb::histogram<<<std::min(256, (n + 255) / 256), 256, 0, cudaStream_t(stream)>>>(
+            (const int *)ids, (int *)hist, n, first, count);
+        runtime(cudaGetLastError());
+    });
+    m.def("gin_plan", [](uintptr_t peers, int offset, int local, uintptr_t perm, uintptr_t moved, uintptr_t stream) {
+        if (local < 8 || local > gb::max_experts / 8 || offset < 0)
+            throw std::invalid_argument("Invalid expert plan shape");
+        gb::plan<<<1, 256, 0, cudaStream_t(stream)>>>((const uintptr_t *)peers, offset, local, (int *)perm, (int *)moved);
+        runtime(cudaGetLastError());
+    });
+    m.def("gin_remap", [](uintptr_t ids, int n, uintptr_t perm, int count, uintptr_t stream) {
+        if (n > 0) gb::remap<<<(n + 255) / 256, 256, 0, cudaStream_t(stream)>>>((int64_t *)ids, n, (const int *)perm, count);
+        runtime(cudaGetLastError());
+    });
+    m.def("gin_copy", [](py::tuple panels, uintptr_t peers, uintptr_t perm, uintptr_t moved,
+                         int rank, int local, int capacity, bool push, uintptr_t stream) {
+        gb::Panels p{};
+        if (!panels.size() || panels.size() > 16 || rank < 0 || rank >= 8 || local < 1 || local > 64)
+            throw std::invalid_argument("Invalid GIN exchange dimensions");
+        for (auto item : panels) {
+            auto [src, dst, width] = item.cast<std::tuple<uintptr_t, uintptr_t, int>>();
+            if (width <= 0 || width > capacity - p.total || !src || (src | dst) % 16 ||
+                (p.count && bool(dst) != bool(p.dst[0])))
+                throw std::invalid_argument("Invalid GIN exchange panel");
+            p.src[p.count] = reinterpret_cast<uint4 *>(src);
+            p.dst[p.count] = reinterpret_cast<uint4 *>(dst);
+            p.width[p.count++] = width;
+            p.total += width;
+        }
+        auto launch = [&](auto op) {
+            const dim3 grid((p.total + 255) / 256, op == gb::Copy::Install ? local : gb::rounds);
+            gb::copy<decltype(op)::value><<<grid, 256, 0, cudaStream_t(stream)>>>(
+                p, (const uintptr_t *)peers, (const int *)perm, (const int *)moved, rank, local);
+        };
+        if (push) launch(std::integral_constant<gb::Copy, gb::Copy::Push>{});
+        else if (p.dst[0]) launch(std::integral_constant<gb::Copy, gb::Copy::Install>{});
+        else launch(std::integral_constant<gb::Copy, gb::Copy::Restore>{});
+        runtime(cudaGetLastError());
+    });
+    bind_returns(m);
     m.def("rail_backend", &rail_backend);
     m.def("pipeline_rows", &pipeline_rows);
     py::class_<RailWindow>(m, "RailWindow")

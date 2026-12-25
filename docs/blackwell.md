@@ -58,7 +58,7 @@ done
 
 默认配置按有效路由槽回传前向输出、反向 dX 和 dGate。源 rank 按专家顺序用 FP32 累加输出或 dX，并将 dGate 写回原槽位。三种精度的 BWD 均在调用 stream 上启动一个融合 kernel。通信 warpgroup 负责 dY dispatch，并在 dX 槽位就绪后完成 GIN 回传与源端归约，计算 warp 同时处理 dW。双窗口在同一 kernel 内合并专家行，dW 保持一次 K 归约。
 
-训练时可在 `TensorRuntime` 中显式指定 `gin_policy="ordered"` 开启单窗口保序预合并，NVFP4 还可用 `gin_policy="balanced"` 启用机内整专家重配。详见[适用形状、舍入规则与多机验证](ordered-gin.md)。
+多机 FP8 和 NVFP4 训练在支持的形状上自动使用单窗保序回传，满足双芯片放置和容量要求的 NVFP4 组还会在节点内交换整专家。详见[适用条件、舍入规则与多机验证](ordered-gin.md)。
 
 ## 调用
 

@@ -3,6 +3,7 @@
 import argparse
 from datetime import timedelta
 import os
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -36,11 +37,45 @@ def compare(label, actual, expected):
         raise AssertionError(f"{label} nonfinite / differing bytes = {errors.tolist()}")
 
 
-def train(config, inputs, initial, shared, dy, capacity, policy):
+def check_other_batch(runtime, inputs, masters, packed, shared, expected, dy):
+    """Move one row across nodes, change its position, partners and local skew."""
+    rank, world = dist.get_rank(), dist.get_world_size()
+
+    def from_peer(t):
+        gathered = t.new_empty((world, t.size(1)))
+        dist.all_gather_into_tensor(gathered, t.detach()[:1].contiguous())
+        return gathered[(rank + 8) % world]
+
+    # Keep the target's fields tied together. Change the other rows without
+    # transferring any weights or relying on the previous physical slots.
+    x, ids, gates = [t.detach().flip(0) for t in inputs]
+    ids[:len(ids) // 2, 1:] = -1
+    for dst, src in zip((x, ids, gates), inputs, strict=True):
+        dst[-1].copy_(from_peer(src))
+    target = from_peer(expected)
+    x.requires_grad_()
+    gates.requires_grad_()
+    y = moe(runtime, x, ids, gates, *masters, prepared_weights=packed, shared_weights=shared, invariant_shared=True)
+    compare("same token in another batch", y[-1], target)
+    # Consume the tape. Weight gradients deliberately depend on the new batch.
+    torch.autograd.grad(y, (x, gates, *masters, *shared), dy)
+
+
+def train(config, inputs, initial, shared, dy, capacity, *, reference=False):
     world = dist.get_world_size()
     group = dist.group.WORLD
-    runtime = TensorRuntime(**config, training=True, group=group, max_tokens=capacity,
-                            max_rows=capacity * world * config["top_k"], gin_policy=policy)
+    # Exercise the boundary fallback with identical inputs, without a public
+    # policy switch or a second implementation in the training hot path.
+    kwargs = dict(training=True, group=group, max_tokens=capacity,
+                  max_rows=capacity * world * config["top_k"])
+    if reference:
+        with patch("weftmoe.runtime._ordered_gin", return_value=False):
+            runtime = TensorRuntime(**config, **kwargs)
+    else:
+        runtime = TensorRuntime(**config, **kwargs)
+        assert runtime.native.relay or runtime.native.ordered_return
+        if config["precision"] == "nvfp4":
+            assert (runtime.local_exchange is not None) == runtime.die_affinity
     x, ids, gates = inputs
     w1, w2 = [t.clone().requires_grad_() for t in initial]
     result = []
@@ -55,12 +90,14 @@ def train(config, inputs, initial, shared, dy, capacity, policy):
             if runtime.local_exchange is not None:
                 swapped += (runtime.local_exchange.last_moves >= 0).sum()
             if step == 0:
+                if not reference:
+                    check_other_batch(runtime, inputs, (w1, w2), packed, shared, y, dy)
                 with torch.no_grad():
                     w1.add_(grads[2], alpha=-0.01)
                     w2.add_(grads[3], alpha=-0.01)
         dist.all_reduce(swapped)
-        if policy == "balanced" and not swapped.item():
-            raise AssertionError(f"No expert moved, effective policy was {runtime.gin_policy}")
+        if runtime.local_exchange is not None and not swapped.item():
+            raise AssertionError("Skewed input should trigger an expert exchange")
         return result, (w1.detach(), w2.detach())
     finally:
         runtime.close()
@@ -96,7 +133,6 @@ def decode(config, inputs, params, shared, group):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--precision", choices=["nvfp4", "fp8"], default="nvfp4")
-    parser.add_argument("--policy", choices=["ordered", "balanced"], default="ordered")
     parser.add_argument("--capacity", type=int, choices=[4096, 4097, 8192, 8193, 20480, 32768], default=8192)
     parser.add_argument("--cross-split", action="store_true",
                         help="Cross the default NVFP4 pipeline split with a short second window on every rank")
@@ -144,8 +180,8 @@ def main():
     gates = torch.rand(rows, top_k, device=device, requires_grad=True)
     dy = sample(rows, h)
     inputs = x, ids, gates
-    reference, updated = train(config, inputs, initial, shared, dy, args.capacity, "default")
-    candidate, new = train(config, inputs, initial, shared, dy, args.capacity, args.policy)
+    reference, updated = train(config, inputs, initial, shared, dy, args.capacity, reference=True)
+    candidate, new = train(config, inputs, initial, shared, dy, args.capacity)
     for index, pair in enumerate(zip(new, updated, strict=True)):
         compare(f"updated W{index + 1}", *pair)
     for step, params in enumerate((initial, new)):

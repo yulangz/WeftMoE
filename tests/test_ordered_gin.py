@@ -1,46 +1,40 @@
-"""Exercise real packing and reductions with a synchronous CPU rail."""
+"""Exercise real packing and reductions with a synchronous in-memory rail."""
 
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 
-def test_policy():
-    from weftmoe.runtime import _validate_gin_policy as validate
+def test_training_scope():
+    from weftmoe.runtime import _exchange_supported, _ordered_gin
 
-    validate("default", (9, 0), "bf16", False, 1, 1, 512, 128, 4, 1, 0)
-    for nodes in (2, 4):
-        args = (True, nodes, 8 * nodes, 4096, 1280, 512, 8, 32768)
-        validate("ordered", (10, 3), "fp8", *args)
-        validate("balanced", (10, 3), "nvfp4", *args)
-        with pytest.raises(ValueError):
-            validate("balanced", (10, 3), "fp8", *args)
-        with pytest.raises(ValueError):
-            validate("ordered", (10, 3), "nvfp4", *args[:-2], 16, 32768)
-        with pytest.raises(ValueError):
-            validate("ordered", (10, 3), "nvfp4", False, *args[1:])
+    args = ((10, 3), "nvfp4", True, 4, 32, 4096, 8, 32768)
+    assert _ordered_gin(*args)
+    for i, v in enumerate(((10, 0), "bf16", False, 1, 16, 512, 16, 32769)):
+        assert not _ordered_gin(*args[:i], v, *args[i + 1:])
+    assert _exchange_supported("nvfp4", True, 16, 4096, 1280)
+    for args in (("fp8", True, 16), ("nvfp4", False, 16), ("nvfp4", True, 4), ("nvfp4", True, 64)):
+        assert not _exchange_supported(*args, 4096, 1536)
 
 
-@pytest.mark.parametrize("policy", ["ordered", "balanced"])
+@pytest.mark.parametrize("precision", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("nodes,hidden,minimum", [(2, 2048, 8192), (2, 4096, 4096), (4, 2048, 4096)])
-def test_nvfp4_policy_capacity(policy, nodes, hidden, minimum):
-    from weftmoe.runtime import _validate_gin_policy as validate
+def test_ordered_capacity(precision, nodes, hidden, minimum):
+    from weftmoe.runtime import _ordered_gin
 
-    args = (policy, (10, 3), "nvfp4", True, nodes, nodes * 8, hidden, 512, nodes * 64, 8)
+    args = ((10, 3), precision, True, nodes, nodes * 8, hidden, 10)
     for capacity in (minimum - 1, 32769):
-        with pytest.raises(ValueError, match="capacity"):
-            validate(*args, capacity)
+        assert not _ordered_gin(*args, capacity)
     for capacity in (minimum, minimum + 1, 32768):
-        validate(*args, capacity)
+        assert _ordered_gin(*args, capacity)
 
 
-def test_policy_handshake(monkeypatch):
+def test_affinity_handshake(monkeypatch):
     pytest.importorskip("triton")
     from unittest.mock import Mock
 
@@ -66,19 +60,19 @@ def test_policy_handshake(monkeypatch):
         else:
             peers[:] = [request] * 16
             config, error, _ = request
-            remote = dict(config, gin_policy="default") if mismatch else config
+            remote = dict(config, max_tokens=8191) if mismatch else config
             peers[-1] = remote, error, "no affinity"
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     args = dict(group=object(), stream=SimpleNamespace(device="cuda"), training=True, precision="nvfp4",
                 experts=128, top_k=8, hidden=2048, intermediate=512, max_tokens=8192, max_rows=8192 * 16 * 8,
-                gin_policy="balanced", nvfp4_scales=(1.,) * 6)
+                nvfp4_scales=(1.,) * 6)
     with pytest.raises(ValueError, match="incompatible"):
         TensorRuntime(**args)
     backend.assert_not_called()
     mismatch = False
     rt = TensorRuntime(**args)
-    assert rt.gin_policy == "ordered" and rt.local_exchange is None
+    assert rt.local_exchange is None
     assert backend.call_args.kwargs["ordered"]
 
 
@@ -113,11 +107,13 @@ def test_segment_completion(tmp_path):
     subprocess.run([exe], check=True, timeout=10)
 
 
+@pytest.mark.skipif(os.environ.get("WEFTMOE_TEST_SM103_GIN_ROWS") != "1", reason="needs SM103 and GIN headers")
 def test_ordered_gin():
-    pytest.importorskip("triton")
-    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1",
-               PYTHONPATH=os.pathsep.join(map(str, sys.path)))
-    subprocess.run([sys.executable, __file__], cwd=Path(__file__).resolve().parents[1], env=env, check=True)
+    # Emulate the rail on one device, running the production CUDA kernels.
+    with torch.device("cuda"):
+        for count in (2, 4):
+            for original_slots in (False, True):
+                exercise(count, original_slots)
 
 
 class Pause(Exception):
@@ -187,7 +183,7 @@ def exercise(nodes, fp8):
             cap=nodes * cap, route_offset=0, layout=None,
         )
         team = torch.where(groups == node, physical - node * local, -1)
-        rt.buffer = team.view(torch.uint8).flatten() if fp8 else SimpleNamespace(topk_idx=team)
+        rt.buffer = team.view(torch.uint8).flatten() if fp8 else SimpleNamespace(topk_idx=team.long())
         slots = torch.where(groups == node, data, torch.nan)
         rt.mail = (slots if fp8 else slots.T).contiguous().view(-1, 1).expand(-1, h).contiguous()
         rt.prefix = route_prefix((groups == node).view(nodes, -1))
@@ -354,9 +350,3 @@ def pack_ordered(peers, owners, terms, cap, h):
             dst = tx + rt.node * span + skip
             sender.rail.data[dst:][:n].view(rows.dtype).view(-1, h).copy_(rows[:, None])
             sender.rail.transfer(rt.node, tx, rt.recv_offset + offset, span, skip + n)
-
-
-if __name__ == "__main__":
-    for count in (2, 4):
-        for original_slots in (False, True):
-            exercise(count, original_slots)
