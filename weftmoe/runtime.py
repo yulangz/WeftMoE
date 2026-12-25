@@ -202,6 +202,7 @@ class TensorRuntime:
         self.die_affinity = die_affinity
         # A peer without die-local placement disables the exchange on every rank.
         self.gin_policy = "ordered" if gin_policy == "balanced" and not die_affinity else gin_policy
+        self.shared_stream = torch.cuda.Stream(device=self.stream.device) if ordered else None
         self.die_local_bf16 = die_affinity and self.precision == "bf16"
         if decode_plan is not None:
             raise ValueError("decode_plan is unsupported on this device")
@@ -722,12 +723,13 @@ class _MoEFP8(torch.autograd.Function):
 
 
 def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights=None,
-        shared_weights=None, shared_gate_weight=None, fuse_shared=True, shared_trace=None):
+        shared_weights=None, shared_gate_weight=None, fuse_shared=True, shared_trace=None, invariant_shared=False):
     """Apply routed MoE, optionally adding one local bias-free shared SwiGLU.
 
     shared_weights are canonical [2J,H] and [H,J]. A [1,H] weight gates
     the shared output with sigmoid(X @ weight.T). Unsupported schedules
-    and fuse_shared=False use an ordinary dense shared branch.
+    and fuse_shared=False use an ordinary dense shared branch. Set invariant_shared
+    to use the fixed-reduction TP1 branch instead of the fused/dense selector.
     """
     if torch.is_grad_enabled() and not runtime.training:
         raise ValueError("Autograd requires a runtime prepared with training=True")
@@ -740,6 +742,21 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
     if shared_weights is not None:
         from . import shared_expert
         shared_expert.validate(x, shared_weights, shared_gate_weight)
+        if invariant_shared:
+            if shared_trace is not None:
+                raise ValueError("Invariant shared projections do not support fused traces")
+            if getattr(runtime, 'shared_stream', None) is not None:
+                routed, shared = shared_expert.concurrent_invariant(
+                    runtime.shared_stream,
+                    lambda: shared_expert.invariant_dense(x, *shared_weights, gate_weight=shared_gate_weight),
+                    lambda: moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
+                                prepared_weights=None if fp8_weights is not None else prepared_weights),
+                )
+                return routed + shared
+            shared = shared_expert.invariant_dense(x, *shared_weights, gate_weight=shared_gate_weight)
+            routed = moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
+                         prepared_weights=None if fp8_weights is not None else prepared_weights)
+            return routed + shared
         fused = False
         if ((fp8_weights is not None) == (getattr(runtime, "precision", "bf16") == "fp8")
                 and shared_expert.training_backend(runtime, x)):
@@ -754,8 +771,8 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
             routed = moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
                          prepared_weights=None if fp8_weights is not None else prepared_weights)
         return shared_expert.merge(x, routed, shared, shared_gate_weight, fused=fused)
-    if shared_gate_weight is not None or shared_trace is not None:
-        raise ValueError("Shared gate and trace require shared weights")
+    if shared_gate_weight is not None or shared_trace is not None or invariant_shared:
+        raise ValueError("Shared gate, trace and invariant_shared require shared weights")
     if fp8_weights is not None:
         return _MoEFP8.apply(runtime, x, routes, gates, w1, w2, fp8_weights)
     return _MoE.apply(runtime, x, routes, gates, w1, w2, prepared_weights)

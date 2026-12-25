@@ -1,0 +1,145 @@
+"""Compare a GIN training step to direct slots and to independent EP8 decode."""
+
+import argparse
+from datetime import timedelta
+import os
+
+import torch
+import torch.distributed as dist
+
+from weftmoe.fp8 import prepare_fp8_weights
+from weftmoe.nvfp4 import NVFP4Scales, prepare_nvfp4_weights
+from weftmoe.runtime import TensorRuntime, moe
+from weftmoe.shared_expert import invariant_dense
+
+
+def replicate_for_decode(weight):
+    """Give each eight-rank team a full copy, partitioned by logical expert."""
+    rank, world = dist.get_rank(), dist.get_world_size()
+    nodes = world // 8
+    send = torch.cat([weight] * nodes)
+    out = torch.empty_like(send)
+    dist.all_to_all_single(out, send,
+                           [len(weight) if p // nodes == rank % 8 else 0 for p in range(world)],
+                           [len(weight) if p % 8 == rank // nodes else 0 for p in range(world)])
+    return out
+
+
+def compare(label, actual, expected):
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    errors = torch.stack([
+        (~torch.isfinite(actual)).sum(),
+        (actual.contiguous().view(torch.uint8) != expected.contiguous().view(torch.uint8)).sum(),
+    ])
+    dist.all_reduce(errors)
+    if errors.any():
+        raise AssertionError(f"{label} nonfinite / differing bytes = {errors.tolist()}")
+
+
+def train(config, inputs, initial, shared, dy, capacity, policy):
+    world = dist.get_world_size()
+    group = dist.group.WORLD
+    runtime = TensorRuntime(**config, training=True, group=group, max_tokens=capacity,
+                            max_rows=capacity * world * config["top_k"], gin_policy=policy)
+    x, ids, gates = inputs
+    w1, w2 = [t.clone().requires_grad_() for t in initial]
+    result = []
+    swapped = torch.zeros((), dtype=torch.int64, device=x.device)
+    try:
+        for step in range(2):
+            packed = runtime.prepare_training_weights(w1, w2)
+            y = moe(runtime, x, ids, gates, w1, w2, prepared_weights=packed,
+                    shared_weights=shared, invariant_shared=True)
+            grads = torch.autograd.grad(y, (x, gates, w1, w2, *shared), dy)
+            result.append((y.detach(), *grads))
+            if runtime.local_exchange is not None:
+                swapped += (runtime.local_exchange.last_moves >= 0).sum()
+            if step == 0:
+                with torch.no_grad():
+                    w1.add_(grads[2], alpha=-0.01)
+                    w2.add_(grads[3], alpha=-0.01)
+        dist.all_reduce(swapped)
+        if policy == "balanced" and not swapped.item():
+            raise AssertionError(f"No expert moved, effective policy was {runtime.gin_policy}")
+        return result, (w1.detach(), w2.detach())
+    finally:
+        runtime.close()
+
+
+@torch.no_grad()
+def decode(config, inputs, params, shared, group):
+    x, ids, gates = inputs
+    runtime = TensorRuntime(**config, group=group, training=False, max_tokens=128,
+                            max_rows=128 * 8 * config["top_k"], decode_max_tokens=128)
+    try:
+        weights = [replicate_for_decode(t) for t in params]
+        fp8 = config["precision"] == "fp8"
+        if fp8:
+            packed = prepare_fp8_weights(*weights, training=False, die_local=runtime.die_affinity)
+        else:
+            scales = runtime.nvfp4_scales
+            packed = prepare_nvfp4_weights(*weights, weight_scales=(scales.w1, scales.w2),
+                                          die_local=runtime.die_affinity)
+        result = []
+        for rows in zip(x.split(128), ids.split(128), gates.split(128), strict=True):
+            with runtime.decode_batch(128):
+                if fp8:
+                    out = runtime.forward_fp8(*rows, packed, retain_backward_state=False).output
+                else:
+                    out = runtime.inference_nvfp4(0, *rows, packed)
+            result.append(out + invariant_dense(rows[0], *shared))
+        return torch.cat(result)
+    finally:
+        runtime.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--precision", choices=["nvfp4", "fp8"], default="nvfp4")
+    parser.add_argument("--policy", choices=["ordered", "balanced"], default="ordered")
+    parser.add_argument("--capacity", type=int, choices=[8192, 20480, 32768], default=8192)
+    args = parser.parse_args()
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=15))
+    rank, world = dist.get_rank(), dist.get_world_size()
+    assert world in (16, 32) and rank % 8 == device.index
+    nodes = world // 8
+    group = dist.new_group(list(range(rank // 8 * 8, rank // 8 * 8 + 8)), use_local_synchronization=True)
+    h, i, top_k, local = 2048, 512, 8, 8
+    config = dict(experts=local * world, hidden=h, intermediate=i, top_k=top_k, precision=args.precision,
+                  nvfp4_scales=NVFP4Scales() if args.precision == "nvfp4" else None)
+
+    def sample(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device=device) * 0.03
+
+    torch.manual_seed(12)
+    shared = (sample(2 * i, h).requires_grad_(), sample(h, i).requires_grad_())
+    torch.manual_seed(17 + rank)
+    initial = sample(local, 2 * i, h), sample(local, h, i)
+    # Every rank executes three decode calls. Skew the first routes to
+    # exercise local swaps and leave the rest spread across the rail.
+    rows = 320 - rank
+    x = sample(rows, h).requires_grad_()
+    ids = torch.rand(rows, local * world, device=device).topk(top_k).indices.int()
+    ids[:200] = torch.arange(top_k, device=device) + (rank // 8) * (local * world // nodes)
+    ids[-1, -2:] = -1
+    gates = torch.rand(rows, top_k, device=device, requires_grad=True)
+    dy = sample(rows, h)
+    inputs = x, ids, gates
+    reference, updated = train(config, inputs, initial, shared, dy, args.capacity, "default")
+    candidate, new = train(config, inputs, initial, shared, dy, args.capacity, args.policy)
+    for index, pair in enumerate(zip(new, updated, strict=True)):
+        compare(f"updated W{index + 1}", *pair)
+    for step, params in enumerate((initial, new)):
+        for label, a, b in zip(("Y", "dX", "dGate", "dW1", "dW2", "dShared1", "dShared2"),
+                               candidate[step], reference[step], strict=True):
+            compare(f"step {step} {label}", a, b)
+        compare(f"step {step} EP8", decode(config, inputs, params, shared, group), candidate[step][0])
+    if not rank:
+        print("Passed direct-slot, update and EP8 decode checks", flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

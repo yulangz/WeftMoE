@@ -7,6 +7,51 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
+def _linear(X, W, Y, rows, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+            BK: tl.constexpr):
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    col = tl.program_id(1) * BN + tl.arange(0, BN)
+    inner = tl.arange(0, BK)
+    acc = tl.full((BM, BN), 0, tl.float32)
+    for start in range(0, K, BK):
+        left = tl.load(X + row[:, None].to(tl.int64) * K + start + inner[None, :], row[:, None] < rows, 0.)
+        right = tl.load(W + col[:, None] * K + start + inner[None, :])
+        acc = tl.dot(left, tl.trans(right), acc)
+    tl.store(Y + row[:, None].to(tl.int64) * N + col[None, :], acc, row[:, None] < rows)
+
+
+@triton.jit
+def _gate_score(X, W, Y, H: tl.constexpr, B: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, B)
+    data = tl.load(X + row * H + col, col < H, 0.).to(tl.float32)
+    weights = tl.load(W + col, col < H, 0.).to(tl.float32)
+    tl.store(Y + row, tl.sum(data * weights, 0))
+
+
+class InvariantLinear(torch.autograd.Function):
+    """Fixed-K reduction for dense TP1 projections, including single-token decode."""
+
+    @staticmethod
+    def forward(ctx, hidden, weight):
+        rows, width = hidden.shape
+        out = weight.shape[0]
+        ctx.save_for_backward(hidden, weight)
+        result = hidden.new_empty(rows, out)
+        if rows and out == 1:
+            _gate_score[(rows,)](hidden, weight, result, width, triton.next_power_of_2(width))
+        elif rows:
+            _linear[(triton.cdiv(rows, 128), out // 128)](hidden, weight, result, rows, out, width, 128, 128, 64,
+                                                           num_warps=4, num_stages=3)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        hidden, weight = ctx.saved_tensors
+        return grad @ weight, grad.T @ hidden
+
+
+@triton.jit
 def _gated(R, S, Score, Y, H: tl.constexpr, B: tl.constexpr):
     row = tl.program_id(0)
     cols = tl.arange(0, B)
