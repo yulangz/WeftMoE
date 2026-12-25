@@ -30,6 +30,15 @@ __device__ inline void exchange_stripe(ncclDevComm_t comm, const ncclWindow_t *w
         gin.signal(team, from, ncclGin_SignalInc{2u * team.rank});
         gin.increaseSignalShadow(2 * to, 1);
         gin.waitSignalMeetShadow(ncclCoopThread{}, 2 * to);
+        // The receiver knows the stride, but not the remote length or
+        // alignment. A stripe crosses at most ceil(stride / segment)
+        // boundaries at each end. Give every put positive completion
+        // weight and the last put the balance. Even if the last put
+        // arrives first, the shadow cannot be met until every put lands.
+        // Use only SignalAdd for data (odd), only SignalInc for credits
+        // (even). NCCL forbids mixing the two on a signal between resets.
+        const uint64_t target = 1 + 2 * ((stride + kGinSegmentBytes - 1) / kGinSegmentBytes);
+        const unsigned done = 2u * team.rank + 1;
         size_t bytes = size(broadcast ? team.rank : to);
         assert(bytes <= stride);
         size_t chunk = ((bytes + stripes - 1) / stripes + 127) & ~size_t(127);
@@ -38,22 +47,23 @@ __device__ inline void exchange_stripe(ncclDevComm_t comm, const ncclWindow_t *w
             size_t remaining = min(chunk, bytes - first);
             size_t src = source + (broadcast ? team.rank : to) * stride + first;
             size_t dst = dest + team.rank * stride + first;
+            uint64_t pending = target;
             while (remaining) {
                 const auto tx = windows[src / kGinSegmentBytes], rx = windows[dst / kGinSegmentBytes];
                 const size_t from_offset = src % kGinSegmentBytes, to_offset = dst % kGinSegmentBytes;
                 const size_t length = min(remaining, kGinSegmentBytes - max(from_offset, to_offset));
-                if (length == remaining)
-                    gin.put(team, to, rx, to_offset, tx, from_offset, length, ncclGin_SignalInc{2u * team.rank + 1});
-                else
-                    gin.put(team, to, rx, to_offset, tx, from_offset, length);
+                const uint64_t weight = length == remaining ? pending : 1;
+                assert(weight && weight <= pending);
+                gin.put(team, to, rx, to_offset, tx, from_offset, length, ncclGin_SignalAdd{done, weight});
+                pending -= weight;
                 remaining -= length;
                 src += length;
                 dst += length;
             }
         } else {
-            gin.signal(team, to, ncclGin_SignalInc{2u * team.rank + 1});
+            gin.signal(team, to, ncclGin_SignalAdd{done, target});
         }
-        gin.increaseSignalShadow(2 * from + 1, 1);
+        gin.increaseSignalShadow(2 * from + 1, target);
         gin.waitSignalMeetShadow(ncclCoopThread{}, 2 * from + 1);
         if (drain || step == team.nRanks - 1)
             gin.flush(ncclCoopThread{});

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -83,6 +84,20 @@ def test_sparse_dy_map():
     assert mapping[-4:].tolist() == [2, 0, 2, 2]
     empty = sparse_dy_map(send[:, :0], receive, cap, 0, k)
     assert empty[-4:].tolist() == [0] * 4
+
+
+def test_segment_completion(tmp_path):
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("requires a host C++17 compiler")
+    root = Path(__file__).resolve().parents[1]
+    # Only the device API is stubbed. Compile the actual stripe loop.
+    (tmp_path / "nccl_device.h").touch()
+    exe = tmp_path / "segments"
+    subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", tmp_path,
+                    "-I", root / "src/cuda/blackwell", root / "tests/sm103_gin_segments_host.cpp",
+                    "-o", exe], check=True, timeout=30)
+    subprocess.run([exe], check=True, timeout=10)
 
 
 def test_ordered_gin():
