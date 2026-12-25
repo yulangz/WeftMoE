@@ -1,4 +1,4 @@
-"""Exercise the GIN rematcher and packed NVFP4 exchange on one GPU."""
+"""Check the placement contract on CPU and the packed NVFP4 exchange on one GPU."""
 
 import os
 from types import SimpleNamespace
@@ -6,6 +6,48 @@ from unittest.mock import patch
 
 import pytest
 import torch
+
+
+def reference_plan(hits):
+    """Minimize the pair peak directly, with a stable rank/slot tie break."""
+    ranks, local = hits.shape
+    original = torch.arange(hits.numel(), device="cpu").reshape_as(hits)
+    placement = original.clone()
+    moved = torch.full((ranks, 4), -1, device="cpu")
+    for step in range(4):
+        rows = hits.flatten()[placement].sum(1)
+        order = rows.argsort(descending=True, stable=True).tolist()
+        for a, b in zip(order[:4], order[:3:-1]):
+            diff = hits[a, :, None] - hits[b, None, :]
+            peak = torch.maximum(rows[a] - diff, rows[b] + diff)
+            locked = placement != original
+            peak.masked_fill_(locked[a, :, None] | locked[b, None, :], rows[a])
+            i, j = divmod(int(peak.argmin()), local)
+            if rows[a] - peak[i, j] >= 128:
+                moved[a, step], moved[b, step] = i, j
+                placement[a, i], placement[b, j] = original[b, j], original[a, i]
+    return placement.flatten(), moved.flatten()
+
+
+@pytest.mark.parametrize("local", [8, 16, 32, 64])
+def test_plan_contract(local):
+    hits = torch.zeros(8, local, dtype=torch.int64)
+    for n in (0, 127, 128, 129):
+        hits[0, :2] = n
+        perm, moved = reference_plan(hits)
+        assert torch.equal(perm[perm], torch.arange(hits.numel()))
+        # The heaviest rank and the last tied idle rank choose their first
+        # slots. Once the peaks are equal, no further exchange is useful.
+        pair = [0, 7 * local]
+        assert perm[pair].tolist() == (pair[::-1] if n >= 128 else pair)
+        assert (moved >= 0).sum().item() == (2 if n >= 128 else 0)
+
+    hits[0] = 0
+    hits[0, :8] = torch.tensor([4096, 2048, 1024, 1024, 512, 512, 512, 256])
+    perm, moved = reference_plan(hits)
+    assert moved.view(8, 4)[0].tolist() == [0, 1, 2, 3]
+    assert perm[:4].tolist() == [i * local for i in (7, 6, 4, 3)]
+    assert torch.equal(perm[perm], torch.arange(hits.numel()))
 
 
 @pytest.mark.skipif(os.environ.get("WEFTMOE_TEST_SM103_GIN_ROWS") != "1", reason="needs SM103 and GIN headers")
@@ -28,6 +70,9 @@ def check_rematch():
     # Only lane 0 saw tokens. Even a lane with empty input must get the same plan.
     arenas[0, ctrl.words:].view(torch.int32)[:8] = torch.tensor([4096, 2048, 1024, 1024, 512, 512, 512, 256])
     placement, moved = ctrl.plan(torch.empty((0, 8), dtype=torch.int32))
+    hits = arenas[:, ctrl.words:].view(torch.int32).cpu().long().sum(0)
+    expected, swaps = reference_plan(hits.view(8, 8))
+    assert torch.equal(placement.cpu(), expected) and torch.equal(moved.cpu(), swaps)
     assert torch.equal(placement[placement.long()], torch.arange(64))
     assert moved.view(8, 4)[0].tolist() == [0, 1, 2, 3]
     # The packet already sorted logical ids. Never re-sort by physical id.

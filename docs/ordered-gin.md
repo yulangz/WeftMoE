@@ -57,11 +57,13 @@ For the **same full batch**, compare outputs, gradients, updated weights and dec
 
 ## Validation
 
-Run the host checks from the checkout after installing the project dependencies.
+Run the host checks from the checkout with PyTorch, pytest, a C++17 compiler and Python development headers. The CPU tests use the pybind11 and BF16 headers shipped with PyTorch. No CUDA toolkit, GPU or GIN library is required. Install the usual Triton package to import the runtime for the full in-memory replay.
 
 ```bash
 python -m pytest -q tests/test_ordered_gin.py tests/test_gin_nvfp4_balance.py tests/test_sm103_gin_dy_exact.py
 ```
+
+The host adapter runs the production prefix and relay kernels serially on CPU buffers. It checks the two-node split, four-node reservation fallback and, with the runtime importable, both precisions through the forward and backward rail fixture. An independent PyTorch reference computes expert pairings from the peak load, including ties and the 128-row threshold. The GPU exchange test compares the real placement and move table to this reference. The host adapter does not emulate warp collectives, device barriers or the network.
 
 On a single SM103 GPU with the GIN build dependencies installed, run `PYTHONPATH=. python tests/test_sm103_gin_rows.py` to check the CUDA permutation against an independent source-order model. This includes empty experts, odd capacities and poisoned rows beyond the last expert. The low-level test covers sizes outside the automatic range without enabling them in the runtime.
 

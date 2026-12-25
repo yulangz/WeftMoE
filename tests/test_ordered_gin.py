@@ -1,9 +1,11 @@
 """Exercise real packing and reductions with a synchronous in-memory rail."""
 
+import importlib.util
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sysconfig
 from types import SimpleNamespace
 
 import pytest
@@ -107,6 +109,127 @@ def test_segment_completion(tmp_path):
     subprocess.run([exe], check=True, timeout=10)
 
 
+@pytest.fixture(scope="module")
+def host_kernels(tmp_path_factory):
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("requires a host C++17 compiler")
+    directory = tmp_path_factory.mktemp("gin_return")
+    for name in ("cuda_runtime.h", "cuda_bf16.h"):
+        (directory / name).touch()
+    root = Path(__file__).resolve().parents[1]
+    lib = directory / ("_gin_return_host" + sysconfig.get_config_var("EXT_SUFFIX"))
+    subprocess.run([
+        compiler, "-std=c++17", "-shared", "-fPIC", "-fvisibility=hidden", "-ffp-contract=off",
+        "-I", directory, "-I", sysconfig.get_path("include"), "-I", Path(torch.__file__).parent / "include",
+        "-I", root / "src/cuda/blackwell", root / "tests/sm103_gin_return_host.cpp", "-o", lib,
+    ], check=True, timeout=120)
+    spec = importlib.util.spec_from_file_location("_gin_return_host", lib)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("k", [8, 10])
+def test_host_prefix(host_kernels, k):
+    # Dense rows use a returned BF16 row. For the others, send individual
+    # slots. Switch the earliest eligible rows while the imbalance improves.
+    half, cap = k // 2, 9
+    for counts in ([half] * cap, [half + 1] * cap, [0, 2, k, half, 0, half + 1]):
+        slots = torch.tensor(counts)
+        prefix = (torch.arange(k) < slots[:, None]).flatten().cumsum(0, dtype=torch.int32)
+        flags = torch.empty(4, cap, dtype=torch.int32)
+        out = torch.empty(2, cap, dtype=torch.int32)
+        host_kernels.prefix_flags(prefix.data_ptr(), flags.data_ptr(), len(counts), cap, k, 0)
+        scan = flags.flatten().cumsum(0, dtype=torch.int32)
+        host_kernels.prefix_match(scan.data_ptr(), out.data_ptr(), cap, k, 0)
+
+        slots = torch.cat((slots, slots.new_zeros(cap - len(counts))))
+        dense = slots > half
+
+        def imbalance(mask):
+            return 2 * cap + mask.sum() - slots[~mask].sum()
+
+        threshold = half + int(imbalance(dense) > 0)
+        for i in (slots == threshold).nonzero().flatten():
+            trial = dense.clone()
+            trial[i] = ~trial[i]
+            if abs(imbalance(trial)) <= abs(imbalance(dense)):
+                dense = trial
+        assert torch.equal(out[0], dense.cumsum(0))
+        assert torch.equal(out[1], (slots * ~dense).cumsum(0))
+
+
+@pytest.mark.parametrize("k", [8, 10])
+def test_host_relay_capacity(host_kernels, k):
+    # All sources elect the same reducer. Its per-source reservation cannot
+    # fit, so every node must agree to reduce at the original source.
+    cap, local = 3, 16
+    counts = [2, 6, 0, 0] if k == 8 else [1, 3, 6, 0]
+    ids = torch.arange(4, dtype=torch.int32).repeat_interleave(torch.tensor(counts)) * local
+    packets = torch.zeros(4, 4 + cap * 2 * k, dtype=torch.int32)
+    packets[:, 0] = cap
+    packets[:, 4:].view(4, cap, -1)[:, :, :k] = ids
+    geometry = (cap, 0, 0, 4096, k, local, 0, packets.stride(0) * 4)
+    packed = torch.empty(4 * cap, dtype=torch.int32)
+    bound = torch.empty(4, 4 * cap, dtype=torch.int32)
+    candidate = torch.empty_like(packed)
+    host_kernels.relay_count(geometry, packets.data_ptr(), 0, packed.data_ptr(), bound.data_ptr(), 0, 0)
+    assert (packed == sum(n << (4 * i) for i, n in enumerate(counts))).all()
+    assert torch.equal(bound, torch.tensor(counts)[:, None].expand_as(bound))
+    load = bound.sum(1, dtype=torch.int32)
+    host_kernels.relay_choose(geometry, bound.data_ptr(), load.data_ptr(), candidate.data_ptr(), 0)
+    assert (candidate == counts.index(max(counts))).all()
+    fit = bound.sum(1).max() <= cap * (k - 1)
+    assert not fit
+    dest, desc = torch.empty_like(packed), torch.empty_like(packed)
+    lengths, tails = torch.empty(8, 4 * cap, dtype=torch.int32), torch.empty(8, cap, dtype=torch.int32)
+    host_kernels.relay_lengths(geometry, packed.data_ptr(), candidate.data_ptr(), fit.data_ptr(),
+                               dest.data_ptr(), desc.data_ptr(), lengths.data_ptr(), tails.data_ptr(), 0)
+    assert torch.equal(dest, torch.arange(4).repeat_interleave(cap))
+    assert not tails.any()
+    assert torch.equal(lengths[:4].sum(1), cap * counts[0] * torch.tensor([0, 1, 1, 1]))
+    assert torch.equal(lengths[4:].sum(1), cap * torch.tensor(counts))
+
+
+def check_relay_offsets(layout, groups, node, cap):
+    """Rebuild the sender, receiver and tail offsets from the slot owners."""
+    _, dest, _, _, end, base, tail, tail_base = layout
+    rows, k = groups.shape
+    source = torch.arange(rows, device=groups.device) // cap
+    costs = []
+    first = groups.min(1).values
+    for owner in range(4):
+        n = (groups == owner).sum(1)
+        # One full BF16 result or two BF16 slots for an FP32 prefix.
+        n = torch.where((first == owner) & (n > 2), torch.where(n == k, 1, 2), n)
+        costs.append(n)
+    sends = [costs[node] * ((dest == p) & (dest != node)) for p in range(4)]
+    receives = [cost * (dest == node) for cost in costs]
+    assert torch.equal(end - base[:, None], torch.stack(sends + receives).cumsum(1))
+    remote = dest != source
+    tx = (remote & (dest == node)).view(4, cap)
+    rx = torch.stack([remote & (dest == p) for p in range(4)]).view(4, 4, cap)[:, node]
+    assert torch.equal(tail - tail_base[:, None], torch.cat((tx, rx)).cumsum(1))
+
+
+@pytest.fixture
+def host_returns(host_kernels, monkeypatch):
+    pytest.importorskip("triton")
+    from weftmoe import blackwell_ordered, blackwell_relay
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0))
+    for module in (blackwell_ordered, blackwell_relay):
+        monkeypatch.setattr(module, "extension", lambda: host_kernels)
+
+
+@pytest.mark.parametrize("nodes", [2, 4])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_return_on_host(host_returns, nodes, fp8):
+    with torch.device("cpu"):
+        exercise(nodes, fp8)
+
+
 @pytest.mark.skipif(os.environ.get("WEFTMOE_TEST_SM103_GIN_ROWS") != "1", reason="needs SM103 and GIN headers")
 def test_ordered_gin():
     # Emulate the rail on one device, running the production CUDA kernels.
@@ -195,6 +318,7 @@ def exercise(nodes, fp8):
                 packet[:4].view(torch.int32).fill_(cap)
                 packet[16:].view(cap, -1)[:, payload:payload + 4 * k].view(torch.int32).copy_(rows)
             rt.layout = relay_plan(rt, cap, h, k, local, fp8)
+            check_relay_offsets(rt.layout, groups, node, cap)
     if nodes == 4:
         assert all(torch.equal(rt.layout[1], peers[0].layout[1]) for rt in peers)
         assert (peers[0].layout[1] != torch.arange(nodes).repeat_interleave(cap)).any()
