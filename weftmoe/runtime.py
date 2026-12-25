@@ -746,9 +746,12 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
             if shared_trace is not None:
                 raise ValueError("Invariant shared projections do not support fused traces")
             if getattr(runtime, 'shared_stream', None) is not None:
+                # Create the view on the caller stream so both paths into a
+                # leaf's AccumulateGrad run there, even on the first forward.
+                shared_x = x.view_as(x) if torch.is_grad_enabled() and x.requires_grad and x.is_leaf else x
                 routed, shared = shared_expert.concurrent_invariant(
                     runtime.shared_stream,
-                    lambda: shared_expert.invariant_dense(x, *shared_weights, gate_weight=shared_gate_weight),
+                    lambda: shared_expert.invariant_dense(shared_x, *shared_weights, gate_weight=shared_gate_weight),
                     lambda: moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
                                 prepared_weights=None if fp8_weights is not None else prepared_weights),
                 )
