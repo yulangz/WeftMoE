@@ -56,6 +56,21 @@ def _apply_training_symm_backend(backend, group, world):
             raise ValueError(f"Blackwell preparation failed: {message}")
 
 
+def _ordered_gin(capability, precision, training, nodes, world, hidden, top_k, capacity):
+    # Four peers encode each owner's slot count in a nibble. Two peers
+    # reserve distinct slices for an FP32 prefix and a BF16 suffix.
+    return (capability == (10, 3) and training and precision in ("fp8", "nvfp4")
+            and nodes in (2, 4) and world == 8 * nodes and top_k in (8, 10)
+            and hidden in (2048, 3072, 4096) and 4096 <= capacity <= 32768
+            and (nodes == 4 or capacity * hidden >= 2**24))
+
+
+def _exchange_supported(precision, die_affinity, local, hidden, intermediate):
+    # The dW mailbox uses signed byte offsets within a local expert shard.
+    return (precision == "nvfp4" and die_affinity and local in (8, 16, 32, 64)
+            and 6 * local * hidden * intermediate < 2**31)
+
+
 class TensorRuntime:
     def __init__(
         self,
@@ -85,6 +100,7 @@ class TensorRuntime:
         if group is None:
             raise ValueError("Pass the explicit expert process group")
         self.group = group
+        self.local_exchange = None
         self.rank = dist.get_rank(group)
         self.world = dist.get_world_size(group)
         hosts = [None] * self.world
@@ -162,6 +178,8 @@ class TensorRuntime:
                 raise ValueError(f"Blackwell preparation failed: {error}")
         if any(r != request for r, _, _ in requests):
             raise ValueError("EP ranks requested incompatible WeftMoE configurations")
+        ordered = _ordered_gin(capability, self.precision, training, self.nodes, self.world,
+                               hidden, top_k, max_tokens)
         if decode_max_tokens is not None and (
             type(decode_max_tokens) is not int or not 0 <= decode_max_tokens <= max_tokens
         ):
@@ -175,6 +193,7 @@ class TensorRuntime:
                 locality.disable_for_peer(torch.cuda.current_device(), unavailable, requests[unavailable[0]][2])
                 die_affinity = False
         self.die_affinity = die_affinity
+        self.shared_stream = torch.cuda.Stream(device=self.stream.device) if ordered else None
         self.die_local_bf16 = die_affinity and self.precision == "bf16"
         if decode_plan is not None:
             raise ValueError("decode_plan is unsupported on this device")
@@ -197,7 +216,7 @@ class TensorRuntime:
                     self.native = BlockFP8Runtime(*args, decode_max_tokens=self.decode_max_tokens)
                 else:
                     from .blackwell_fp8_gin import MultiNodeFP8Runtime
-                    self.native = MultiNodeFP8Runtime(*args, self.nodes)
+                    self.native = MultiNodeFP8Runtime(*args, self.nodes, ordered=ordered)
                 self.compilation = None
                 return
             if self.precision not in ("bf16", "nvfp4") or fp8_workspace or input_layout != "dp":
@@ -228,13 +247,18 @@ class TensorRuntime:
                 backend = NVFP4Runtime if nvfp4 else BlackwellRuntime
                 _apply_training_symm_backend(symm_backend, group, self.world)
                 self.native = backend(*args, decode_max_tokens=self.decode_max_tokens)
-            elif max_tokens >= 4096:
+            elif not ordered and max_tokens >= 4096:
                 from .blackwell_pipeline import PipelinedMultiNodeRuntime
                 self.native = PipelinedMultiNodeRuntime(*args, nodes=self.nodes, nvfp4=nvfp4)
             else:
                 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
                 backend = NVFP4MultiNodeRuntime if nvfp4 else MultiNodeRuntime
-                self.native = backend(*args, nodes=self.nodes)
+                self.native = backend(*args, nodes=self.nodes, ordered=ordered)
+                if ordered and _exchange_supported(self.precision, die_affinity, experts // self.world,
+                                                   hidden, intermediate):
+                    from .blackwell_gin_balance import LocalExchange
+
+                    self.local_exchange = LocalExchange(self)
             self.compilation = None
             if nvfp4:
                 self.native.scales = self.nvfp4_scales
@@ -400,6 +424,10 @@ class TensorRuntime:
                 raise ValueError(f"Expected contiguous CUDA {dtype} on {x.device}")
 
     def forward(self, x, routes, gates, w1, w2):
+        if self.local_exchange is not None:
+            tape = self.forward_async(x, routes, gates, w1, w2)
+            self.stream.synchronize()
+            return tape
         self._check(x, routes, gates, w1, w2)
         return self.native.forward(x, routes, gates, w1, w2)
 
@@ -499,6 +527,10 @@ class TensorRuntime:
 
     def backward(self, tape, dy):
         """Consume BF16 dY. Hopper FP8 also accepts a rowwise FP8Tensor."""
+        if self.local_exchange is not None:
+            result = self.backward_async(tape, dy)
+            self.stream.synchronize()
+            return result
         return self.native.backward(tape, self._backward_input(dy))
 
     def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True, shared=None, _placement=None):
@@ -512,6 +544,11 @@ class TensorRuntime:
             return self.native.forward_async(
                 x, routes, gates, w1, w2, retain_backward_state, shared=shared, placement=_placement
             )
+        if self.local_exchange is not None:
+            return self.local_exchange.forward(
+                routes, (w1, w2),
+                lambda image: self.native.forward_async(x, routes, gates, *image, retain_backward_state),
+                retain_backward_state=retain_backward_state)
         return self.native.forward_async(
             x, routes, gates, w1, w2, retain_backward_state
         )
@@ -531,7 +568,8 @@ class TensorRuntime:
                                               main_grads=main_grads, overwrite=overwrite)
         if overwrite:
             raise ValueError("overwrite requires main_grads")
-        return self.native.backward_async(tape, self._backward_input(dy))
+        result = self.native.backward_async(tape, self._backward_input(dy))
+        return self.local_exchange.finish(tape, result) if self.local_exchange is not None else result
 
     def drain(self):
         """Finish the pending training call before inspecting or releasing leases."""
@@ -633,6 +671,7 @@ class TensorRuntime:
             raise RuntimeError("Live backward tapes prevent closing the runtime")
         dist.barrier(group=self.group)
         self.native.retire_peer_mappings()
+        self.local_exchange = None
         # No exporter may free its storage while another rank still has an
         # IPC import. This boundary also covers inference graph workspaces.
         dist.barrier(group=self.group)
@@ -676,12 +715,13 @@ class _MoEFP8(torch.autograd.Function):
 
 
 def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights=None,
-        shared_weights=None, shared_gate_weight=None, fuse_shared=True, shared_trace=None):
+        shared_weights=None, shared_gate_weight=None, fuse_shared=True, shared_trace=None, invariant_shared=False):
     """Apply routed MoE, optionally adding one local bias-free shared SwiGLU.
 
     shared_weights are canonical [2J,H] and [H,J]. A [1,H] weight gates
     the shared output with sigmoid(X @ weight.T). Unsupported schedules
-    and fuse_shared=False use an ordinary dense shared branch.
+    and fuse_shared=False use an ordinary dense shared branch. Set invariant_shared
+    to use the fixed-reduction TP1 branch instead of the fused/dense selector.
     """
     if torch.is_grad_enabled() and not runtime.training:
         raise ValueError("Autograd requires a runtime prepared with training=True")
@@ -694,6 +734,24 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
     if shared_weights is not None:
         from . import shared_expert
         shared_expert.validate(x, shared_weights, shared_gate_weight)
+        if invariant_shared:
+            if shared_trace is not None:
+                raise ValueError("Invariant shared projections do not support fused traces")
+            if getattr(runtime, 'shared_stream', None) is not None:
+                # Create the view on the caller stream so both paths into a
+                # leaf's AccumulateGrad run there, even on the first forward.
+                shared_x = x.view_as(x) if torch.is_grad_enabled() and x.requires_grad and x.is_leaf else x
+                routed, shared = shared_expert.concurrent_invariant(
+                    runtime.shared_stream,
+                    lambda: shared_expert.invariant_dense(shared_x, *shared_weights, gate_weight=shared_gate_weight),
+                    lambda: moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
+                                prepared_weights=None if fp8_weights is not None else prepared_weights),
+                )
+                return routed + shared
+            shared = shared_expert.invariant_dense(x, *shared_weights, gate_weight=shared_gate_weight)
+            routed = moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
+                         prepared_weights=None if fp8_weights is not None else prepared_weights)
+            return routed + shared
         fused = False
         if ((fp8_weights is not None) == (getattr(runtime, "precision", "bf16") == "fp8")
                 and shared_expert.training_backend(runtime, x)):
@@ -708,8 +766,8 @@ def moe(runtime, x, routes, gates, w1, w2, *, fp8_weights=None, prepared_weights
             routed = moe(runtime, x, routes, gates, w1, w2, fp8_weights=fp8_weights,
                          prepared_weights=None if fp8_weights is not None else prepared_weights)
         return shared_expert.merge(x, routed, shared, shared_gate_weight, fused=fused)
-    if shared_gate_weight is not None or shared_trace is not None:
-        raise ValueError("Shared gate and trace require shared weights")
+    if shared_gate_weight is not None or shared_trace is not None or invariant_shared:
+        raise ValueError("Shared gate, trace and invariant_shared require shared weights")
     if fp8_weights is not None:
         return _MoEFP8.apply(runtime, x, routes, gates, w1, w2, fp8_weights)
     return _MoE.apply(runtime, x, routes, gates, w1, w2, prepared_weights)

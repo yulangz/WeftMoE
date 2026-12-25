@@ -3,6 +3,9 @@
 #include "fused/ptx/tma.cuh"
 
 #include "backward_comm.cuh"
+#ifdef WEFT_ORDERED_GRADIENT
+#include "fused/comm/ordered_grad.cuh"
+#endif
 #include "backward_quant.cuh"
 #include "backward_wgrad.cuh"
 
@@ -97,7 +100,12 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         uint32_t smem_sfa[Stages][FP4 ? 128 * K / 64 : 1], smem_sfb[Stages][FP4 ? 128 * K / 64 : 1];
         alignas(1024) cutlass::bfloat16_t output[M * 128];
         alignas(16) uint8_t transpose[FP4 ? groups * sizeof(ActivationStripe) : return_bytes];
+#ifdef WEFT_GIN_DY_PIPE
+        static_assert(FP4 && Stages == 9);
+        alignas(128) uint8_t gather_scratch[2 * sizeof(DyPipePanel)];
+#else
         alignas(128) uint8_t gather_scratch[FP4 ? 24 * 1024 : 8 * (N % 1024 == 0 ? 1024 : N % 512 == 0 ? 512 : 256)];
+#endif
     };
     // After the last dGrad tile, both the dY gather and the dX return
     // buffers can be recycled for a fifth BF16 operand stage.
@@ -119,6 +127,9 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         Pipes pipe;
         std::conditional_t<FP4, Empty, WeightPipe> dw_pipe;
         Barrier gather_barriers[8], returned;
+#ifdef WEFT_GIN_FUSED_RETURN
+        Barrier pack_barriers[4];
+#endif
         Barrier task_full[2], task_empty[2];
         sched::TaskInfo tasks[2];
         uint32_t tmem;
@@ -166,6 +177,11 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
         counters[j] = 0;
     layout::Workspace workspace{};
     workspace.signals = reinterpret_cast<layout::MegaMoESignals *>(io.peers[io.rank]);
+#ifdef WEFT_GIN_DY_EXACT
+    static_assert(FP4);
+    if (!blockIdx.x && !threadIdx.x)
+        exact_dy::init<N>(rail.windows[0]);
+#endif
 #ifdef WEFT_USE_GIN
     merge_windows<FP4, N, I, Experts, Ranks>(rail, io, g, ends);
 #endif
@@ -407,7 +423,12 @@ __launch_bounds__(512, 1) void backward(int *ends, uint32_t *counters, const __g
     };
     auto combine = [&]() {
         BackwardComm<Ranks, SMs> comm(io);
-#ifdef WEFT_USE_GIN
+#if defined(WEFT_ORDERED_GRADIENT)
+        return_ordered_gradients<N>(rail, comm);
+#elif defined(WEFT_GIN_FUSED_RETURN)
+        static_assert(FP4 && 4 * 8192 <= sizeof(tile.gather_scratch));
+        return_gradients<N, true, 8192>(rail, comm, tile.gather_scratch, s.pack_barriers);
+#elif defined(WEFT_USE_GIN)
         return_gradients<N, true>(rail, comm);
 #else
         comm.template combine<N, Experts * Ranks>();

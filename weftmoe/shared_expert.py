@@ -58,6 +58,38 @@ def dense(x, w1, w2):
     return F.linear(F.silu(a) * b, w2)
 
 
+def invariant_dense(hidden, first, second, gate_weight=None):
+    """BF16 TP1 shared path with the same reduction tree for training and decode."""
+    from ._shared_pointwise import InvariantLinear
+
+    validate(hidden, (first, second), gate_weight)
+    if (not hidden.is_cuda or hidden.dtype != torch.bfloat16 or hidden.size(1) % 128 or second.size(1) % 128
+            or not hidden.size(1) or any(not part.is_contiguous() for part in (hidden, first, second))):
+        raise ValueError('Expected contiguous CUDA BF16 shared projections with widths divisible by 128')
+    if gate_weight is not None:
+        hidden = hidden.view_as(hidden)
+    gate, up = InvariantLinear.apply(hidden, first).chunk(2, dim=-1)
+    output = InvariantLinear.apply(F.silu(gate) * up, second)
+    if gate_weight is not None:
+        output = output * InvariantLinear.apply(hidden, gate_weight.contiguous()).sigmoid()
+    return output
+
+
+def concurrent_invariant(stream, shared_call, routed_call):
+    """Schedule the independent shared branch and rejoin before using either result."""
+    caller = torch.cuda.current_stream(stream.device)
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream):
+            shared = shared_call()
+        routed = routed_call()
+    finally:
+        caller.wait_stream(stream)
+    for part in (shared if isinstance(shared, tuple) else (shared,)):
+        part.record_stream(caller)
+    return routed, shared
+
+
 def merge(x, routed, shared, gate_weight, *, fused=False):
     """Preserve BF16 rounding at both the gate multiply and the final add."""
     if gate_weight is not None:

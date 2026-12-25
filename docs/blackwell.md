@@ -54,9 +54,11 @@ done
 
 多机要求各节点使用相同数量的 GPU，EP rank 按节点连续排列。在初始化 NCCL 进程组前配置 HCA 和 GIN。仓库的启动脚本支持本次实测的每 GPU 双 400G RoCE 拓扑。其他集群按实际 HCA 名称和 GIN 后端配置。[网络配置与端口验证](benchmarks-sm100.md#每卡双路-400g-roce)
 
-三种精度共用 NCCL GIN 传输。BF16/NVFP4 在每卡容量达到 4096 时，按容量的一半向上取整切分输入，两段各用一个缓冲区，第二段 dispatch 可与第一段专家计算重叠。FP8 使用单窗口。每个窗口按实际字节数向对端发送数据，最多分给 16 个 GIN context。
+三种精度共用 NCCL GIN 传输。默认配置下，BF16/NVFP4 在每卡容量达到 4096 时，按容量的一半向上取整切分输入，两段各用一个缓冲区，第二段 dispatch 可与第一段专家计算重叠。FP8 使用单窗口。每个窗口按实际字节数向对端发送数据，最多分给 16 个 GIN context。
 
-前向输出、反向 dX 和 dGate 均按有效路由槽回传。源 rank 按专家顺序用 FP32 累加输出或 dX，并将 dGate 写回原槽位。三种精度的 BWD 均在调用 stream 上启动一个融合 kernel。通信 warpgroup 负责 dY dispatch，并在 dX 槽位就绪后完成 GIN 回传与源端归约，计算 warp 同时处理 dW。双窗口在同一 kernel 内合并专家行，dW 保持一次 K 归约。
+默认配置按有效路由槽回传前向输出、反向 dX 和 dGate。源 rank 按专家顺序用 FP32 累加输出或 dX，并将 dGate 写回原槽位。三种精度的 BWD 均在调用 stream 上启动一个融合 kernel。通信 warpgroup 负责 dY dispatch，并在 dX 槽位就绪后完成 GIN 回传与源端归约，计算 warp 同时处理 dW。双窗口在同一 kernel 内合并专家行，dW 保持一次 K 归约。
+
+多机 FP8 和 NVFP4 训练在支持的形状上自动使用单窗保序回传，满足双芯片放置和容量要求的 NVFP4 组还会在节点内交换整专家。详见[适用条件、舍入规则与多机验证](ordered-gin.md)。
 
 ## 调用
 

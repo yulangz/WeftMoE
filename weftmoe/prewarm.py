@@ -44,7 +44,7 @@ def prepare(args):
         for save in (False, True):
             wave = schedule.forward_wave(n, save, shared=bool(shared))
             bc._kernel(device, fp4, layout.capacity, h, i, e, k, ep, layout.ring, layout.sf_ring, sms,
-                       m, save, False, min(wave, layout.active_ring // m), affinity,
+                       m, save, fp4, min(wave, layout.active_ring // m), affinity,
                        groups=0 if save or shared else bc.combine_groups(n, h),
                        bounded=layout.bounded, active_ring=layout.active_ring, shared_mode=shared)
 

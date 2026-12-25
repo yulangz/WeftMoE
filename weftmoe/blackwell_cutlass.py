@@ -190,7 +190,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
             sms,
             ranks,
             "__builtin_inff()",
-            "true",
+            "false" if fp4 else "true",
         ]
     )
     args.append(int(save))
@@ -258,7 +258,8 @@ def _compile(code, device, smem, sms, *, gin=False):
 
 
 @cache
-def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False, grad_bytes=0):
+def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left, fc1_left, gin=False,
+                     grad_bytes=0, *, ordered=False, relay=False, exact=False, sparse=False):
     m, k = (128, 128) if fp4 else (256, 64)
     if fp4:
         stage_bytes = (m // 2 + 128) * (k // 2) + 16 * k + 16
@@ -274,6 +275,23 @@ def _backward_kernel(device, fp4, experts, h, i, sms, ranks, affinity, fc2_left,
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::backward<"
         f"{int(fp4)},{h},{i},{experts},{sms},{m},{k},{stages},{ranks},{int(affinity)},{fc2_left},{fc1_left},{grad_bytes}>; }}\n"
     )
+    if ordered:
+        assert gin and not relay
+        code = "#define WEFT_ORDERED_GRADIENT 4\n" + code
+    if relay:
+        assert gin
+        code = "#define WEFT_GIN_FUSED_RETURN 1\n" + code
+    if fp4 and (ordered or relay):
+        # Two BF16 panels share the existing nine-stage GEMM allocation.
+        assert stages == 9
+        smem = 232448
+        code = "#define WEFT_GIN_DY_PIPE 1\n" + code
+    if exact:
+        assert fp4 and relay
+        code = "#define WEFT_GIN_DY_EXACT 1\n" + code
+    if sparse:
+        assert exact
+        code = "#define WEFT_GIN_DY_ACTIVE 1\n" + code
     return _compile(code, device, smem, sms, gin=gin), m, k
 
 
@@ -359,8 +377,28 @@ def fused_backward(rt, w1, w2, x, ab, gates, origins, ends, *, dy, routes=None, 
     ]
     with torch.cuda.device(device):
         sms = torch.cuda.get_device_properties(device).multi_processor_count if windows else b.sms
+        ordered = any(w.ordered for w in windows)
+        relay = any(w.desc for w in windows)
+        if (ordered or relay) and len(windows) != 1:
+            raise ValueError("Pre-combined gradients require a single GIN window")
+        exact_stride = getattr(rt, "dy_exact_stride", 0)
+        sparse = bool(exact_stride and rt.dy_active)
+        if exact_stride:
+            from .blackwell_gin import dy_exact_stride
+
+            if not b.fp4 or not relay or ordered:
+                raise ValueError("Exact dY requires a four-node NVFP4 relay")
+            w = windows[0]
+            if (w.nodes != 4 or not 0 <= w.node < 4 or w.buffer == w.stage or w.send < 4 * exact_stride
+                    or w.rows != len(dy) or not 0 <= w.rows <= w.cap or 4 * w.cap > cap
+                    or exact_stride != dy_exact_stride(w.cap, h) or bool(w.live) != sparse):
+                raise ValueError("Inconsistent exact dY window or capacity")
+            if sparse and (w.live_stride < 4 * exact_stride or w.live_stride != w.stride - w.cap * h * 2
+                           or w.recv - w.send < 4 * w.stride or w.live_stride % 128):
+                raise ValueError("Insufficient space for sparse dY in the local dX slice")
         kernel, m, k = _backward_kernel(
-            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left, bool(windows), grad_bytes
+            device.index, b.fp4, experts, h, i, sms, b.group.size(), b.die_affinity, *left,
+            bool(windows), grad_bytes, ordered=ordered, relay=relay, exact=bool(exact_stride), sparse=sparse,
         )
         kernel.backward(
             b.fp4,
@@ -555,7 +593,7 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         b.sms,
         m,
         bool(saved),
-        b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
+        b.fp4,
         min(wave, active_ring // m) if wave else 0, b.die_affinity,
         decode_capacity, 0 if saved or shared is not None else combine_groups(rows, b.hidden),
         b.layout.bounded and not decode_capacity, active_ring,

@@ -101,12 +101,29 @@ CUTLASS_DEVICE void prepare_fp4_x(const auto &io, BackwardQuant::Packed xt, FP4X
     }
 }
 
+#ifdef WEFT_GIN_DY_PIPE
+// Keep the original 136-element row pitch. TMA touches only the first 256
+// bytes, leaving room for the validity word in each row's alignment padding.
+struct DyPipePanel {
+    struct alignas(16) Row {
+        __nv_bfloat16 data[128];
+        uint32_t valid;
+
+        CUTLASS_DEVICE __nv_bfloat16 &operator[](int c) { return data[c]; }
+    } tile[64];
+};
+static_assert(sizeof(DyPipePanel) == 17 * 1024);
+#endif
+
 // The communication warpgroup pulls BF16 dY once and encodes both GEMM orientations.
 template <int C, class Source>
 CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed col, int rows, float scale,
                                         void *scratch, BackwardQuant::Packed row, Source source,
                                         cutlass::arch::ClusterTransactionBarrier *loaded, uint32_t *ready, uint32_t *columns) {
     constexpr int Threads = 128, Extent = 128;
+#ifdef WEFT_GIN_DY_PIPE
+    auto *panels = reinterpret_cast<DyPipePanel *>(scratch);
+#else
     struct Scratch {
         alignas(16) __nv_bfloat16 tile[64][136];
         uint64_t packed[128][5];
@@ -115,12 +132,42 @@ CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed
     };
     static_assert(sizeof(Scratch) <= 24 * 1024);
     auto &s = *reinterpret_cast<Scratch *>(scratch);
+#endif
     const auto *src = static_cast<const __nv_bfloat16 *>(input);
     const int tid = threadIdx.x % Threads;
     auto sync = [] { ptx::sync_aligned(Threads, 3); };
+#ifdef WEFT_GIN_DY_PIPE
+    unsigned iteration = 0;
+    auto issue = [&](int tile, unsigned slot) {
+        if (tid < 64) {
+            const int r = tile / (C / 128) * 64 + tid, c = tile % (C / 128) * 128;
+            const auto *ptr = source(r);
+            auto &dst = panels[slot].tile[tid];
+            dst.valid = ptr != nullptr;
+            ptx::tma_load_1d(dst.data, (ptr ? ptr : src) + c, loaded + slot, 256);
+        }
+        if (!tid)
+            loaded[slot].arrive_and_expect_tx(64 * 256);
+    };
+#else
     unsigned phase = 0;
+#endif
     for (int tile = blockIdx.x; tile < (rows / 64) * (C / 128); tile += gridDim.x) {
         const int r0 = (tile / (C / 128)) * 64, c0 = tile % (C / 128) * 128;
+#ifdef WEFT_GIN_DY_PIPE
+        // Prime once, then prefetch only the next tile owned by this CTA.
+        // The prior iteration's proxy fence and group sync retire its slot
+        // before reuse. Each barrier advances once per TWO iterations.
+        const unsigned slot = iteration & 1;
+        if (!iteration)
+            issue(tile, slot);
+        const int next = tile + gridDim.x;
+        if (next < (rows / 64) * (C / 128))
+            issue(next, slot ^ 1);
+        loaded[slot].wait((iteration >> 1) & 1);
+        ++iteration;
+        auto &s = panels[slot];
+#else
         load_quant_rows<64, 256>(
             s.tile,
             [&](int r) {
@@ -129,12 +176,17 @@ CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed
                 return (ptr ? ptr : src) + c0;
             },
             tid, loaded, phase);
+#endif
         sync();
         for (int j = tid; j < 512; j += Threads) {
             const int r = j / 8, g = j % 8;
             const int64_t offset = int64_t(r0 + r) * C + c0 + g * 16;
             auto *dest = reinterpret_cast<uint4 *>(&s.tile[r][g * 16]);
+#ifdef WEFT_GIN_DY_PIPE
+            if (!s.tile[r].valid) {
+#else
             if (!s.valid[r]) {
+#endif
                 dest[0] = {};
                 dest[1] = {};
             }
@@ -147,19 +199,46 @@ CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed
         sync();
         if (!tid)
             ptx::red_add_rel(ready + r0 / 128, 1u);
+#ifdef WEFT_GIN_DY_PIPE
+        // All four groups of one column already belong to a single lane.
+        // Keep their exact bytes in registers instead of a shared transpose.
+        uint64_t pairs[4];
+        uint32_t scales = 0;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int c = tid;
+#else
         for (int j = tid; j < 512; j += Threads) {
             int c = j % 128, g = j / 128;
+#endif
             __nv_bfloat162 v[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i)
                 v[i] = __halves2bfloat162(s.tile[g * 16 + 2 * i][c], s.tile[g * 16 + 2 * i + 1][c]);
             auto q = weft_nvfp4::encode_gradient(v, scale);
+#ifdef WEFT_GIN_DY_PIPE
+            pairs[g] = q.pairs;
+            scales |= uint32_t(q.scale) << (8 * g);
+#else
             s.packed[c][g] = q.pairs;
             s.sf[c][g] = q.scale;
+#endif
         }
+#ifndef WEFT_GIN_DY_PIPE
         sync();
+#endif
         int64_t base = int64_t(r0 / Extent) * Extent * C;
         int group = r0 % Extent / 16;
+#ifdef WEFT_GIN_DY_PIPE
+        // Each half of a 128-token block starts at group 0 or 4. Both
+        // addresses are aligned and the two writers own disjoint halves.
+        auto *dst = reinterpret_cast<uint64_t *>(col.d + base / 2) + int64_t(c0 + tid) * (Extent / 16) + group;
+        auto *vec = reinterpret_cast<ulonglong2 *>(dst);
+        vec[0] = make_ulonglong2(pairs[0], pairs[1]);
+        vec[1] = make_ulonglong2(pairs[2], pairs[3]);
+        auto *sf = col.sf + base / 16 + weft_nvfp4::sf_offset(c0 + tid, group, Extent);
+        *reinterpret_cast<uint32_t *>(sf) = scales;
+#else
         for (int j = tid; j < 512; j += Threads) {
             int c = j / 4, g = j % 4;
             reinterpret_cast<uint64_t *>(col.d + base / 2)[int64_t(c0 + c) * (Extent / 16) + group + g] =
@@ -170,6 +249,7 @@ CUTLASS_DEVICE void pack_backward_input(const void *input, BackwardQuant::Packed
             auto *dest = col.sf + base / 16 + weft_nvfp4::sf_offset(c0 + c, group, Extent);
             *reinterpret_cast<uint32_t *>(dest) = *reinterpret_cast<uint32_t *>(s.sf[c]);
         }
+#endif
         // Order generic shared accesses before the next TMA overwrites this tile.
         cutlass::arch::fence_view_async_shared();
         ptx::fence_async_global();

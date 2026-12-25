@@ -56,7 +56,7 @@ CUTLASS_DEVICE void backward_activation(const DgradState &g, cutlass::bfloat16_t
         for (int j = 0; j < 16; j += 2) {
             auto gate_pair = *reinterpret_cast<const __nv_bfloat162 *>(g.ab + index + j);
             auto up_pair = *reinterpret_cast<const __nv_bfloat162 *>(g.ab + index + I + j);
-            const auto value = swiglu(gate_pair, up_pair, {gate, gate});
+            const auto value = swiglu<!FP4>(gate_pair, up_pair, {gate, gate});
             if constexpr (FP4)
                 *reinterpret_cast<float2 *>(stripe->u + (r % 16) * 136 + col + j) = value.weighted;
             else

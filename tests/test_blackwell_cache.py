@@ -273,10 +273,14 @@ def test_offline_prewarm_uses_matched_schedule(backend, monkeypatch, tmp_path):
     monkeypatch.setattr(bc.torch.distributed, "init_process_group", lambda *a: pytest.fail("initialized PG"))
     monkeypatch.setattr(bc.torch.cuda, "get_device_capability", lambda *a: pytest.fail("queried a GPU"))
     calls = []
-    monkeypatch.setattr(bc, "_kernel", lambda *a, **kw: calls.append((a[0], a[12], a[14])))
+    monkeypatch.setattr(bc, "_kernel", lambda *a, **kw: calls.append((a[0], a[12], a[13], a[14])))
     monkeypatch.setattr(bc, "_backward_kernel", lambda *a, **kw: calls.append((a[0], kw["grad_bytes"])))
     args = "--hidden 2048 --intermediate 512 --experts 256 --top-k 8 --tokens 8192 --capacity 21120".split()
     prewarm.main([*args, "--precision", "nvfp4", "--shared", "none", "--grad-add"])
-    assert calls == [(bc.OFFLINE_SM103, False, 0), (bc.OFFLINE_SM103, True, 16), (bc.OFFLINE_SM103, 4)]
+    assert calls == [
+        (bc.OFFLINE_SM103, False, True, 0),
+        (bc.OFFLINE_SM103, True, True, 16),
+        (bc.OFFLINE_SM103, 4),
+    ]
     with pytest.raises(SystemExit):
         prewarm.main([*args, "--intermediate", "16512"])

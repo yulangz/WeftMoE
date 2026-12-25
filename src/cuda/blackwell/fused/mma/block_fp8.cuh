@@ -101,6 +101,9 @@ struct alignas(1024) Storage {
     Pipeline<Tile::stages> pipe;
     Pipeline<WideTile::stages> dw;
     Barrier pull[4], returned, transition;
+#ifdef WEFT_GIN_FUSED_RETURN
+    Barrier pack_barriers[4];
+#endif
     uint32_t tmem;
     union alignas(16) {
         unsigned counts[2048];

@@ -189,3 +189,26 @@ def test_plain_te_swiglu_is_single_rounding(monkeypatch):
     assert not _fused_activation(layer)
     layer.shared_experts.activation_func = object()
     assert not _fused_activation(layer)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.filterwarnings("error:The AccumulateGrad node's stream does not match")
+def test_invariant_shared_leaf_streams():
+    """Both gradient paths to an input leaf should end on the caller's stream."""
+    def leaf(*shape):
+        return torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    rt = Runtime()
+    inputs = [leaf(*shape) for shape in ((7, 128), (7, 1), (1,), (1,), (256, 128), (128, 128))]
+    x, gates, w1, w2, a, b = inputs
+    dy = torch.randn_like(x)
+
+    def step():
+        y = moe(rt, x, None, gates, w1, w2, shared_weights=(a, b), invariant_shared=True)
+        return y.detach(), *torch.autograd.grad(y, inputs, dy)
+
+    serial = step()
+    rt.shared_stream = torch.cuda.Stream()
+    for _ in range(2):
+        for actual, expected in zip(step(), serial, strict=True):
+            assert torch.equal(actual, expected)

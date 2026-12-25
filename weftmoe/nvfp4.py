@@ -207,6 +207,45 @@ class NVFP4TrainingMatrix:
     transposed: tuple
     transposed_high: tuple = (None, None)
 
+    @property
+    def device(self):
+        return self.forward[0].device
+
+    def local_panels(self, backward=True):
+        # Expose contiguous physical storage. The forward scale tensor is an
+        # MN-major view. Its underlying bytes already include the FC1 swizzle.
+        data, sf = self.forward
+        panels = (*data.halves, sf.transpose(1, 2))
+        if backward:
+            panels += self.transposed
+            if self.transposed_high[0] is not None:
+                panels += self.transposed_high
+        return panels
+
+    def record_stream(self, stream):
+        for tensor in (*self.forward, *self.transposed, *self.transposed_high):
+            if tensor is not None:
+                tensor.record_stream(stream)
+
+
+def _training_storage(w, scale, die_local):
+    """Allocate the same two orientations for preparation and GIN compute images."""
+    e, n, k = w.shape
+    forward = _matrix_storage(w, die_local)
+    # Each dGrad cluster computes 256 adjacent output channels.
+    left = min(k, (k + 511) // 512 * 256) if die_local else k
+
+    def transpose_storage(width, domain):
+        if not width:
+            return (None, None)
+        shapes = [(e * width, n // div) for div in (2, 16)]
+        if die_local:
+            return tuple(locality.empty(shape, torch.uint8, w.device.index, domain) for shape in shapes)
+        return tuple(torch.empty(shape, dtype=torch.uint8, device=w.device) for shape in shapes)
+
+    return NVFP4TrainingMatrix(tuple(w.shape), scale, forward, transpose_storage(left, 0),
+                               transpose_storage(k - left, 1))
+
 
 def prepare_training_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_local=None):
     """Quantize W and WT from one BF16 read per projection and optimizer version."""
@@ -224,30 +263,16 @@ def prepare_training_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_loca
         stream = torch.cuda.current_stream().cuda_stream
         for index, (w, scale) in enumerate(zip((w1, w2), weight_scales)):
             e, n, k = w.shape
-            data, sf = _matrix_storage(w, die_local)
+            matrix = _training_storage(w, scale, die_local)
+            data, sf = matrix.forward
             low, high = data.halves if die_local else (data, None)
-            # Each dGrad cluster computes 256 adjacent output channels.
-            left = min(k, (k + 511) // 512 * 256) if die_local else k
-
-            def transpose_storage(width, domain):
-                if not width:
-                    return (None, None)
-                shapes = [(e * width, n // div) for div in (2, 16)]
-                if die_local:
-                    return tuple(
-                        locality.empty(shape, torch.uint8, w.device.index, domain) for shape in shapes
-                    )
-                return tuple(torch.empty(shape, dtype=torch.uint8, device=w.device) for shape in shapes)
-
-            transposed = transpose_storage(left, 0)
-            transposed_high = transpose_storage(k - left, 1)
             ext.quantize_weight(
                 w.data_ptr(),
                 low.data_ptr(),
                 high.data_ptr() if high is not None else 0,
                 sf.data_ptr(),
-                *(t.data_ptr() if t is not None else 0 for t in (*transposed, *transposed_high)),
-                left,
+                *(t.data_ptr() if t is not None else 0 for t in (*matrix.transposed, *matrix.transposed_high)),
+                matrix.transposed[0].shape[0] // e,
                 e,
                 n,
                 k,
@@ -255,7 +280,7 @@ def prepare_training_weights(w1, w2, *, weight_scales=(1 / 64, 1 / 64), die_loca
                 index == 0,
                 stream,
             )
-            result.append(NVFP4TrainingMatrix(tuple(w.shape), scale, (data, sf), transposed, transposed_high))
+            result.append(matrix)
     return tuple(result)
 
 
