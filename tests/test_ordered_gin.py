@@ -125,10 +125,13 @@ class Rail:
             return
         assert self.wave == self.stop
         for i, n in enumerate(sizes.tolist()):
-            assert 0 <= n <= stride
-            if self.node != i and n:
-                self.peers[i].rail.data[dst + self.node * stride:][:n].copy_(self.data[src + i * stride:][:n])
+            self.transfer(i, src, dst, stride, n)
         raise Pause
+
+    def transfer(self, peer, src, dst, stride, n):
+        assert 0 <= n <= stride
+        if self.node != peer and n:
+            self.peers[peer].rail.data[dst + self.node * stride:][:n].copy_(self.data[src + peer * stride:][:n])
 
     def return_packet(self, stride, sizes):
         rt = self.peers[self.node]
@@ -197,6 +200,147 @@ def exercise(nodes, fp8):
             else:
                 assert stop == 3
                 torch.testing.assert_close(out, expected.bfloat16()[:, None].expand_as(out), rtol=0, atol=0)
+
+    exercise_backward(peers, fp8, ids, keys, groups, values, expected, local, h)
+
+
+def exercise_backward(peers, fp8, ids, keys, groups, values, expected, local, h):
+    from weftmoe.blackwell_ordered import finish_ordered_gradients, ordered_output
+    from weftmoe.blackwell_relay import relay_exchange
+
+    nodes = len(peers)
+    cap, k = values.shape
+    bcap = 0 if fp8 else nodes * cap
+    # Repurpose the rail, leaving stale slots and all padding poisoned.
+    # A saved dX must use the tape permutation, not the next forward's IDs.
+    stride = (cap * k * (2 * h + 4) + 127) // 128 * 128
+    source = torch.arange(nodes).repeat_interleave(cap)
+    scale = (2 ** source).view(-1, 1)
+    dx_ref = expected.repeat(nodes) * scale.flatten()
+    dg_ref = 1.0 + torch.arange(ids.numel()).view_as(ids).float() / 512
+    dg_ref[ids < 0] = 0
+    dg_physical = dg_ref if fp8 else dg_ref.gather(1, keys % k)
+    for node, rt in enumerate(peers):
+        rt.rail = Rail(node, peers, stride)
+        rt.rail.data.fill_(255)
+        rt.send_offset, rt.recv_offset = nodes * stride, 2 * nodes * stride
+        rt.mail.mul_((scale.repeat_interleave(k, 0) if fp8 else scale.repeat(k, 1)).bfloat16())
+        rt.gates = torch.where(groups == node, dg_physical, torch.nan).flatten()
+        rt.dx = torch.full((cap, h), torch.nan, dtype=torch.bfloat16)
+        rt.dg = torch.full((cap, k), torch.nan)
+        rt.keys = keys.chunk(nodes)[node]
+        if fp8:
+            rt.saved_ids = rt.buffer.view(torch.int32).view(-1, k).clone()
+            rt.buffer.fill_(255)
+        else:
+            rt.buffer.topk_weights = rt.gates
+            rt.buffer.num_max_tokens_per_rank = bcap
+            rt.cap, rt.experts, rt.mailbox = cap, nodes * local, rt.mail
+
+    logical = keys // (k * local)
+    terms = values.repeat(nodes, 1) * scale.float()
+    if nodes == 4:
+        pack_relay(peers, logical, terms, groups, cap, h, stride)
+        waves = 1  # The fused kernel has already sent dX and dGate.
+    elif fp8:
+        waves = 2  # Both exchanges occur in ordered_output.
+    else:
+        pack_ordered(peers, logical, terms, cap, h)
+        waves = 0  # The fused kernel sends both packets.
+    for stop in range(1, waves + 2):
+        for node, rt in enumerate(peers):
+            rt.rail.stop, rt.rail.wave = stop, 0
+            try:
+                if nodes == 4:
+                    relay_exchange(rt, rt.layout, rt.mail, rt.keys, rt.dx, cap, bcap, k, local, stride,
+                                   grad=(rt.gates, rt.prefix, rt.incoming, rt.dg))
+                elif fp8:
+                    ordered_output(rt, rt.mail, rt.keys, rt.prefix, rt.incoming, cap=cap, bcap=0, rows=cap,
+                                   hidden=h, top_k=k, experts=local, gradient=(rt.saved_ids, rt.gates, rt.dx, rt.dg))
+                else:
+                    finish_ordered_gradients(rt, rt.keys, rt.incoming, rt.split, rt.dx, rt.dg)
+            except Pause:
+                assert stop <= waves
+            else:
+                assert stop == waves + 1
+                ref = dx_ref.chunk(nodes)[node][:, None].expand_as(rt.dx).bfloat16()
+                assert torch.equal(rt.dx.view(torch.int16), ref.view(torch.int16))
+                assert torch.equal(rt.dg.view(torch.int32), dg_ref.chunk(nodes)[node].view(torch.int32))
+
+
+def fp32_sum(terms):
+    # cumsum can use a wider accumulator on the host. Round at each add.
+    result = torch.zeros(terms.shape[:-1], dtype=torch.float32)
+    for term in terms.unbind(-1):
+        result.add_(term)
+    return result
+
+
+def pack_relay(peers, owners, terms, physical, cap, h, stride):
+    """Model return_gradients independently of the relay's End and Base arrays."""
+    k = owners.shape[1]
+    packet = stride - cap * h * 2
+    kinds = set()
+    for rt in peers:
+        dest = rt.layout[1]
+        for peer in peers:
+            if peer is rt:
+                continue
+            # dX follows the reducer. dGate goes straight to the token source.
+            blocks = []
+            for n in (dest == peer.node).nonzero().flatten().tolist():
+                x = terms[n, owners[n] == rt.node]
+                if not len(x):
+                    continue
+                if owners[n, 0] == rt.node and len(x) > 2:
+                    x = fp32_sum(x).reshape(1).to(torch.bfloat16 if len(x) == k else torch.float32)
+                    kinds.add("complete" if x.dtype == torch.bfloat16 else "prefix")
+                else:
+                    x = x.bfloat16()
+                    kinds.add("slots")
+                blocks.append(x[:, None].expand(-1, h).contiguous().view(torch.uint8).flatten())
+            rows = slice(peer.node * cap, (peer.node + 1) * cap)
+            dg = rt.gates.view(-1, k)[rows][physical[rows] == rt.node]
+            blocks.append(dg.view(torch.uint8))
+            wire = torch.cat(blocks)
+            offset = rt.send_offset + peer.node * packet
+            rt.rail.data[offset:][:len(wire)].copy_(wire)
+            rt.rail.transfer(peer.node, rt.send_offset, rt.recv_offset, packet, len(wire))
+    assert kinds == {"complete", "prefix", "slots"}
+
+
+def pack_ordered(peers, owners, terms, cap, h):
+    """Model return_ordered_gradients with an aligned gate header and two disjoint tails."""
+    from weftmoe.blackwell_ordered import prefix_layout
+
+    k = owners.shape[1]
+    slot, header = cap * h * 2, (cap * k * 4 + 127) // 128 * 128
+    assert header > cap * k * 4
+    layout = prefix_layout(peers[0].incoming[1], cap, cap, k)
+    dense = layout[0].diff(prepend=torch.zeros(1, dtype=torch.int32)).bool()
+    split = cap - int(dense.sum()) // 2
+    assert 0 < split < cap and not dense.all()
+    prefix = fp32_sum(terms.masked_fill(owners != 0, 0))
+    for rt in peers:
+        rt.split = layout
+        sender = peers[1 - rt.node]
+        stride = slot * (k - 1)
+        start = sender.send_offset + 2 * slot + rt.node * stride
+        packet = sender.rail.data[start:]
+        gates = sender.gates.view(2, cap * k)[rt.node].nan_to_num()
+        packet[:cap * k * 4].view(torch.float32).copy_(gates)
+        if sender.node == 0:
+            body = torch.cat((prefix[cap:cap + split], prefix[:cap][dense]))
+            tail = prefix[cap + split:]
+        else:
+            body = terms[:cap][(owners[:cap] == 1) & ~dense[:, None]].bfloat16()
+            tail = fp32_sum(terms[:cap][dense]).bfloat16()
+        for offset, span, skip, rows in ((2 * slot, stride, header, body), (0, slot, 0, tail)):
+            n = rows.numel() * rows.element_size() * h
+            tx = sender.send_offset + offset
+            dst = tx + rt.node * span + skip
+            sender.rail.data[dst:][:n].view(rows.dtype).view(-1, h).copy_(rows[:, None])
+            sender.rail.transfer(rt.node, tx, rt.recv_offset + offset, span, skip + n)
 
 
 if __name__ == "__main__":
