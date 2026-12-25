@@ -44,18 +44,46 @@ def extension():
     major, minor = torch.cuda.get_device_capability()
     _, cuda, _, version = _toolchain()
     digest = hashlib.sha256(version.encode())
+    root = source_root() / "src/cuda/blackwell"
+    for header in (root / "gin_rows.cuh", root / "fused/comm/gin.cuh"):
+        digest.update(header.read_bytes())
     for header in sorted(include.rglob("*.h")):
         digest.update(header.read_bytes())
     info = lib.stat()
     digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
     return load_extension(
         name=f"weftmoe_gin_{major}{minor}_{digest.hexdigest()[:24]}",
-        sources=[str(source_root() / "src/cuda/blackwell/gin.cu")],
+        sources=[str(root / "gin.cu")],
         extra_include_paths=[str(include)],
         extra_cuda_cflags=["-std=c++17", f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}"],
         extra_ldflags=[str(lib), f"-L{cuda}/lib64/stubs", "-lcuda"],
         verbose=False,
     )
+
+
+def match_pipeline_rows(buffer, cap, x, ab, gates, origins, ends):
+    """Restore direct GIN's window order before column-oriented quantization."""
+    rows, experts, h = len(origins), len(ends), buffer.hidden
+    saved = x, ab, gates, origins, ends
+    if (not x.is_cuda or any(t.device != x.device or not t.is_contiguous() or t.data_ptr() % 16 for t in saved)
+            or x.dtype != torch.uint8 or x.shape != (rows, h // 16 * 9)
+            or ab.dtype != torch.bfloat16 or ab.ndim != 2 or ab.size(0) != rows or ab.size(1) % 256
+            or gates.dtype != torch.float32 or gates.shape != (rows,)
+            or origins.dtype != torch.int32 or origins.ndim != 1 or ends.dtype != torch.int32 or ends.ndim != 1):
+        raise ValueError("Invalid NVFP4 training panels")
+    # Splitting a padded expert into two padded halves adds at most one
+    # 128-row tile, including empty experts. Only ends determine active rows.
+    capacity = rows + 128 * experts
+    result = tuple(t.new_empty((capacity, *t.shape[1:])) for t in saved[:-1]) + (torch.empty_like(ends),)
+    # Local positions, 16 counts per warp and per expert, two window starts
+    # per expert, then a source row for each output row.
+    words = rows + 16 * (rows // 32 + experts) + 2 * experts + capacity
+    scratch = origins.new_empty(words)
+    with torch.cuda.device(x.device):
+        extension().pipeline_rows(tuple(t.data_ptr() for t in saved), tuple(t.data_ptr() for t in result),
+                                  scratch.data_ptr(), words, rows, experts, cap, buffer.num_max_tokens_per_rank,
+                                  buffer.num_topk, h, ab.size(1) // 2, torch.cuda.current_stream().cuda_stream)
+    return result
 
 
 def dy_exact_stride(capacity, hidden):

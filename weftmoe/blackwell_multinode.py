@@ -406,7 +406,14 @@ class MultiNodeRuntime(NodeTransport, BlackwellRuntime):
                 tensor.record_stream(self.stream)
             output.record_stream(caller)
             if save:
-                tape = Tape(output, (keys, w1, w2, *buffers[-4:], ends, prefix, remote_prefix))
+                panels = (*buffers[-4:], ends)
+                if self.nvfp4 and (self.ordered_return or self.relay):
+                    from .blackwell_gin import match_pipeline_rows
+
+                    # Retain only the final order. The source panels can be
+                    # reused before backward allocates its intermediates.
+                    panels = match_pipeline_rows(b, cap, *panels)
+                tape = Tape(output, (keys, w1, w2, *panels, prefix, remote_prefix))
                 tape.relay_layout = layout
                 self.tapes.add(tape)
         caller.wait_stream(self.stream)

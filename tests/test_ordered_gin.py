@@ -27,6 +27,19 @@ def test_policy():
             validate("ordered", (10, 3), "nvfp4", False, *args[1:])
 
 
+@pytest.mark.parametrize("policy", ["ordered", "balanced"])
+@pytest.mark.parametrize("nodes,hidden,minimum", [(2, 2048, 8192), (2, 4096, 4096), (4, 2048, 4096)])
+def test_nvfp4_policy_capacity(policy, nodes, hidden, minimum):
+    from weftmoe.runtime import _validate_gin_policy as validate
+
+    args = (policy, (10, 3), "nvfp4", True, nodes, nodes * 8, hidden, 512, nodes * 64, 8)
+    for capacity in (minimum - 1, 32769):
+        with pytest.raises(ValueError, match="capacity"):
+            validate(*args, capacity)
+    for capacity in (minimum, minimum + 1, 32768):
+        validate(*args, capacity)
+
+
 def test_policy_handshake(monkeypatch):
     pytest.importorskip("triton")
     from unittest.mock import Mock

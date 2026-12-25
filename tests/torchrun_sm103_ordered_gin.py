@@ -97,14 +97,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--precision", choices=["nvfp4", "fp8"], default="nvfp4")
     parser.add_argument("--policy", choices=["ordered", "balanced"], default="ordered")
-    parser.add_argument("--capacity", type=int, choices=[8192, 20480, 32768], default=8192)
+    parser.add_argument("--capacity", type=int, choices=[4096, 4097, 8192, 8193, 20480, 32768], default=8192)
+    parser.add_argument("--cross-split", action="store_true",
+                        help="Cross the default NVFP4 pipeline split with a short second window on every rank")
     args = parser.parse_args()
+    if args.cross_split and args.precision != "nvfp4":
+        parser.error("--cross-split requires --precision nvfp4")
     device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
     torch.cuda.set_device(device)
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=15))
     rank, world = dist.get_rank(), dist.get_world_size()
     assert world in (16, 32) and rank % 8 == device.index
     nodes = world // 8
+    if nodes == 2 and args.capacity < 8192:
+        parser.error("This two-node test needs --capacity >= 8192 for hidden size 2048")
     group = dist.new_group(list(range(rank // 8 * 8, rank // 8 * 8 + 8)), use_local_synchronization=True)
     h, i, top_k, local = 2048, 512, 8, 8
     config = dict(experts=local * world, hidden=h, intermediate=i, top_k=top_k, precision=args.precision,
@@ -117,12 +123,23 @@ def main():
     shared = (sample(2 * i, h).requires_grad_(), sample(h, i).requires_grad_())
     torch.manual_seed(17 + rank)
     initial = sample(local, 2 * i, h), sample(local, h, i)
-    # Every rank executes three decode calls. Skew the first routes to
-    # exercise local swaps and leave the rest spread across the rail.
-    rows = 320 - rank
+    # Every rank issues the same number of 128-row decode calls.
+    split = (args.capacity + 1) // 2
+    rows = (split + 64 if args.cross_split else 320) - rank
     x = sample(rows, h).requires_grad_()
-    ids = torch.rand(rows, local * world, device=device).topk(top_k).indices.int()
-    ids[:200] = torch.arange(top_k, device=device) + (rank // 8) * (local * world // nodes)
+    active = local - 1 if args.cross_split else local
+    ids = torch.rand(rows, active * world, device=device).topk(top_k).indices.int()
+    hot = torch.arange(top_k, device=device) + (rank // 8) * (local * world // nodes)
+    if args.cross_split:
+        # Reserve the last expert per rank. On each node one gets 8*201
+        # and 8*17 hits (both 8 mod 16), two see only one window each,
+        # and the others stay idle. Exercise dropped slots in both windows.
+        ids += ids // active
+        ids[split - 1:split + 17] = hot
+        ids[split - 1, 0] = -1
+        ids[split - 1, 1] = hot[-1] + local
+        ids[split, 1] = hot[-1] + 2 * local
+    ids[:200] = hot  # Skew local loads to trigger whole-expert swaps.
     ids[-1, -2:] = -1
     gates = torch.rand(rows, top_k, device=device, requires_grad=True)
     dy = sample(rows, h)
