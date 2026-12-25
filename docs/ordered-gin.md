@@ -55,6 +55,32 @@ For the **same full batch**, compare outputs, gradients, updated weights and dec
 * Ordered FP8 packs one biased exponent per power-of-two row scale. Direct-slot fallback keeps full scales. A large rail window uses separate registrations of at most 2 GiB each and one contiguous CUDA VMM alias. Each stripe splits at both source and destination boundaries. Every put contributes a positive increment to the data signal. The increments sum to a fixed target derived from the common stride, including for empty stripes. A receiver waits for the full target even when the final fragment arrives first. Credit and data signals use distinct indices. This requires NCCL device GIN, cuMem-backed allocations and CUDA VMM support.
 * All NVFP4 paths share the rounding fix. The forward and rematerialized SwiGLU now use the same FP32 reciprocal and multiply. Float activation blocks use exact division during encoding, including power-of-two layer scales. Values at quantization boundaries can differ from older builds. Compare training and decode from the same revision.
 
+## Admission and rollback
+
+Eligible groups have one schedule. Turning off die affinity keeps ordered returns with static placement. The private test override is only for comparison. There is no live switch to direct returns.
+
+Before rollout, stage matching application code, Python packages, native extensions and separate JIT caches for both revisions. Check the build ID on every rank. The configuration and NCCL rail handshakes do not verify binary identity or reserve memory. Test each build with the full group under representative routing skew, shared work and maximum intended tape concurrency. Check per-rank device memory including non-allocator use, step P95 and outliers. Reject the rollout for the whole group if any rank lacks headroom. The previous build can use more memory.
+
+### Per-rank sizing
+
+Let `C = max_tokens`, `H = hidden`, `I = intermediate`, `K = top_k`, `E = local experts`, `N = nodes` and `A(x)` round bytes up to 128. The ordered training rail reserves `N * (max(P, D) + 2 * G)` logical bytes, with `G = A(C * K * (2 * H + 4))`.
+
+| Precision | Dispatch stride P | Maximum dY stride D |
+| --- | --- | --- |
+| FP8 | `A(16 + C * (H + H/32 + 8*K))` | `C * (H + H/32)` |
+| NVFP4 | `A(16 + C * (9*H/16 + 8*K))` | Two nodes use `2*C*H`. Four use `A(16 + 260*C*H/128)`. |
+
+For NVFP4, budget the reordered panels above while the originals are still live. Use the allocated source row count `R` on the busiest rank, including padding. For `U = R + 128*E`, add `4*E` bytes for ends and `4 * (R + 16*(R/32 + E) + 2*E + U)` temporary index bytes. With exchange, allow `1.125 * 3*E*H*I` bytes per live image and room for one reusable spare. The mailbox needs another `24*H*I + 32*E` bytes only when the dY buffer cannot hold it.
+
+For example, four nodes with NVFP4, `C=32768, H=4096, I=1280, K=8, E=16` reserve 17.02 GiB of logical rail space per rank. The all-literal dY allowance accounts for 16 MiB plus 512 bytes above raw BF16 across the four slices. Each expert image costs 270 MiB. These components have different lifetimes. Allow separately for allocation granularity, workspaces, model state and fragmentation.
+
+### Reverting the whole group
+
+1. For a healthy group, stop admitting batches. Finish all outstanding backward passes and collectives, release all tapes, and call `runtime.close()` collectively at the same step boundary in the same order on all ranks. The example above assumes every rank can participate.
+2. Stop all affected processes. If a rank failed or a collective stalled, use the job supervisor to stop the whole group instead of relying on collective close. Recovery may require replay or lose work since the last consistent application state.
+3. Restart **every rank** with the matching caller and build from `69984f9038e1ea86e88905e558a89e558181752b`. Omit `gin_policy` from `TensorRuntime(...)`. That revision defaults to `"default"`, selecting direct FP8 and two-window NVFP4 for the shapes above. It rejects `"direct"`. Remove any old `"ordered"` or `"balanced"` request. Retain the FP8 opt-in when using FP8.
+4. Recreate process groups and runtimes. Restore weights, optimizer state and the data cursor from the same consistent step. Reuse the calibrated scales and republish packed weights. Discard prior tapes and captured graphs. Check a known batch through backward, update and decode, then recheck memory and latency before resuming.
+
 ## Validation
 
 Run the host checks from the checkout with PyTorch, pytest, a C++17 compiler and Python development headers. The CPU tests use the pybind11 and BF16 headers shipped with PyTorch. No CUDA toolkit, GPU or GIN library is required. Install the usual Triton package to import the runtime for the full in-memory replay.
