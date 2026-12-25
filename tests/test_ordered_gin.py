@@ -10,6 +10,64 @@ import pytest
 import torch
 
 
+def test_policy():
+    from weftmoe.runtime import _validate_gin_policy as validate
+
+    validate("default", (9, 0), "bf16", False, 1, 1, 512, 128, 4, 1, 0)
+    for nodes in (2, 4):
+        args = (True, nodes, 8 * nodes, 4096, 1280, 512, 8, 32768)
+        validate("ordered", (10, 3), "fp8", *args)
+        validate("balanced", (10, 3), "nvfp4", *args)
+        with pytest.raises(ValueError):
+            validate("balanced", (10, 3), "fp8", *args)
+        with pytest.raises(ValueError):
+            validate("ordered", (10, 3), "nvfp4", *args[:-2], 16, 32768)
+        with pytest.raises(ValueError):
+            validate("ordered", (10, 3), "nvfp4", False, *args[1:])
+
+
+def test_policy_handshake(monkeypatch):
+    pytest.importorskip("triton")
+    from unittest.mock import Mock
+
+    from weftmoe import blackwell_cutlass, blackwell_locality, blackwell_multinode
+    from weftmoe.runtime import TensorRuntime
+
+    backend = Mock(return_value=SimpleNamespace())
+    monkeypatch.setattr(blackwell_multinode, "NVFP4MultiNodeRuntime", backend)
+    monkeypatch.setattr(blackwell_locality, "status", lambda: (True, None))
+    monkeypatch.setattr(blackwell_locality, "disable_for_peer", Mock())
+    monkeypatch.setattr(blackwell_cutlass, "native", Mock())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "test")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 16)
+    mismatch = True
+
+    def gather(peers, request, group):
+        if isinstance(request, str):
+            peers[:] = ["a"] * 8 + ["b"] * 8
+        else:
+            peers[:] = [request] * 16
+            config, error, _ = request
+            remote = dict(config, gin_policy="default") if mismatch else config
+            peers[-1] = remote, error, "no affinity"
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    args = dict(group=object(), stream=SimpleNamespace(device="cuda"), training=True, precision="nvfp4",
+                experts=128, top_k=8, hidden=2048, intermediate=512, max_tokens=8192, max_rows=8192 * 16 * 8,
+                gin_policy="balanced", nvfp4_scales=(1.,) * 6)
+    with pytest.raises(ValueError, match="incompatible"):
+        TensorRuntime(**args)
+    backend.assert_not_called()
+    mismatch = False
+    rt = TensorRuntime(**args)
+    assert rt.gin_policy == "ordered" and rt.local_exchange is None
+    assert backend.call_args.kwargs["ordered"]
+
+
 def test_sparse_dy_map():
     pytest.importorskip("triton")
     from weftmoe.blackwell_multinode import route_prefix, sparse_dy_map

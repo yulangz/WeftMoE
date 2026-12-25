@@ -356,6 +356,14 @@ class MultiNodeRuntime(NodeTransport, BlackwellRuntime):
                 self.nvfp4,
             )
             ids = b.topk_idx[: cap * nodes].view(nodes, cap * k)
+            if getattr(self, 'worker_map', None) is not None:
+                from .blackwell_gin_balance import remap
+
+                if self.worker_ready is not None:
+                    torch.cuda.current_stream().wait_event(self.worker_ready)
+                    self.worker_map.record_stream(torch.cuda.current_stream())
+
+                ids.copy_(remap(ids, self.worker_map))
             prefix = route_prefix(ids >= 0)
             owners = keys // (bk * (self.experts // nodes))
             remote_prefix = route_prefix(owners[None, :] == self.owner_ids)

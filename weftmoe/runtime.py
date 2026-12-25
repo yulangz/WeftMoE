@@ -60,8 +60,8 @@ def _validate_gin_policy(policy, capability, precision, training, nodes, world,
                          hidden, intermediate, experts, top_k, capacity):
     if policy == "default":
         return
-    if policy != "ordered":
-        raise ValueError("gin_policy must be default or ordered")
+    if policy not in ("ordered", "balanced"):
+        raise ValueError("gin_policy must be default, ordered or balanced")
     if (capability != (10, 3) or not training or precision not in ("fp8", "nvfp4")
             or nodes not in (2, 4) or world != 8 * nodes):
         raise ValueError("Ordered GIN requires SM103 FP8 or NVFP4 training on two or four eight-rank nodes")
@@ -70,6 +70,9 @@ def _validate_gin_policy(policy, capability, precision, training, nodes, world,
     if (top_k not in (8, 10) or hidden not in (2048, 3072, 4096)
             or not 4096 <= capacity <= 32768 or (nodes == 2 and capacity * hidden < 2**24)):
         raise ValueError("Unsupported ordered GIN shape or capacity")
+    if policy == "balanced" and (precision != "nvfp4" or experts // world not in (8, 16, 32, 64)
+                                 or experts // world * hidden * intermediate * 6 >= 2**31):
+        raise ValueError("Balanced GIN requires 8/16/32/64 NVFP4 experts per rank and a bounded dW mailbox")
 
 
 class TensorRuntime:
@@ -102,6 +105,7 @@ class TensorRuntime:
         if group is None:
             raise ValueError("Pass the explicit expert process group")
         self.group = group
+        self.local_exchange = None
         self.rank = dist.get_rank(group)
         self.world = dist.get_world_size(group)
         hosts = [None] * self.world
@@ -196,7 +200,8 @@ class TensorRuntime:
                 locality.disable_for_peer(torch.cuda.current_device(), unavailable, requests[unavailable[0]][2])
                 die_affinity = False
         self.die_affinity = die_affinity
-        self.gin_policy = gin_policy
+        # A peer without die-local placement disables the exchange on every rank.
+        self.gin_policy = "ordered" if gin_policy == "balanced" and not die_affinity else gin_policy
         self.die_local_bf16 = die_affinity and self.precision == "bf16"
         if decode_plan is not None:
             raise ValueError("decode_plan is unsupported on this device")
@@ -257,6 +262,10 @@ class TensorRuntime:
                 from .blackwell_multinode import MultiNodeRuntime, NVFP4MultiNodeRuntime
                 backend = NVFP4MultiNodeRuntime if nvfp4 else MultiNodeRuntime
                 self.native = backend(*args, nodes=self.nodes, ordered=ordered)
+                if self.gin_policy == "balanced":
+                    from .blackwell_gin_balance import LocalExchange
+
+                    self.local_exchange = LocalExchange(self)
             self.compilation = None
             if nvfp4:
                 self.native.scales = self.nvfp4_scales
@@ -422,6 +431,10 @@ class TensorRuntime:
                 raise ValueError(f"Expected contiguous CUDA {dtype} on {x.device}")
 
     def forward(self, x, routes, gates, w1, w2):
+        if self.local_exchange is not None:
+            tape = self.forward_async(x, routes, gates, w1, w2)
+            self.stream.synchronize()
+            return tape
         self._check(x, routes, gates, w1, w2)
         return self.native.forward(x, routes, gates, w1, w2)
 
@@ -521,6 +534,10 @@ class TensorRuntime:
 
     def backward(self, tape, dy):
         """Consume BF16 dY. Hopper FP8 also accepts a rowwise FP8Tensor."""
+        if self.local_exchange is not None:
+            result = self.backward_async(tape, dy)
+            self.stream.synchronize()
+            return result
         return self.native.backward(tape, self._backward_input(dy))
 
     def forward_async(self, x, routes, gates, w1, w2, *, retain_backward_state=True, shared=None, _placement=None):
@@ -534,6 +551,11 @@ class TensorRuntime:
             return self.native.forward_async(
                 x, routes, gates, w1, w2, retain_backward_state, shared=shared, placement=_placement
             )
+        if self.local_exchange is not None:
+            return self.local_exchange.forward(
+                routes, (w1, w2),
+                lambda image: self.native.forward_async(x, routes, gates, *image, retain_backward_state),
+                retain_backward_state=retain_backward_state)
         return self.native.forward_async(
             x, routes, gates, w1, w2, retain_backward_state
         )
@@ -553,7 +575,8 @@ class TensorRuntime:
                                               main_grads=main_grads, overwrite=overwrite)
         if overwrite:
             raise ValueError("overwrite requires main_grads")
-        return self.native.backward_async(tape, self._backward_input(dy))
+        result = self.native.backward_async(tape, self._backward_input(dy))
+        return self.local_exchange.finish(tape, result) if self.local_exchange is not None else result
 
     def drain(self):
         """Finish the pending training call before inspecting or releasing leases."""
@@ -655,6 +678,7 @@ class TensorRuntime:
             raise RuntimeError("Live backward tapes prevent closing the runtime")
         dist.barrier(group=self.group)
         self.native.retire_peer_mappings()
+        self.local_exchange = None
         # No exporter may free its storage while another rank still has an
         # IPC import. This boundary also covers inference graph workspaces.
         dist.barrier(group=self.group)
