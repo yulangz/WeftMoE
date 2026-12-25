@@ -9,14 +9,20 @@ struct GinConnection {
     ncclDevComm_t comm;
     const ncclWindow_t *windows;
     int contexts;
+    bool drain;
 };
 
 template <class Size>
 __device__ inline void exchange_stripe(ncclDevComm_t comm, const ncclWindow_t *windows, size_t source, size_t dest,
-                                       size_t stride, Size size, bool broadcast, int stripes, int stripe) {
+                                       size_t stride, Size size, bool broadcast, int stripes, int stripe,
+                                       bool drain = false, int hop = 0) {
     ncclGin gin(comm, stripe);
     const ncclTeam_t team = ncclTeamRail(comm);
-    for (int step = 1; step < team.nRanks; ++step) {
+    // In staged mode the same warp/context advances one peer at a time.
+    // Keep all source slices live through the last hop.
+    assert(hop == 0 || (team.nRanks == 4 && hop >= 1 && hop <= 3));
+    const int last = hop ? hop : team.nRanks - 1;
+    for (int step = hop ? hop : 1; step <= last; ++step) {
         const int to = (team.rank + step) % team.nRanks;
         const int from = (team.rank + team.nRanks - step) % team.nRanks;
         // A receiver returns credit only after its preceding stream work has
@@ -49,7 +55,8 @@ __device__ inline void exchange_stripe(ncclDevComm_t comm, const ncclWindow_t *w
         }
         gin.increaseSignalShadow(2 * from + 1, 1);
         gin.waitSignalMeetShadow(ncclCoopThread{}, 2 * from + 1);
+        if (drain || step == team.nRanks - 1)
+            gin.flush(ncclCoopThread{});
     }
-    gin.flush(ncclCoopThread{});
 }
 } // namespace weftmoe::sm100

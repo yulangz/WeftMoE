@@ -972,7 +972,11 @@ __global__ __launch_bounds__(512, 1) void routed_block_fp8(Args a, Sizes z,
 #ifdef WEFT_USE_GIN
         else if constexpr (Back) {
             BackwardComm<World, SMs> comm(io, z.directory);
+#ifdef WEFT_GIN_FUSED_RETURN
+            return_gradients<H, false, 4096>(rail, comm, shared.dispatch_rows, shared.pack_barriers);
+#else
             return_gradients<H, false>(rail, comm);
+#endif
         }
 #endif
     };

@@ -3,6 +3,9 @@
 #include "fused/layout/backward_rail.h"
 #ifdef WEFT_USE_GIN
 #include "fused/comm/backward_rail.cuh"
+#ifdef WEFT_GIN_DY_EXACT
+#include "fused/comm/exact_dy.cuh"
+#endif
 #endif
 #include "fused/comm/barrier.cuh"
 
@@ -59,7 +62,9 @@ template <int Ranks, int SMs> struct BackwardComm {
     // Do not quantize dY on the source rank. dGrad and dW2 require independent
     // row and column scales computed from the same original BF16 values.
     template <int H> CUTLASS_DEVICE void dispatch_dy(const BackwardRail &rail) {
-#ifdef WEFT_USE_GIN
+#ifdef WEFT_GIN_DY_EXACT
+        exact_dy::dispatch<H, SMs>(rail, *this);
+#elif defined(WEFT_USE_GIN)
         dispatch_gradient<SMs>(rail, H * sizeof(BackwardIO::BF), *this, [&](const BackwardWindow &w, uint8_t *dst, int offset) {
             copy_dy<H>(reinterpret_cast<uint4 *>(dst), w.rows, offset);
         });

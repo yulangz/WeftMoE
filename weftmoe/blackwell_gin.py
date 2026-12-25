@@ -5,6 +5,7 @@ import hashlib
 import weakref
 from functools import cache
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -57,8 +58,51 @@ def extension():
     )
 
 
+def dy_exact_stride(capacity, hidden):
+    """Maximum DYX1 packet, including every possible raw block and descriptor."""
+    blocks = capacity * (hidden // 128)
+    if hidden % 128 or min(capacity, hidden) <= 0 or blocks > 0x7fffffff:
+        raise ValueError("Invalid shape for exact BF16 dY transport")
+    return (16 + blocks * 260 + 127) // 128 * 128
+
+
+class BackwardWindow(NamedTuple):
+    """One 64-bit word per field, in fused/layout/backward_rail.h order."""
+
+    connection: int
+    buffer: int
+    stage: int
+    mail: int
+    gates: int
+    keys: int
+    prefix: int
+    incoming: int
+    send: int
+    recv: int
+    stride: int
+    cap: int
+    rows: int
+    node: int
+    nodes: int
+    experts: int
+    saved_x: int
+    saved_ab: int
+    saved_gates: int
+    saved_origins: int
+    ends: int
+    saved_rows: int
+    dest: int
+    end: int
+    base: int
+    perm: int
+    desc: int
+    live: int
+    live_stride: int
+    ordered: int
+
+
 class RailWindow:
-    def __init__(self, group, size, nodes, stripes=16):
+    def __init__(self, group, size, nodes, stripes=16, *, drain=0):
         device = torch.cuda.current_device()
         backend = group._get_backend(torch.device("cuda", device))
         self.group = group
@@ -71,14 +115,15 @@ class RailWindow:
         except (ImportError, OSError, RuntimeError) as exc:
             status = str(exc)
         statuses = [None] * group.size()
-        dist.all_gather_object(statuses, status, group=group)
-        if status not in (2, 3) or any(peer != status for peer in statuses):
+        config = status, size, nodes, stripes, drain
+        dist.all_gather_object(statuses, config, group=group)
+        if status not in (2, 3) or any(peer != config for peer in statuses):
             raise RuntimeError(
-                f"EP ranks require matching NCCL rail GIN support. Set cuMem, HCA selection "
+                f"EP ranks require matching NCCL rail GIN support and window settings. Set cuMem, HCA selection "
                 f"and NIC merging before creating the communicator. Ranks reported {statuses}"
             )
         self.backend = "GDAKI" if status == 3 else "IB_PROXY"
-        self.handle = module.RailWindow(comm, size, nodes, stripes)
+        self.handle = module.RailWindow(comm, size, nodes, stripes, drain)
         # The handle owns the NCCL VMM allocation until collective close.
         self.__cuda_array_interface__ = dict(
             shape=(size,), strides=None, typestr="|u1", data=(self.handle.address, False), version=3
@@ -136,22 +181,36 @@ class NodeTransport:
         self.nodes, self.node = nodes, group.rank() // lanes
         self.local_group = _local_team(group, lanes, self.node)
 
-    def init_window(self, group, capacity, row_bytes, return_bytes, *, dy_row_bytes=0):
+    def init_window(self, group, capacity, row_bytes, return_bytes, *, dy_row_bytes=0, ordered=False, nvfp4=False):
         self.packet_stride = (16 + capacity * row_bytes + 127) // 128 * 128
         # The rail buffer also stages backward packets, whose row size depends on precision.
-        self.send_offset = self.nodes * max(self.packet_stride, capacity * dy_row_bytes)
+        self.relay = ordered and self.nodes == 4
+        self.dy_exact_stride = dy_exact_stride(capacity, dy_row_bytes // 2) if self.relay and nvfp4 else 0
+        self.dy_active = bool(self.dy_exact_stride and capacity >= 32768)
+        self.send_offset = self.nodes * max(self.packet_stride, capacity * dy_row_bytes, self.dy_exact_stride)
         self.recv_offset = self.send_offset + self.nodes * return_bytes
-        self.rail = RailWindow(group, self.recv_offset + self.nodes * return_bytes, self.nodes)
+        size = self.recv_offset + self.nodes * return_bytes
+        # Drain after every peer in the fused kernel (bit 1). For smaller
+        # packets also drain in the standalone dispatch/return kernel (bit 0).
+        drain = (2 if capacity >= 32768 else 3) if self.relay else 0
+        self.rail = RailWindow(group, size, self.nodes, 8 if ordered else 16, drain=drain)
         self.sizes = torch.empty(self.nodes, dtype=torch.int64, device=self.stream.device)
 
-    def backward_window(self, *, stage, mail, gates, keys, prefix, incoming, stride, cap, rows, experts, saved=()):
+    def backward_window(self, *, stage, mail, gates, keys, prefix, incoming, stride, cap, rows, experts,
+                        saved=(), ordered=None, live=None, live_stride=0, layout=None):
+        pointers = [0] * 5
+        if layout is not None:
+            _, dest, desc, perm, end, base, _, _ = layout
+            pointers = [t.data_ptr() for t in (dest, end, base, perm, desc)]
         # Keep the launch descriptor on the host. The forward tape owns its device operands.
-        return [
+        return BackwardWindow(
             self.rail.handle.connection, self.rail.data.data_ptr(), stage.data_ptr(), mail.data_ptr(), gates.data_ptr(),
-            keys.data_ptr(), prefix.data_ptr(), incoming.data_ptr(), self.send_offset, self.recv_offset,
-            stride, cap, rows, self.node, self.nodes, experts,
+            keys.data_ptr(), prefix.data_ptr() if prefix is not None else 0, incoming.data_ptr(),
+            self.send_offset, self.recv_offset, stride, cap, rows, self.node, self.nodes, experts,
             *([v.data_ptr() for v in saved] + [len(saved[0])] if saved else [0] * 6),
-        ]
+            *pointers, live.data_ptr() if live is not None else 0, live_stride,
+            ordered.data_ptr() if ordered is not None else 0,
+        )
 
     def dispatch_packet(self):
         self.rail.exchange(0, 0, self.packet_stride, self.sizes, broadcast=True)

@@ -40,12 +40,12 @@ static int rail_backend(uintptr_t ptr, int nodes) {
 
 __global__ __launch_bounds__(512) void exchange_slices(ncclDevComm_t comm, const ncclWindow_t* windows,
                                 size_t source, size_t dest, size_t stride,
-                                const int64_t* sizes, bool broadcast, int stripes) {
+                                const int64_t* sizes, bool broadcast, int stripes, bool drain) {
     if (threadIdx.x % 32 != 0) return;
     const int stripe = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (stripe >= stripes) return;
     weftmoe::sm100::exchange_stripe(comm, windows, source, dest, stride,
-                                   [&](int peer) { return sizes[peer]; }, broadcast, stripes, stripe);
+                                   [&](int peer) { return sizes[peer]; }, broadcast, stripes, stripe, drain);
 }
 
 class RailWindow {
@@ -61,11 +61,14 @@ class RailWindow {
     size_t extent;
     int nodes;
     int contexts;
+    bool drain;
     weftmoe::sm100::GinConnection *connection = nullptr;
 
 public:
-    RailWindow(uintptr_t ptr, size_t bytes, int expected_nodes, int stripes)
-        : host(reinterpret_cast<ncclComm_t>(ptr)), extent(bytes), nodes(expected_nodes) {
+    RailWindow(uintptr_t ptr, size_t bytes, int expected_nodes, int stripes, int drain_mask)
+        : host(reinterpret_cast<ncclComm_t>(ptr)), extent(bytes), nodes(expected_nodes), drain(drain_mask & 1) {
+        if (drain_mask && (nodes != 4 || drain_mask < 0 || drain_mask > 3))
+            throw std::invalid_argument("Invalid GIN drain policy");
         ncclDevCommRequirements_t req = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
         req.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
         req.ginContextCount = stripes;
@@ -113,7 +116,7 @@ public:
             }
             runtime(cudaMalloc(&table, count * sizeof(ncclWindow_t)));
             runtime(cudaMemcpy(table, windows.data(), count * sizeof(ncclWindow_t), cudaMemcpyHostToDevice));
-            weftmoe::sm100::GinConnection descriptor{dev, table, contexts};
+            weftmoe::sm100::GinConnection descriptor{dev, table, contexts, (drain_mask & 2) != 0};
             runtime(cudaMalloc(&connection, sizeof(descriptor)));
             runtime(cudaMemcpy(connection, &descriptor, sizeof(descriptor), cudaMemcpyHostToDevice));
         } catch (...) {
@@ -132,7 +135,7 @@ public:
             throw std::out_of_range("GIN window slice exceeds allocation");
         const int warps = compact ? std::min(contexts, 16) : 1;
         exchange_slices<<<(contexts + warps - 1) / warps, warps * 32, 0, reinterpret_cast<cudaStream_t>(raw_stream)>>>(
-            dev, table, src, dst, stride, reinterpret_cast<const int64_t*>(sizes), broadcast, contexts);
+            dev, table, src, dst, stride, reinterpret_cast<const int64_t*>(sizes), broadcast, contexts, drain);
         auto rc = cudaGetLastError();
         if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc));
     }
@@ -156,7 +159,7 @@ public:
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rail_backend", &rail_backend);
     py::class_<RailWindow>(m, "RailWindow")
-        .def(py::init<uintptr_t, size_t, int, int>(), py::call_guard<py::gil_scoped_release>())
+        .def(py::init<uintptr_t, size_t, int, int, int>(), py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("address", &RailWindow::data)
         .def_property_readonly("connection", &RailWindow::device_connection)
         .def_property_readonly("contexts", &RailWindow::stripes)

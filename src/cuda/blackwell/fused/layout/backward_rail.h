@@ -15,6 +15,12 @@ struct BackwardWindow {
     const float *saved_gates;
     const int *saved_origins, *ends;
     int64_t saved_rows;
+    const int *dest, *end, *base;
+    const uint8_t *perm;
+    const int *desc;
+    const int *live;
+    int64_t live_stride;
+    const int *ordered;
 };
 struct BackwardRail {
     BackwardWindow windows[2];

@@ -235,7 +235,7 @@ def training_tiles(sms, world, experts, hidden, intermediate, top_k, die_affinit
 
 @cache
 def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affinity, ring, m, save, gin=False,
-                    k=128, depth=0, decode_capacity=0, groups=1, bounded=False, grad_bytes=0, shared_mode=0):
+                    k=128, depth=0, decode_capacity=0, groups=1, bounded=False, grad_bytes=0, shared_mode=0, fuse_return=False):
     from .blackwell_cutlass import _compile
 
     spec = ",".join(
@@ -246,6 +246,9 @@ def _cluster_kernel(device, sms, h, i, experts, top, world, back, dw_float, affi
         '#include "fused/impls/block_fp8.cuh"\n'
         f"void instantiate() {{ [[maybe_unused]] auto fn = &weftmoe::sm100::block_fp8::routed_block_fp8<{spec}>; }}"
     )
+    if fuse_return:
+        assert gin and back
+        code = "#define WEFT_GIN_FUSED_RETURN 1\n" + code
     if back:
         code += ('\nextern "C" __device__ __constant__ int weft_shared_bytes = '
                  f'sizeof(weftmoe::sm100::block_fp8::Storage<128, true, {k // 128}, {depth}>);')
@@ -322,7 +325,7 @@ class BlockFP8Runtime:
         # NCCL symmetric memory exposes peer pointers but lacks handle.barrier().
         self._ep_fence = (
             torch.zeros(1, dtype=torch.int32, device=device)
-            if training and self.local_return and self.handle is not None and symm.get_backend("cuda") == "NCCL"
+            if training and self.handle is not None and symm.get_backend("cuda") == "NCCL"
             else None
         )
         self.peers = torch.tensor(
@@ -497,6 +500,7 @@ class BlockFP8Runtime:
                 inference and not decode_capacity and m in self.bounded,
                 grad_bytes,
                 shared.kernel_mode if shared is not None else 0,
+                back and bool(windows) and bool(windows[0].desc),
             )
             shared_ptrs = []
             if shared is not None:
@@ -577,7 +581,7 @@ class BlockFP8Runtime:
 
     def forward_fp8(
         self, x, routes, gates, weights, synchronize=True, retain_backward_state=True, weight_grad_fp32=True,
-        *, placement=None, shared=None,
+        *, placement=None, shared=None, staged=False,
     ):
         if len(routes) > self.cap:
             raise ValueError("Submitted more rows than the prepared MoE capacity")
@@ -588,7 +592,8 @@ class BlockFP8Runtime:
             weights._validate_version(training=save)
         else:
             weights.wait(training=save)
-        self.stage(x)
+        if not staged:
+            self.stage(x)
         staged_gates = self.buffer[self.g : self.g + gates.numel() * 4].view(torch.float32).view_as(gates)
         if self.local_return:
             from .blackwell import _stage_routes
@@ -610,7 +615,8 @@ class BlockFP8Runtime:
                     placement,
                 )
         else:
-            staged_gates.copy_(gates)
+            if not staged:
+                staged_gates.copy_(gates)
             staged_routes = routes
         tuning = self.training_tile(len(routes)) if save else TrainingTile()
         m = tuning.m or self.tile_m(len(routes))
