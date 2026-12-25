@@ -59,14 +59,19 @@ def main():
     dist.init_process_group("nccl", device_id=device, timeout=timedelta(minutes=10))
     assert dist.get_world_size() in (16, 32) and dist.get_rank() % 8 == device.index
     segment = 2**31
+    nodes = dist.get_world_size() // 8
+    small = 1 << 22
     tests = [
         (541065472, 4838129920, segment, (1104330752, 1048436736)),
         (541065472, 4838129920, segment + 1048576, (1104869976, 1048948668)),
         (segment - 8796872, 3 * segment - 23068716, 67108864, (43621992, 41943580)),
         (2 * segment - 2457600, 4 * segment - 12304156, 67108864, (56710980, 54123768)),
         (256, 2 * segment - 128, 4096, (0, 3580)),
+        # On either topology the 0 -> 1 transfer crosses its source
+        # registration at byte 384 and destination at 960. Both cuts
+        # fall in the first stripe, so one arrival needs three puts.
+        (segment - small - 384, 3 * segment - (nodes - 2) * small - 960, small, (1048576, 786432)),
     ]
-    nodes = dist.get_world_size() // 8
     extent = 9135194368 + 2 * (nodes - 2) * (segment + 1048576)
     for iteration in range(args.repeat):
         rail = RailWindow(dist.group.WORLD, extent, nodes)
