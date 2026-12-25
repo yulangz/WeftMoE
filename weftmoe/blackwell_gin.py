@@ -41,7 +41,8 @@ def extension():
 
     lib, include = nccl_library()
     major, minor = torch.cuda.get_device_capability()
-    digest = hashlib.sha256(_toolchain()[3].encode())
+    _, cuda, _, version = _toolchain()
+    digest = hashlib.sha256(version.encode())
     for header in sorted(include.rglob("*.h")):
         digest.update(header.read_bytes())
     info = lib.stat()
@@ -51,7 +52,7 @@ def extension():
         sources=[str(source_root() / "src/cuda/blackwell/gin.cu")],
         extra_include_paths=[str(include)],
         extra_cuda_cflags=["-std=c++17", f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}"],
-        extra_ldflags=[str(lib)],
+        extra_ldflags=[str(lib), f"-L{cuda}/lib64/stubs", "-lcuda"],
         verbose=False,
     )
 

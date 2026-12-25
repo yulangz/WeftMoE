@@ -8,7 +8,7 @@ CUTLASS_DEVICE void exchange_window(const BackwardWindow &w, size_t stride, Size
     auto &link = *reinterpret_cast<const GinConnection *>(w.connection);
     int stripe = blockIdx.x * 4 + threadIdx.x / 32;
     if (!(threadIdx.x % 32) && stripe < link.contexts)
-        exchange_stripe(link.comm, link.window, broadcast ? 0 : w.send, broadcast ? 0 : w.recv, stride, size, broadcast,
+        exchange_stripe(link.comm, link.windows, broadcast ? 0 : w.send, broadcast ? 0 : w.recv, stride, size, broadcast,
                         link.contexts, stripe);
 }
 
