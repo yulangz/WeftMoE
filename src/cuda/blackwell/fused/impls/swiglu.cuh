@@ -21,7 +21,7 @@ CUTLASS_DEVICE SwiGLUValues swiglu(__nv_bfloat162 gate, __nv_bfloat162 up, float
     const auto denom = __fadd2_rn({1.f, 1.f}, exp_neg);
     const float2 sigmoid = {FastMath ? math::fast_rcp(denom.x) : 1.f / denom.x,
                             FastMath ? math::fast_rcp(denom.y) : 1.f / denom.y};
-    const float2 silu = FastMath ? __fmul2_rn(a, sigmoid) : make_float2(a.x / denom.x, a.y / denom.y);
+    const float2 silu = __fmul2_rn(a, sigmoid);
     const auto activation = __fmul2_rn(silu, __bfloat1622float2(up));
     return {sigmoid, silu, activation, __fmul2_rn(activation, weight)};
 }

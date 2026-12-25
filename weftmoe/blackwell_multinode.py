@@ -116,7 +116,9 @@ def _unpack(
             tl.store(SF + dest * (H // 16) + g, tl.load(base + H // 2 + g, g < H // 16, 0), g < H // 16)
         else:
             tl.store(
-                X + dest * H + col, tl.load(base.to(tl.pointer_type(tl.bfloat16)) + col, col < H, 0), col < H
+                X + dest.to(tl.int64) * H + col,
+                tl.load(base.to(tl.pointer_type(tl.bfloat16)) + col, col < H, 0),
+                col < H,
             )
     if Ids is not None:
         ids = tl.load((base + payload).to(tl.pointer_type(tl.int32)) + slot, (row < n) & (slot < K), -1)

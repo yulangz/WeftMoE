@@ -190,7 +190,7 @@ def _kernel(device, fp4, cap, h, i, experts, topk, ranks, ring, sf_ring, sms, m,
             sms,
             ranks,
             "__builtin_inff()",
-            "true",
+            "false" if fp4 else "true",
         ]
     )
     args.append(int(save))
@@ -555,7 +555,7 @@ def launch(y, first, second, workspace, *, saved=(), tensor_scales=(1.0, 1.0, 1.
         b.sms,
         m,
         bool(saved),
-        b.fp4 and math.frexp(tensor_scales[1])[0] != 0.5,
+        b.fp4,
         min(wave, active_ring // m) if wave else 0, b.die_affinity,
         decode_capacity, 0 if saved or shared is not None else combine_groups(rows, b.hidden),
         b.layout.bounded and not decode_capacity, active_ring,

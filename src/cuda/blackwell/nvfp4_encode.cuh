@@ -74,6 +74,8 @@ __device__ __forceinline__ int64_t sf_offset(int row, int group, int k) {
 }
 
 template <class Pair> __device__ __forceinline__ Encoded encode_gradient(const Pair (&values)[8], float scale) {
+    if constexpr (std::is_same_v<Pair, float2>)
+        return encode_block<true>(values, scale, 1.f / scale);
     return (__float_as_uint(scale) & 0x7fffff) == 0 ? encode_block<false>(values, scale, 1.f / scale)
                                                     : encode_block<true>(values, scale, 1.f / scale);
 }
